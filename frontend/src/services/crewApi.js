@@ -27,6 +27,7 @@ const crewApi = {
   cycle: () => client.get(url("/cycle")).then((response) => response.data),
   saveCycle: (payload) => client.put(url("/cycle"), payload).then((response) => response.data),
   manualCompOffs: (scope = "manual") => client.get(url("/leave/comp-off/manual"), { params: { scope } }).then((response) => response.data),
+  syncHolidayCompOffs: () => client.post(url("/leave/comp-off/sync-holidays")).then((response) => response.data),
   addManualCompOff: (payload) => client.post(url("/leave/comp-off/manual"), payload).then((response) => response.data),
   manualCompOffTemplate: () => client.get(url("/leave/comp-off/manual/template"), { responseType: "blob" }),
   importManualCompOff: (file) => {

@@ -426,11 +426,30 @@ def get_special_roster_matrix(
             if not emp_group or emp_group.lower() == "none":
                 emp_group = "General"
 
-            # Resolve assigned duty
+            OFF_DUTY_VALUES = {
+                "OFF", "O1", "O2", "O", "REST", "WO", "W-OFF", "W_OFF", "WEEKLY OFF",
+                "WEEKLY_OFF", "WEEKLY-OFF", "C-OFF", "COMP-OFF", "COMPENSATORY OFF", "NONE", ""
+            }
+
+            # Resolve assigned duty: if employee is marked on leave/off, look up original roster shift
             raw_duty = str(d_rec.get("assignedDuty") or l.get("assignedDuty") or "").strip()
-            if not raw_duty or raw_duty.lower() == "none":
+            if not raw_duty or raw_duty.lower() == "none" or normalized_duty(raw_duty) in OFF_DUTY_VALUES or normalized_duty(raw_duty) in OFF_DUTIES:
+                orig_candidates = [
+                    (d_rec.get("sportsAdjacentOffOriginalAssignment") or {}).get("assignedDuty"),
+                    (d_rec.get("trainingOriginalAssignment") or {}).get("assignedDuty"),
+                    (d_rec.get("sportsOriginalAssignment") or {}).get("assignedDuty"),
+                    (d_rec.get("previousAssignment") or {}).get("assignedDuty"),
+                    d_rec.get("dutyAsPerLogbook"),
+                ]
+                for c in orig_candidates:
+                    c_str = str(c or "").strip()
+                    if c_str and normalized_duty(c_str) in SHIFT_DUTIES:
+                        raw_duty = c_str
+                        break
+
+            if not raw_duty or raw_duty.lower() == "none" or normalized_duty(raw_duty) in OFF_DUTY_VALUES or normalized_duty(raw_duty) in OFF_DUTIES:
                 grp_duty = group_shift_on_date.get((emp_group, ldate))
-                if grp_duty:
+                if grp_duty and normalized_duty(grp_duty) in SHIFT_DUTIES:
                     raw_duty = grp_duty
                 elif re.search(r"group[\s_-]*\d+", emp_group, re.I):
                     # Group has no operational shift duty on this date (weekly off / rest)
@@ -439,12 +458,7 @@ def get_special_roster_matrix(
                     raw_duty = "General"
 
             is_shift_person = is_shift_or_control_room_employee(eid, emp_group, raw_duty, emp_to_group)
-
             norm_duty = normalized_duty(raw_duty)
-            OFF_DUTY_VALUES = {
-                "OFF", "O1", "O2", "O", "REST", "WO", "W-OFF", "W_OFF", "WEEKLY OFF",
-                "WEEKLY_OFF", "WEEKLY-OFF", "C-OFF", "COMP-OFF", "COMPENSATORY OFF", "NONE", ""
-            }
 
             from crew_legacy.services.replacement_roster_service import is_sic_place_vacant
             sic_place_vacant, he_is_sic, has_acting_sic = is_sic_place_vacant(l, d_rec)
@@ -598,7 +612,10 @@ def get_special_roster_matrix(
             # Check if replacement is assigned for this training shift on this specific date
             tr_rep_snap = None
             rep_daily = next(
-                (r for r in records if clean_id(r.get("date")) == ndate and r.get("replacementDuty") and clean_id((r.get("replacementFor") or {}).get("employeeId")) == n_eid),
+                (r for r in records if clean_id(r.get("date")) == ndate and (
+                    (r.get("replacementDuty") and clean_id((r.get("replacementFor") or {}).get("employeeId")) == n_eid)
+                    or (r.get("isActingSIC") and clean_id((r.get("actingSICFor") or {}).get("employeeId")) == n_eid)
+                )),
                 None
             )
             if rep_daily:
@@ -609,12 +626,14 @@ def get_special_roster_matrix(
                     "groupName": rep_daily.get("groupName") or "",
                     "isActingSIC": bool(rep_daily.get("isActingSIC")),
                 }
+            elif d_rec.get("actingSICEmployee"):
+                tr_rep_snap = d_rec.get("actingSICEmployee")
             elif d_rec.get("replacementAssigned") and d_rec.get("replacementEmployee"):
                 tr_rep_snap = d_rec.get("replacementEmployee")
+            elif clean_id((nom.get("actingSICEmployee") or {}).get("employeeId")):
+                tr_rep_snap = nom.get("actingSICEmployee")
             elif not is_adj and len(nom_dates) == 1 and clean_id((nom.get("replacementEmployee") or {}).get("employeeId")):
                 tr_rep_snap = nom.get("replacementEmployee")
-            elif not is_adj and len(nom_dates) == 1 and clean_id((nom.get("actingSICEmployee") or {}).get("employeeId")):
-                tr_rep_snap = nom.get("actingSICEmployee")
 
             is_covered = bool(tr_rep_snap)
             is_nom_sic = bool(nom.get("isGroupSIC") or n_eid in sic_emp_ids or d_rec.get("isSIC"))
@@ -709,10 +728,13 @@ def get_special_roster_matrix(
             else:
                 continue
 
-            # Check if replacement is assigned for this sports shift on this specific date
+            # Check if replacement or acting SIC is assigned for this sports shift on this specific date
             sp_rep_snap = None
             rep_daily = next(
-                (r for r in records if clean_id(r.get("date")) == sdate_i and r.get("replacementDuty") and clean_id((r.get("replacementFor") or {}).get("employeeId")) == sp_eid),
+                (r for r in records if clean_id(r.get("date")) == sdate_i and (
+                    (r.get("replacementDuty") and clean_id((r.get("replacementFor") or {}).get("employeeId")) == sp_eid)
+                    or (r.get("isActingSIC") and clean_id((r.get("actingSICFor") or {}).get("employeeId")) == sp_eid)
+                )),
                 None
             )
             if rep_daily:
@@ -723,8 +745,12 @@ def get_special_roster_matrix(
                     "groupName": rep_daily.get("groupName") or "",
                     "isActingSIC": bool(rep_daily.get("isActingSIC")),
                 }
+            elif d_rec.get("actingSICEmployee"):
+                sp_rep_snap = d_rec.get("actingSICEmployee")
             elif d_rec.get("replacementAssigned") and d_rec.get("replacementEmployee"):
                 sp_rep_snap = d_rec.get("replacementEmployee")
+            elif clean_id((sp.get("actingSICEmployee") or {}).get("employeeId")):
+                sp_rep_snap = sp.get("actingSICEmployee")
             elif len(sp_dates) == 1 and clean_id((sp.get("replacementEmployee") or {}).get("employeeId")):
                 sp_rep_snap = sp.get("replacementEmployee")
 
@@ -1561,11 +1587,25 @@ def sequential_allocate_department_manpower(
                 or emp_to_group.get(eid, "")
             )
 
-            # Resolve duty on date
+            # Resolve duty on date: if employee is marked on leave/off, look up original roster shift
             raw_duty = str(d_rec.get("assignedDuty") or leave.get("assignedDuty") or "").strip()
-            if not raw_duty or raw_duty.lower() == "none":
+            if not raw_duty or raw_duty.lower() == "none" or normalized_duty(raw_duty) in OFF_DUTY_VALUES or normalized_duty(raw_duty) in OFF_DUTIES:
+                orig_candidates = [
+                    (d_rec.get("sportsAdjacentOffOriginalAssignment") or {}).get("assignedDuty"),
+                    (d_rec.get("trainingOriginalAssignment") or {}).get("assignedDuty"),
+                    (d_rec.get("sportsOriginalAssignment") or {}).get("assignedDuty"),
+                    (d_rec.get("previousAssignment") or {}).get("assignedDuty"),
+                    d_rec.get("dutyAsPerLogbook"),
+                ]
+                for c in orig_candidates:
+                    c_str = str(c or "").strip()
+                    if c_str and normalized_duty(c_str) in SHIFT_DUTIES:
+                        raw_duty = c_str
+                        break
+
+            if not raw_duty or raw_duty.lower() == "none" or normalized_duty(raw_duty) in OFF_DUTY_VALUES or normalized_duty(raw_duty) in OFF_DUTIES:
                 grp_duty = group_shift_on_date.get((emp_group, ldate))
-                if grp_duty:
+                if grp_duty and normalized_duty(grp_duty) in SHIFT_DUTIES:
                     raw_duty = grp_duty
                 elif re.search(r"group[\s_-]*\d+", emp_group, re.I):
                     raw_duty = "Off"
@@ -1964,6 +2004,18 @@ def sequential_allocate_department_manpower(
     except Exception as e:
         print(f"Error fetching denial counts: {e}")
 
+    # USER REQUIREMENT: Exclude candidates who were canceled or deleted for a specific day
+    excluded_emp_dates = set()
+    try:
+        from crew_legacy.database.database_mongo import duty_denial_collection
+        for d_doc in duty_denial_collection.find({"date": {"$gte": start_date, "$lte": end_date}}):
+            d_eid = str(d_doc.get("employeeId") or "").strip()
+            d_dt = str(d_doc.get("date") or "").strip()
+            if d_eid and d_dt:
+                excluded_emp_dates.add((d_eid, d_dt))
+    except Exception as e:
+        print(f"Error fetching duty denial exclusions: {e}")
+
     simulated_assigned_dates = defaultdict(set)
     actor_id = str(user.get("employeeId") or "").strip()
 
@@ -2019,6 +2071,11 @@ def sequential_allocate_department_manpower(
 
                     # Prevent assigning candidate more than once on the same date during simulation
                     if sdate in simulated_assigned_dates[cand_id]:
+                        temp_ptr = next_ptr
+                        continue
+
+                    # USER REQUIREMENT: Candidate canceled/deleted for this day must be excluded for that day
+                    if (cand_id, sdate) in excluded_emp_dates:
                         temp_ptr = next_ptr
                         continue
 
@@ -2840,6 +2897,9 @@ def delete_daily_assignment(
                         "leave_person": leave_stub["name"],
                         "group_name": leave_stub["groupName"] or "Shift Group",
                         "reason": f"Duty assignment revoked by {actor}",
+                        "employee_id": emp_id,
+                        "raw_date": d_date,
+                        "is_acting_sic": bool(daily.get("isActingSIC")),
                     },
                 )
                 from crew_legacy.database.database_mongo import duty_notification_collection, duty_denial_collection
@@ -2876,6 +2936,27 @@ def delete_daily_assignment(
             )
         except Exception:
             pass
+
+    # 5c. Record cancellation/exclusion in duty_denial_collection so candidate is excluded for this date
+    from crew_legacy.database.database_mongo import duty_denial_collection
+    duty_denial_collection.update_one(
+        {"employeeId": emp_id, "date": d_date},
+        {
+            "$set": {
+                "employeeId": emp_id,
+                "employeeName": (daily or {}).get("name") or emp_meta.get("name") or emp_id,
+                "date": d_date,
+                "shift": shift or ((daily or {}).get("assignedDuty") if daily else "Shift"),
+                "reason": f"Duty assignment canceled / removed from duty matrix by {actor_role} ({actor})",
+                "deniedBy": actor,
+                "deniedByRole": actor_role,
+                "createdAt": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
+                "isInPeriod": True,
+                "status": "Canceled / Excluded",
+            }
+        },
+        upsert=True,
+    )
 
     # 6. Audit entry in duty_switch_collection
     from crew_legacy.database.database_mongo import duty_switch_collection

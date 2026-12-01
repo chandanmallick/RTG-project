@@ -695,16 +695,29 @@ def visible_leave_employee_ids(user: dict, employees: Optional[list[dict]] = Non
     return visible
 
 
+_emp_cache = {}
+_emp_cache_time = 0
+
 def employee_by_id(employee_id: str) -> dict:
+    global _emp_cache, _emp_cache_time
     employee_id = clean_id(employee_id)
     if not employee_id:
         return {}
-    return employee_collection.find_one({
+    import time
+    now_ts = time.time()
+    if now_ts - _emp_cache_time > 60:
+        _emp_cache = {}
+        _emp_cache_time = now_ts
+    if employee_id in _emp_cache:
+        return _emp_cache[employee_id]
+    emp = employee_collection.find_one({
         "$or": [
             {"userId": employee_id_filter(employee_id)},
             {"employeeId": employee_id_filter(employee_id)},
         ]
     }) or {}
+    _emp_cache[employee_id] = emp
+    return emp
 
 
 def recipient_emails(employee_ids) -> list[str]:
@@ -1205,6 +1218,7 @@ def calculate_expiry(earned_date_str):
 ###################################################
 
 @router.get("/my-role")
+@router.get("/current-role")
 def get_my_role(user=Depends(get_authenticated_user)):
 
     emp_id = str(user.get("employeeId") or user.get("userId") or "").strip()
@@ -1302,42 +1316,6 @@ def get_leave_delegations(user=Depends(get_authenticated_user)):
     for record in records:
         delegator = employee_by_id(record.get("delegatorEmployeeId"))
         delegate = employee_by_id(record.get("delegateEmployeeId"))
-        resolved_replacement_decisions = []
-        for d in r.get("replacementDecisionHistory") or []:
-            dec = dict(d)
-            if not dec.get("decidedByName"):
-                by_id = dec.get("decidedBy")
-                if by_id:
-                    emp = employee_by_id(by_id)
-                    dec["decidedByName"] = emp.get("name") or by_id
-            if isinstance(dec.get("decidedOn"), datetime):
-                dec["decidedOn"] = dec["decidedOn"].isoformat()
-            resolved_replacement_decisions.append(dec)
-
-        if not resolved_replacement_decisions:
-            if r.get("sicApprovalStatus") == "Forwarded" and r.get("sicReplacementRequired") is not None:
-                sic_actor = r.get("sicApprovedBy")
-                emp = employee_by_id(sic_actor) if sic_actor else {}
-                sic_name = emp.get("name") or (first_approver_names[0] if first_approver_names else "Shift-in-Charge")
-                resolved_replacement_decisions.append({
-                    "stage": "SIC",
-                    "required": bool(r.get("sicReplacementRequired")),
-                    "decidedBy": sic_actor or "",
-                    "decidedByName": sic_name,
-                    "comment": r.get("sicComment") or "",
-                })
-            if r.get("deptApprovalStatus") == "Approved" and r.get("replacementRequired") is not None:
-                dic_actor = r.get("approvedBy")
-                emp = employee_by_id(dic_actor) if dic_actor else {}
-                dic_name = emp.get("name") or (final_approver_names[0] if final_approver_names else "Department In-Charge")
-                resolved_replacement_decisions.append({
-                    "stage": "DIC",
-                    "required": bool(r.get("dicReplacementRequired", r.get("replacementRequired"))),
-                    "decidedBy": dic_actor or "",
-                    "decidedByName": dic_name,
-                    "comment": r.get("approvalComment") or "",
-                })
-
         result.append({
             "id": str(record["_id"]), "delegatorEmployeeId": clean_id(record.get("delegatorEmployeeId")),
             "delegatorName": delegator.get("name") or record.get("delegatorEmployeeId"),
@@ -1553,6 +1531,7 @@ def get_organization_approval_calendar(
 # =========================================================
 
 @router.get("/leave-types")
+@router.get("/types")
 def get_leave_types(user=Depends(get_authenticated_user)):
 
     data = DutyLeave_collection.find({
@@ -1572,42 +1551,6 @@ def get_leave_types(user=Depends(get_authenticated_user)):
             continue  # skip bad records
         if "".join(str(name).split()).upper() == "STATIONLEAVE":
             continue
-
-        resolved_replacement_decisions = []
-        for d in r.get("replacementDecisionHistory") or []:
-            dec = dict(d)
-            if not dec.get("decidedByName"):
-                by_id = dec.get("decidedBy")
-                if by_id:
-                    emp = employee_by_id(by_id)
-                    dec["decidedByName"] = emp.get("name") or by_id
-            if isinstance(dec.get("decidedOn"), datetime):
-                dec["decidedOn"] = dec["decidedOn"].isoformat()
-            resolved_replacement_decisions.append(dec)
-
-        if not resolved_replacement_decisions:
-            if r.get("sicApprovalStatus") == "Forwarded" and r.get("sicReplacementRequired") is not None:
-                sic_actor = r.get("sicApprovedBy")
-                emp = employee_by_id(sic_actor) if sic_actor else {}
-                sic_name = emp.get("name") or (first_approver_names[0] if first_approver_names else "Shift-in-Charge")
-                resolved_replacement_decisions.append({
-                    "stage": "SIC",
-                    "required": bool(r.get("sicReplacementRequired")),
-                    "decidedBy": sic_actor or "",
-                    "decidedByName": sic_name,
-                    "comment": r.get("sicComment") or "",
-                })
-            if r.get("deptApprovalStatus") == "Approved" and r.get("replacementRequired") is not None:
-                dic_actor = r.get("approvedBy")
-                emp = employee_by_id(dic_actor) if dic_actor else {}
-                dic_name = emp.get("name") or (final_approver_names[0] if final_approver_names else "Department In-Charge")
-                resolved_replacement_decisions.append({
-                    "stage": "DIC",
-                    "required": bool(r.get("dicReplacementRequired", r.get("replacementRequired"))),
-                    "decidedBy": dic_actor or "",
-                    "decidedByName": dic_name,
-                    "comment": r.get("approvalComment") or "",
-                })
 
         result.append({
             "label": name,
@@ -2426,42 +2369,6 @@ def get_all_leave(fromDate: str = Query(...), toDate: str = Query(...), user=Dep
     result = []
 
     for r in records:
-        resolved_replacement_decisions = []
-        for d in r.get("replacementDecisionHistory") or []:
-            dec = dict(d)
-            if not dec.get("decidedByName"):
-                by_id = dec.get("decidedBy")
-                if by_id:
-                    emp = employee_by_id(by_id)
-                    dec["decidedByName"] = emp.get("name") or by_id
-            if isinstance(dec.get("decidedOn"), datetime):
-                dec["decidedOn"] = dec["decidedOn"].isoformat()
-            resolved_replacement_decisions.append(dec)
-
-        if not resolved_replacement_decisions:
-            if r.get("sicApprovalStatus") == "Forwarded" and r.get("sicReplacementRequired") is not None:
-                sic_actor = r.get("sicApprovedBy")
-                emp = employee_by_id(sic_actor) if sic_actor else {}
-                sic_name = emp.get("name") or (first_approver_names[0] if first_approver_names else "Shift-in-Charge")
-                resolved_replacement_decisions.append({
-                    "stage": "SIC",
-                    "required": bool(r.get("sicReplacementRequired")),
-                    "decidedBy": sic_actor or "",
-                    "decidedByName": sic_name,
-                    "comment": r.get("sicComment") or "",
-                })
-            if r.get("deptApprovalStatus") == "Approved" and r.get("replacementRequired") is not None:
-                dic_actor = r.get("approvedBy")
-                emp = employee_by_id(dic_actor) if dic_actor else {}
-                dic_name = emp.get("name") or (final_approver_names[0] if final_approver_names else "Department In-Charge")
-                resolved_replacement_decisions.append({
-                    "stage": "DIC",
-                    "required": bool(r.get("dicReplacementRequired", r.get("replacementRequired"))),
-                    "decidedBy": dic_actor or "",
-                    "decidedByName": dic_name,
-                    "comment": r.get("approvalComment") or "",
-                })
-
         result.append({
             "id": str(r["_id"]),
             "name": r.get("name"),
@@ -3519,43 +3426,7 @@ def get_duty_detailed(
                 ))
             )
 
-            resolved_replacement_decisions = []
-        for d in r.get("replacementDecisionHistory") or []:
-            dec = dict(d)
-            if not dec.get("decidedByName"):
-                by_id = dec.get("decidedBy")
-                if by_id:
-                    emp = employee_by_id(by_id)
-                    dec["decidedByName"] = emp.get("name") or by_id
-            if isinstance(dec.get("decidedOn"), datetime):
-                dec["decidedOn"] = dec["decidedOn"].isoformat()
-            resolved_replacement_decisions.append(dec)
-
-        if not resolved_replacement_decisions:
-            if r.get("sicApprovalStatus") == "Forwarded" and r.get("sicReplacementRequired") is not None:
-                sic_actor = r.get("sicApprovedBy")
-                emp = employee_by_id(sic_actor) if sic_actor else {}
-                sic_name = emp.get("name") or (first_approver_names[0] if first_approver_names else "Shift-in-Charge")
-                resolved_replacement_decisions.append({
-                    "stage": "SIC",
-                    "required": bool(r.get("sicReplacementRequired")),
-                    "decidedBy": sic_actor or "",
-                    "decidedByName": sic_name,
-                    "comment": r.get("sicComment") or "",
-                })
-            if r.get("deptApprovalStatus") == "Approved" and r.get("replacementRequired") is not None:
-                dic_actor = r.get("approvedBy")
-                emp = employee_by_id(dic_actor) if dic_actor else {}
-                dic_name = emp.get("name") or (final_approver_names[0] if final_approver_names else "Department In-Charge")
-                resolved_replacement_decisions.append({
-                    "stage": "DIC",
-                    "required": bool(r.get("dicReplacementRequired", r.get("replacementRequired"))),
-                    "decidedBy": dic_actor or "",
-                    "decidedByName": dic_name,
-                    "comment": r.get("approvalComment") or "",
-                })
-
-        result.append({
+            result.append({
                 "date": date_str,
                 "assignedDuty": rec.get("assignedDuty"),
                 "groupName": rec.get("groupName"),
@@ -3570,7 +3441,7 @@ def get_duty_detailed(
                 "dataSource": rec.get("dataSource"),
                 "othersOnLeave": [
                     {
-                        "employeeId": o["employeeId"],
+                        "employeeId": o.get("employeeId", ""),
                         "name": o.get("name"),
                         "leaveType": o.get("leaveType"),
                         "leaveStatus": o.get("leaveStatus")
@@ -3664,9 +3535,9 @@ def add_manual_comp_off(data: dict, user=Depends(get_authenticated_user)):
             if member_id:
                 shift_members[member_id] = clean_id(group.get("groupName")) or "Shift group"
 
-    invalid_ids = [employee_id for employee_id in employee_ids if employee_id not in shift_members]
-    if invalid_ids:
-        raise HTTPException(400, f"Not active shift-group employee(s): {', '.join(invalid_ids)}")
+    invalid_ids = [employee_id for employee_id in employee_ids if employee_id not in shift_members and not employee_by_id(employee_id)]
+    if invalid_ids:
+        raise HTTPException(400, f"Employee(s) not found: {', '.join(invalid_ids)}")
 
     actor_id = clean_id(user.get("employeeId") or user.get("userId"))
     actor = employee_by_id(actor_id)
@@ -3685,21 +3556,23 @@ def add_manual_comp_off(data: dict, user=Depends(get_authenticated_user)):
             })
             continue
 
-        employee = employee_by_id(employee_id)
-        credit = {
-            "employeeId": employee_id,
-            "employeeName": employee.get("name") or employee_id,
-            "designation": employee.get("designation"),
-            "earnedDate": earned_date,
-            "expiryDate": calculate_expiry(earned_date),
-            "status": "Available",
-            "reason": reason,
-            "dutyType": "Shift",
-            "reference": {
-                "type": "ManualAdmin",
-                "source": "Roster Setup",
-                "groupName": shift_members[employee_id],
-                "reason": reason,
+        employee = employee_by_id(employee_id)
+        group_name = shift_members.get(employee_id) or clean_id(employee.get("groupName")) or clean_id(employee.get("department")) or "Replacement / Other"
+        duty_type = clean_id(employee.get("dutyType")) or ("Shift" if employee_id in shift_members else "Replacement")
+        credit = {
+            "employeeId": employee_id,
+            "employeeName": employee.get("name") or employee_id,
+            "designation": employee.get("designation"),
+            "earnedDate": earned_date,
+            "expiryDate": calculate_expiry(earned_date),
+            "status": "Available",
+            "reason": reason,
+            "dutyType": duty_type,
+            "reference": {
+                "type": "ManualAdmin",
+                "source": "Roster Setup",
+                "groupName": group_name,
+                "reason": reason,
             },
             "createdBy": actor_id,
             "createdByName": actor.get("name") or user.get("name") or actor_id,
@@ -3710,7 +3583,7 @@ def add_manual_comp_off(data: dict, user=Depends(get_authenticated_user)):
             "id": str(inserted.inserted_id),
             "employeeId": employee_id,
             "employeeName": credit["employeeName"],
-            "groupName": shift_members[employee_id],
+            "groupName": group_name,
             "earnedDate": earned_date,
             "expiryDate": credit["expiryDate"],
         })
@@ -3736,14 +3609,19 @@ def manual_comp_off_shift_members() -> dict[str, str]:
     return members
 
 
-def resolve_manual_employee_id(raw_value, shift_members: dict[str, str]) -> str:
-    """Resolve numeric Excel IDs without losing stored leading zeroes."""
-    supplied = str(int(raw_value)) if isinstance(raw_value, float) and raw_value.is_integer() else clean_id(raw_value)
-    if supplied in shift_members:
-        return supplied
-    normalized = supplied.lstrip("0") or "0"
-    matches = [value for value in shift_members if (value.lstrip("0") or "0") == normalized]
-    return matches[0] if len(matches) == 1 else supplied
+def resolve_manual_employee_id(raw_value, shift_members: dict[str, str]) -> str:
+    """Resolve numeric Excel IDs without losing stored leading zeroes."""
+    supplied = str(int(raw_value)) if isinstance(raw_value, float) and raw_value.is_integer() else clean_id(raw_value)
+    if supplied in shift_members:
+        return supplied
+    normalized = supplied.lstrip("0") or "0"
+    matches = [value for value in shift_members if (value.lstrip("0") or "0") == normalized]
+    if len(matches) == 1:
+        return matches[0]
+    emp = employee_by_id(supplied)
+    if emp:
+        return clean_id(emp.get("userId") or emp.get("employeeId")) or supplied
+    return supplied
 
 
 def parse_manual_credit_date(value) -> str:
@@ -3865,8 +3743,9 @@ def import_manual_comp_off_excel(file: UploadFile = File(...), user=Depends(get_
         if datetime.strptime(earned_date, "%Y-%m-%d").date() >= datetime.now().date():
             errors.append({"row": row_number, "employeeId": employee_id, "reason": "Earned Date must be before today"})
             continue
-        if employee_id not in shift_members:
-            errors.append({"row": row_number, "employeeId": employee_id, "reason": "Not an active shift-group employee"})
+        employee = employee_by_id(employee_id)
+        if employee_id not in shift_members and not employee:
+            errors.append({"row": row_number, "employeeId": employee_id, "reason": "Employee not found"})
             continue
         if len(reason) < 3:
             errors.append({"row": row_number, "employeeId": employee_id, "reason": "Reason / Holiday is required"})
@@ -3880,17 +3759,19 @@ def import_manual_comp_off_excel(file: UploadFile = File(...), user=Depends(get_
         if existing:
             skipped.append({"row": row_number, "employeeId": employee_id, "earnedDate": earned_date, "reason": f"Credit already exists with status {existing.get('status') or 'Available'}"})
             continue
-        employee = employee_by_id(employee_id)
-        credit = {
-            "employeeId": employee_id,
-            "employeeName": employee.get("name") or employee_id,
-            "designation": employee.get("designation"),
-            "earnedDate": earned_date,
-            "expiryDate": calculate_expiry(earned_date),
-            "status": "Available",
-            "reason": reason,
-            "dutyType": "Shift",
-            "reference": {"type": "ManualAdmin", "source": "Admin Excel import", "groupName": shift_members[employee_id], "reason": reason},
+        employee = employee or employee_by_id(employee_id)
+        group_name = shift_members.get(employee_id) or clean_id(employee.get("groupName")) or clean_id(employee.get("department")) or "Replacement / Other"
+        duty_type = clean_id(employee.get("dutyType")) or ("Shift" if employee_id in shift_members else "Replacement")
+        credit = {
+            "employeeId": employee_id,
+            "employeeName": employee.get("name") or employee_id,
+            "designation": employee.get("designation"),
+            "earnedDate": earned_date,
+            "expiryDate": calculate_expiry(earned_date),
+            "status": "Available",
+            "reason": reason,
+            "dutyType": duty_type,
+            "reference": {"type": "ManualAdmin", "source": "Admin Excel import", "groupName": group_name, "reason": reason},
             "createdBy": actor_id,
             "createdByName": actor.get("name") or user.get("name") or actor_id,
             "createdOn": now,
@@ -3929,42 +3810,6 @@ def comp_off_history(
     result = []
 
     for r in records:
-
-        resolved_replacement_decisions = []
-        for d in r.get("replacementDecisionHistory") or []:
-            dec = dict(d)
-            if not dec.get("decidedByName"):
-                by_id = dec.get("decidedBy")
-                if by_id:
-                    emp = employee_by_id(by_id)
-                    dec["decidedByName"] = emp.get("name") or by_id
-            if isinstance(dec.get("decidedOn"), datetime):
-                dec["decidedOn"] = dec["decidedOn"].isoformat()
-            resolved_replacement_decisions.append(dec)
-
-        if not resolved_replacement_decisions:
-            if r.get("sicApprovalStatus") == "Forwarded" and r.get("sicReplacementRequired") is not None:
-                sic_actor = r.get("sicApprovedBy")
-                emp = employee_by_id(sic_actor) if sic_actor else {}
-                sic_name = emp.get("name") or (first_approver_names[0] if first_approver_names else "Shift-in-Charge")
-                resolved_replacement_decisions.append({
-                    "stage": "SIC",
-                    "required": bool(r.get("sicReplacementRequired")),
-                    "decidedBy": sic_actor or "",
-                    "decidedByName": sic_name,
-                    "comment": r.get("sicComment") or "",
-                })
-            if r.get("deptApprovalStatus") == "Approved" and r.get("replacementRequired") is not None:
-                dic_actor = r.get("approvedBy")
-                emp = employee_by_id(dic_actor) if dic_actor else {}
-                dic_name = emp.get("name") or (final_approver_names[0] if final_approver_names else "Department In-Charge")
-                resolved_replacement_decisions.append({
-                    "stage": "DIC",
-                    "required": bool(r.get("dicReplacementRequired", r.get("replacementRequired"))),
-                    "decidedBy": dic_actor or "",
-                    "decidedByName": dic_name,
-                    "comment": r.get("approvalComment") or "",
-                })
 
         result.append({
             "id": str(r["_id"]),
@@ -4290,42 +4135,8 @@ def get_available_comp_off(employeeId: Optional[str] = Query(None), user=Depends
     for r in records:
         earned_date = r.get("earnedDate") or r.get("date")
         expiry_date = r.get("expiryDate") or (calculate_expiry(earned_date) if earned_date else None)
-        resolved_replacement_decisions = []
-        for d in r.get("replacementDecisionHistory") or []:
-            dec = dict(d)
-            if not dec.get("decidedByName"):
-                by_id = dec.get("decidedBy")
-                if by_id:
-                    emp = employee_by_id(by_id)
-                    dec["decidedByName"] = emp.get("name") or by_id
-            if isinstance(dec.get("decidedOn"), datetime):
-                dec["decidedOn"] = dec["decidedOn"].isoformat()
-            resolved_replacement_decisions.append(dec)
-
-        if not resolved_replacement_decisions:
-            if r.get("sicApprovalStatus") == "Forwarded" and r.get("sicReplacementRequired") is not None:
-                sic_actor = r.get("sicApprovedBy")
-                emp = employee_by_id(sic_actor) if sic_actor else {}
-                sic_name = emp.get("name") or (first_approver_names[0] if first_approver_names else "Shift-in-Charge")
-                resolved_replacement_decisions.append({
-                    "stage": "SIC",
-                    "required": bool(r.get("sicReplacementRequired")),
-                    "decidedBy": sic_actor or "",
-                    "decidedByName": sic_name,
-                    "comment": r.get("sicComment") or "",
-                })
-            if r.get("deptApprovalStatus") == "Approved" and r.get("replacementRequired") is not None:
-                dic_actor = r.get("approvedBy")
-                emp = employee_by_id(dic_actor) if dic_actor else {}
-                dic_name = emp.get("name") or (final_approver_names[0] if final_approver_names else "Department In-Charge")
-                resolved_replacement_decisions.append({
-                    "stage": "DIC",
-                    "required": bool(r.get("dicReplacementRequired", r.get("replacementRequired"))),
-                    "decidedBy": dic_actor or "",
-                    "decidedByName": dic_name,
-                    "comment": r.get("approvalComment") or "",
-                })
-
+        if expiry_date and expiry_date < today:
+            continue
         result.append({
             "id": str(r["_id"]),
             "earnedDate": earned_date,
@@ -4432,3 +4243,704 @@ def trigger_leave_reminders(force: bool = False, user=Depends(get_authenticated_
     from crew_legacy.services.leave_reminder_service import scan_and_send_leave_approval_reminders
     return scan_and_send_leave_approval_reminders(force=force)
 
+
+@router.post("/comp-off/sync-holidays")
+def sync_holiday_comp_offs_endpoint(user=Depends(get_authenticated_user)):
+    """Synchronize C-OFF credits for all past/current holidays up to today (admin only)."""
+    if not is_admin(user):
+        raise HTTPException(403, "Only an administrator can run holiday C-OFF synchronization")
+    from crew_legacy.api.roster_api import sync_all_holiday_comp_offs
+    result = sync_all_holiday_comp_offs()
+    return {
+        "message": f"Holiday C-OFF sync completed: {result.get('created', 0)} new credit(s) added across {result.get('holidaysChecked', 0)} holiday(s).",
+        **result,
+    }
+
+
+def _format_pdf_dt(val) -> str:
+    if not val:
+        return "-"
+    if isinstance(val, datetime):
+        return val.strftime("%d-%b-%Y %H:%M")
+    text = str(val).strip()
+    for fmt in ("%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            dt = datetime.strptime(text[:26], fmt)
+            return dt.strftime("%d-%b-%Y %H:%M") if fmt != "%Y-%m-%d" else dt.strftime("%d-%b-%Y")
+        except Exception:
+            continue
+    return text
+
+
+def _can_download_leave_copy(user: dict, leave: dict) -> bool:
+    actor = clean_id(user.get("employeeId") or user.get("userId"))
+    if not actor:
+        return False
+    if is_admin(user) or actor == clean_id(leave.get("employeeId")):
+        return True
+    if actor in set(leave_authority_ids(leave)):
+        return True
+    if can_sic_act(user, leave) or can_authority_act(user, leave):
+        return True
+    for item in (leave.get("replacementDecisionHistory") or []):
+        if clean_id(item.get("decidedBy")) == actor:
+            return True
+    for step in (leave.get("approvalChain") or []):
+        if actor in set(step_approver_ids(step)) or clean_id(step.get("actedBy")) == actor:
+            return True
+    return False
+
+
+def _resolve_approving_authority_lines(rows: list[dict]) -> list[str]:
+    """Resolve the approving authority block for the 'To' section."""
+    primary = rows[0]
+    # 1. Check final decision from replacementDecisionHistory (DIC / final step)
+    for row in rows:
+        for dec in reversed(row.get("replacementDecisionHistory") or []):
+            stage = str(dec.get("stage") or "").strip()
+            if stage.upper() in {"DIC", "HEAD OF DEPARTMENT (HOD)", "HOD"} or (is_organization_leave(row) and stage):
+                auth_id = clean_id(dec.get("decidedBy"))
+                emp = employee_by_id(auth_id) if auth_id else {}
+                name = dec.get("decidedByName") or emp.get("name") or auth_id
+                desig = emp.get("designation") or ""
+                dept = emp.get("department") or ""
+                line = f"{name}" + (f", {desig}" if desig else "") + (f" ({dept})" if dept else "")
+                if line.strip():
+                    return [line]
+
+    # 2. Check approvalChain last step for Organization leaves
+    chain = primary.get("approvalChain") or []
+    if chain:
+        last_step = chain[-1]
+        acted_id = clean_id(last_step.get("actedBy"))
+        if acted_id:
+            emp = employee_by_id(acted_id) or {}
+            name = emp.get("name") or acted_id
+            desig = emp.get("designation") or last_step.get("level") or ""
+            dept = emp.get("department") or ""
+            return [f"{name}" + (f", {desig}" if desig else "") + (f" ({dept})" if dept else "")]
+        step_ids = step_approver_ids(last_step)
+        lines = []
+        for aid in step_ids:
+            emp = employee_by_id(aid) or {}
+            name = emp.get("name") or aid
+            desig = emp.get("designation") or last_step.get("level") or ""
+            lines.append(f"{name}" + (f", {desig}" if desig else ""))
+        if lines:
+            return lines
+
+    # 3. Fallback to configured leave_authority_ids
+    auth_ids = leave_authority_ids(primary)
+    lines = []
+    for aid in auth_ids:
+        emp = employee_by_id(aid) or {}
+        name = emp.get("name") or aid
+        desig = emp.get("designation") or "Approving Authority"
+        dept = emp.get("department") or ""
+        lines.append(f"{name}, {desig}" + (f" ({dept})" if dept else ""))
+    return lines or ["The Approving Authority (DIC / HOD), ERLDC"]
+
+
+def _build_forwarding_and_approval_trail(rows: list[dict], applicant_name: str, applicant_id: str) -> list[dict]:
+    """Collect chronological forwarding and approval stages with comments."""
+    primary = rows[0]
+    trail = [{
+        "stage": "Application Submitted",
+        "officer": f"{applicant_name} ({applicant_id})",
+        "status": "Submitted",
+        "dateTime": _format_pdf_dt(primary.get("createdOn")),
+        "comment": primary.get("reason") or "-",
+    }]
+
+    seen_keys = set()
+
+    # Organization approval chain steps
+    for step in (primary.get("approvalChain") or []):
+        status = str(step.get("status") or "Pending").strip()
+        if status == "Pending":
+            continue
+        acted_id = clean_id(step.get("actedBy"))
+        emp = employee_by_id(acted_id) if acted_id else {}
+        officer_name = emp.get("name") or acted_id or ", ".join(
+            (employee_by_id(aid).get("name") or aid) for aid in step_approver_ids(step)
+        ) or "Reporting Authority"
+        if acted_id:
+            officer_label = f"{officer_name} ({acted_id})"
+        else:
+            officer_label = officer_name
+        level = step.get("level") or "Reporting Authority"
+        comment = clean_id(step.get("comment")) or status
+        dt_str = _format_pdf_dt(step.get("actedOn"))
+        key = (level, officer_label, status, comment)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            trail.append({
+                "stage": level,
+                "officer": officer_label,
+                "status": "Forwarded" if "forward" in status.lower() else status,
+                "dateTime": dt_str,
+                "comment": comment,
+            })
+
+    # Shift / replacementDecisionHistory stages (SIC Forwarded, DIC Approved, Review)
+    for row in rows:
+        for dec in (row.get("replacementDecisionHistory") or []):
+            stage_raw = str(dec.get("stage") or "").strip()
+            officer_id = clean_id(dec.get("decidedBy"))
+            emp = employee_by_id(officer_id) if officer_id else {}
+            officer_name = dec.get("decidedByName") or emp.get("name") or officer_id or "Authority"
+            officer_label = f"{officer_name} ({officer_id})" if officer_id else officer_name
+            dt_str = _format_pdf_dt(dec.get("decidedOn"))
+            comment = clean_id(dec.get("comment")) or "-"
+
+            if stage_raw.upper() == "SIC":
+                stage_label = "Forwarded by SIC"
+                st_label = "Forwarded"
+                rep_note = f" [Repl. Req: {'Yes' if dec.get('required') else 'No'}]"
+                comment_text = f"{comment}{rep_note}" if comment != "-" else f"Forwarded{rep_note}"
+            elif stage_raw.upper() == "DIC":
+                stage_label = "Approving Authority (DIC)"
+                st_label = row.get("deptApprovalStatus") or row.get("finalStatus") or "Approved"
+                rep_note = f" [Repl. Req: {'Yes' if dec.get('required') else 'No'}]"
+                comment_text = f"{comment}{rep_note}" if comment != "-" else f"{st_label}{rep_note}"
+            elif stage_raw.upper() == "REVIEW":
+                stage_label = "Replacement Review"
+                st_label = "Reviewed"
+                rep_note = f" [Repl. Req: {'Yes' if dec.get('required') else 'No'}]"
+                comment_text = f"{comment}{rep_note}" if comment != "-" else f"Reviewed{rep_note}"
+            else:
+                stage_label = stage_raw or "Approval"
+                st_label = row.get("finalStatus") or "Approved"
+                comment_text = comment
+
+            key = (stage_label, officer_label, st_label, comment_text)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                trail.append({
+                    "stage": stage_label,
+                    "officer": officer_label,
+                    "status": st_label,
+                    "dateTime": dt_str,
+                    "comment": comment_text,
+                })
+
+    # Fallback if SIC Forwarded / DIC Approved status exists without replacementDecisionHistory
+    if not is_organization_leave(primary) and not any(t["stage"] == "Forwarded by SIC" for t in trail):
+        if primary.get("sicApprovalStatus") == "Forwarded":
+            trail.append({
+                "stage": "Forwarded by SIC",
+                "officer": clean_id(primary.get("sicApprovedByName") or primary.get("sicApprovedBy")) or "Shift-in-Charge",
+                "status": "Forwarded",
+                "dateTime": _format_pdf_dt(primary.get("sicApprovedOn") or primary.get("updatedOn")),
+                "comment": clean_id(primary.get("sicComment")) or "Forwarded",
+            })
+
+    if not is_organization_leave(primary) and not any("Approving Authority" in t["stage"] for t in trail):
+        if primary.get("deptApprovalStatus") in {"Approved", "Rejected"}:
+            st = primary.get("deptApprovalStatus")
+            trail.append({
+                "stage": "Approving Authority (DIC)",
+                "officer": clean_id(primary.get("deptApprovedByName") or primary.get("approvedBy")) or "Approving Authority",
+                "status": st,
+                "dateTime": _format_pdf_dt(primary.get("deptApprovedOn") or primary.get("updatedOn")),
+                "comment": clean_id(primary.get("deptComment")) or st,
+            })
+
+    # Rejections & Cancellations
+    for row in rows:
+        for rej in (row.get("rejectionHistory") or []):
+            officer = rej.get("rejectedByName") or rej.get("rejectedBy") or rej.get("employeeId") or "Authority"
+            comment = rej.get("comment") or rej.get("reason") or "Rejected"
+            dt_str = _format_pdf_dt(rej.get("rejectedOn") or rej.get("date"))
+            key = ("Rejection", str(officer), "Rejected", str(comment))
+            if key not in seen_keys:
+                seen_keys.add(key)
+                trail.append({
+                    "stage": "Rejection",
+                    "officer": str(officer),
+                    "status": "Rejected",
+                    "dateTime": dt_str,
+                    "comment": str(comment),
+                })
+
+        for can in (row.get("cancellationHistory") or []):
+            officer = can.get("cancelledBy") or "User"
+            role = can.get("cancelledByRole") or ""
+            dt_str = _format_pdf_dt(can.get("cancelledOn"))
+            key = ("Cancellation", str(officer), "Cancelled", row.get("date"))
+            if key not in seen_keys:
+                seen_keys.add(key)
+                trail.append({
+                    "stage": f"Cancelled ({role})" if role else "Cancelled",
+                    "officer": str(officer),
+                    "status": "Cancelled",
+                    "dateTime": dt_str,
+                    "comment": f"Cancelled for {row.get('date')}",
+                })
+
+    return trail
+
+
+@router.get("/download-copy/{leave_id}")
+def download_leave_application_copy(leave_id: str, user=Depends(get_authenticated_user)):
+    """Generate and download an official PDF copy of the leave application with To authority & approval comments."""
+    if not ObjectId.is_valid(leave_id):
+        raise HTTPException(400, "Invalid leave ID")
+    leave = leave_request_collection.find_one({"_id": ObjectId(leave_id)})
+    if not leave:
+        raise HTTPException(404, "Leave application not found")
+    if not _can_download_leave_copy(user, leave):
+        raise HTTPException(403, "You are not authorized to download this leave application")
+
+    group_id = leave.get("leaveGroupId")
+    if group_id:
+        rows = list(leave_request_collection.find({"leaveGroupId": group_id}).sort("date", 1))
+    else:
+        rows = [leave]
+    if not rows:
+        rows = [leave]
+
+    emp_id = clean_id(leave.get("employeeId"))
+    emp_doc = employee_by_id(emp_id) or {}
+    emp_name = clean_id(leave.get("name") or emp_doc.get("name") or emp_id)
+    emp_desig = clean_id(leave.get("designation") or emp_doc.get("designation") or "Staff")
+    emp_dept = clean_id(leave.get("department") or emp_doc.get("department") or "System Operation")
+    emp_group = clean_id(leave.get("groupName") or (emp_doc.get("shiftGroupNames") or [""])[0] or "-")
+
+    start_date = rows[0].get("date") or ""
+    end_date = rows[-1].get("date") or start_date
+    total_days = len(rows)
+
+    statuses = [str(r.get("finalStatus") or "Applied") for r in rows]
+    unique_statuses = list(dict.fromkeys(statuses))
+    overall_status = unique_statuses[0] if len(unique_statuses) == 1 else " / ".join(unique_statuses)
+
+    to_lines = _resolve_approving_authority_lines(rows)
+    trail = _build_forwarding_and_approval_trail(rows, emp_name, emp_id)
+
+    from io import BytesIO
+    from xml.sax.saxutils import escape
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, HRFlowable
+    from reportlab.lib import colors
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.units import mm
+
+    buf = BytesIO()
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=A4,
+        leftMargin=16 * mm,
+        rightMargin=16 * mm,
+        topMargin=14 * mm,
+        bottomMargin=14 * mm,
+        title=f"Leave Application - {emp_name}",
+    )
+
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle(
+        "OrgTitle", parent=styles["Heading1"], fontSize=13, leading=16,
+        textColor=colors.HexColor("#0F172A"), fontName="Helvetica-Bold", alignment=1, spaceAfter=2,
+    )
+    subtitle_style = ParagraphStyle(
+        "OrgSub", parent=styles["Normal"], fontSize=9.5, leading=12,
+        textColor=colors.HexColor("#334155"), fontName="Helvetica-Bold", alignment=1, spaceAfter=6,
+    )
+    section_style = ParagraphStyle(
+        "SecHead", parent=styles["Heading3"], fontSize=10, leading=13,
+        textColor=colors.HexColor("#03624C"), fontName="Helvetica-Bold", spaceBefore=8, spaceAfter=4,
+    )
+    body_style = ParagraphStyle(
+        "BodyTextCustom", parent=styles["Normal"], fontSize=9, leading=13,
+        textColor=colors.HexColor("#1E293B"),
+    )
+    small_style = ParagraphStyle(
+        "SmallTextCustom", parent=styles["Normal"], fontSize=8, leading=11,
+        textColor=colors.HexColor("#475569"),
+    )
+    cell_style = ParagraphStyle(
+        "CellText", parent=styles["Normal"], fontSize=8.2, leading=10.5,
+        textColor=colors.HexColor("#0F172A"),
+    )
+    cell_bold = ParagraphStyle(
+        "CellBold", parent=cell_style, fontName="Helvetica-Bold",
+    )
+
+    story = []
+    story.append(Paragraph("GRID CONTROLLER OF INDIA LIMITED (GRID-INDIA)", title_style))
+    story.append(Paragraph("Eastern Regional Load Despatch Centre (ERLDC) &middot; Leave Application Record", subtitle_style))
+    story.append(HRFlowable(width="100%", thickness=1.2, color=colors.HexColor("#03624C"), spaceAfter=8))
+
+    # Reference & Status Bar
+    ref_id = str(group_id or leave_id)
+    meta_table = Table(
+        [[
+            Paragraph(f"<b>Application Ref:</b> {escape(ref_id[:24])}", cell_style),
+            Paragraph(f"<b>Applied On:</b> {escape(_format_pdf_dt(leave.get('createdOn')))}", cell_style),
+            Paragraph(f"<b>Final Status:</b> {escape(overall_status.upper())}", cell_bold),
+        ]],
+        colWidths=[65 * mm, 60 * mm, 53 * mm],
+    )
+    meta_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F1F5F9")),
+        ("BOX", (0, 0), (-1, -1), 0.6, colors.HexColor("#CBD5E1")),
+        ("TOPPADDING", (0, 0), (-1, -1), 5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    story.append(meta_table)
+    story.append(Spacer(1, 8))
+
+    # To (Approving Authority) & From (Applicant)
+    to_html = "<b>To,</b><br/>" + "<br/>".join(escape(line) for line in to_lines)
+    from_html = (
+        f"<b>From (Applicant),</b><br/>"
+        f"{escape(emp_name)} (ID: {escape(emp_id)})<br/>"
+        f"{escape(emp_desig)} &middot; {escape(emp_dept)}<br/>"
+        f"Group / Mode: {escape(emp_group)} ({escape(leave.get('approvalMode') or 'Shift')})"
+    )
+    addr_table = Table(
+        [[Paragraph(to_html, body_style), Paragraph(from_html, body_style)]],
+        colWidths=[89 * mm, 89 * mm],
+    )
+    addr_table.setStyle(TableStyle([
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+        ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#E2E8F0")),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ("LEFTPADDING", (0, 0), (-1, -1), 7),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 7),
+    ]))
+    story.append(addr_table)
+    story.append(Spacer(1, 8))
+
+    # Formal Application Subject & Body
+    leave_types_summary = ", ".join(dict.fromkeys(str(r.get("leaveType") or "Leave") for r in rows))
+    period_str = f"{_format_pdf_dt(start_date)} to {_format_pdf_dt(end_date)}" if start_date != end_date else _format_pdf_dt(start_date)
+    reason_text = clean_id(leave.get("reason")) or "Personal / Official reason"
+    story.append(Paragraph(f"<b>Subject:</b> Application for {escape(leave_types_summary)} ({escape(period_str)}, {total_days} day(s))", body_style))
+    story.append(Spacer(1, 4))
+    story.append(Paragraph(
+        f"Sir/Madam,<br/>I hereby request grant of <b>{escape(leave_types_summary)}</b> for <b>{total_days} day(s)</b> "
+        f"({escape(period_str)}).<br/><b>Reason:</b> {escape(reason_text)}",
+        body_style,
+    ))
+
+    # Leave Dates Breakdown Table
+    story.append(Paragraph("1. Leave Schedule &amp; Replacement Details", section_style))
+    date_rows = [[
+        Paragraph("<b>Date</b>", cell_bold),
+        Paragraph("<b>Leave Type</b>", cell_bold),
+        Paragraph("<b>Duty / Shift</b>", cell_bold),
+        Paragraph("<b>Station Leave</b>", cell_bold),
+        Paragraph("<b>Status</b>", cell_bold),
+        Paragraph("<b>Replacement</b>", cell_bold),
+    ]]
+    for r in rows:
+        d_rec = daily_record(emp_id, r.get("date")) or {}
+        duty_val = r.get("assignedDuty") or d_rec.get("dutyAsPerLogbook") or d_rec.get("assignedDuty") or "-"
+        st_leave = "Only" if r.get("stationLeaveOnly") else ("Yes" if r.get("stationLeave") else "No")
+        rep = r.get("replacement") or {}
+        if rep.get("name"):
+            rep_txt = f"{rep.get('name')} ({rep.get('employeeId') or ''})"
+        elif r.get("replacementRequired"):
+            rep_txt = "Required (Pending)"
+        else:
+            rep_txt = "Not Required"
+        date_rows.append([
+            Paragraph(escape(_format_pdf_dt(r.get("date"))), cell_style),
+            Paragraph(escape(str(r.get("leaveType") or "-")), cell_style),
+            Paragraph(escape(str(duty_val)), cell_style),
+            Paragraph(escape(st_leave), cell_style),
+            Paragraph(escape(str(r.get("finalStatus") or "Applied")), cell_style),
+            Paragraph(escape(rep_txt), cell_style),
+        ])
+
+    sched_table = Table(date_rows, colWidths=[26 * mm, 26 * mm, 26 * mm, 24 * mm, 26 * mm, 50 * mm])
+    sched_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#E2E8F0")),
+        ("BOX", (0, 0), (-1, -1), 0.6, colors.HexColor("#94A3B8")),
+        ("INNERGRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#CBD5E1")),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ("LEFTPADDING", (0, 0), (-1, -1), 5),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+    ]))
+    story.append(sched_table)
+
+    # Forwarding & Approval Comments Table
+    story.append(Paragraph("2. Forwarding &amp; Approval Comments", section_style))
+    trail_rows = [[
+        Paragraph("<b>Stage</b>", cell_bold),
+        Paragraph("<b>Officer / Authority</b>", cell_bold),
+        Paragraph("<b>Decision</b>", cell_bold),
+        Paragraph("<b>Date &amp; Time</b>", cell_bold),
+        Paragraph("<b>Comments / Remarks</b>", cell_bold),
+    ]]
+    for item in trail:
+        trail_rows.append([
+            Paragraph(escape(str(item["stage"])), cell_style),
+            Paragraph(escape(str(item["officer"])), cell_style),
+            Paragraph(escape(str(item["status"])), cell_bold),
+            Paragraph(escape(str(item["dateTime"])), cell_style),
+            Paragraph(escape(str(item["comment"])), cell_style),
+        ])
+
+    trail_table = Table(trail_rows, colWidths=[34 * mm, 40 * mm, 22 * mm, 28 * mm, 54 * mm])
+    trail_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#DCFCE7")),
+        ("BOX", (0, 0), (-1, -1), 0.6, colors.HexColor("#94A3B8")),
+        ("INNERGRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#CBD5E1")),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ("LEFTPADDING", (0, 0), (-1, -1), 5),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+    ]))
+    story.append(trail_table)
+    story.append(Spacer(1, 14))
+    story.append(HRFlowable(width="100%", thickness=0.5, color=colors.HexColor("#CBD5E1"), spaceAfter=4))
+    story.append(Paragraph(
+        f"Generated on {datetime.now().strftime('%d-%b-%Y %H:%M IST')} from COMPASS / RTG Portal. "
+        "This is a system-generated record of the leave application, forwarding, and approval decisions.",
+        small_style,
+    ))
+
+    doc.build(story)
+    pdf_bytes = buf.getvalue()
+    filename = f"Leave_Application_{emp_id}_{start_date}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/admin-chronology/{leave_id}")
+def get_admin_leave_chronology(leave_id: str, user=Depends(get_authenticated_user)):
+    """Extended chronological audit timeline for a leave & all its replacement/mail events (Admin only)."""
+    if not is_admin(user):
+        raise HTTPException(403, "Only an administrator can view the extended chronology")
+    if not ObjectId.is_valid(leave_id):
+        raise HTTPException(400, "Invalid leave ID")
+    leave = leave_request_collection.find_one({"_id": ObjectId(leave_id)})
+    if not leave:
+        raise HTTPException(404, "Leave application not found")
+
+    group_id = leave.get("leaveGroupId")
+    rows = list(leave_request_collection.find({"leaveGroupId": group_id}).sort("date", 1)) if group_id else [leave]
+    if not rows:
+        rows = [leave]
+
+    row_ids = [str(r["_id"]) for r in rows]
+    emp_id = clean_id(leave.get("employeeId"))
+    dates = sorted({str(r.get("date") or "").strip() for r in rows if r.get("date")})
+
+    events = []
+
+    def add_event(ts, category, title, actor="", role="", detail="", status="", mail_info=None, date_ref=""):
+        if isinstance(ts, datetime):
+            ts_iso = ts.isoformat()
+            ts_disp = ts.strftime("%d-%b-%Y %H:%M")
+        else:
+            ts_str = str(ts or "").strip()
+            ts_iso = ts_str
+            ts_disp = _format_pdf_dt(ts_str)
+        events.append({
+            "timestamp": ts_iso,
+            "displayTime": ts_disp,
+            "category": category,
+            "title": title,
+            "actor": actor,
+            "role": role,
+            "detail": detail,
+            "status": status,
+            "mail": mail_info,
+            "date": date_ref,
+        })
+
+    # 1. Leave submission
+    add_event(
+        leave.get("createdOn"),
+        "Application",
+        "Leave Application Submitted",
+        actor=f"{leave.get('name') or emp_id} ({emp_id})",
+        role="Applicant",
+        detail=f"{leave.get('leaveType') or 'Leave'} · {len(rows)} day(s): {', '.join(dates)} · Reason: {leave.get('reason') or '-'}",
+        status="Submitted",
+        date_ref=", ".join(dates),
+    )
+
+    # 2. Organization approval chain
+    for step in (leave.get("approvalChain") or []):
+        if step.get("status") != "Pending" or step.get("actedOn"):
+            acted_id = clean_id(step.get("actedBy"))
+            acted_emp = employee_by_id(acted_id) if acted_id else {}
+            add_event(
+                step.get("actedOn"),
+                "Approval",
+                f"{step.get('level') or 'Organization'} {step.get('status')}",
+                actor=f"{acted_emp.get('name') or acted_id} ({acted_id})" if acted_id else "Authority",
+                role=step.get("level") or "Approver",
+                detail=step.get("comment") or step.get("status") or "",
+                status=step.get("status") or "",
+            )
+
+    for row in rows:
+        r_date = str(row.get("date") or "")
+        # 3. Replacement / SIC / DIC / Review decisions
+        for dec in (row.get("replacementDecisionHistory") or []):
+            stage = str(dec.get("stage") or "Decision")
+            d_by = clean_id(dec.get("decidedBy"))
+            d_name = dec.get("decidedByName") or d_by
+            add_event(
+                dec.get("decidedOn"),
+                "Approval",
+                f"{stage} Decision (Repl. Req: {'Yes' if dec.get('required') else 'No'})",
+                actor=f"{d_name} ({d_by})" if d_by else d_name,
+                role=stage,
+                detail=dec.get("comment") or "-",
+                status="Required" if dec.get("required") else "Not Required",
+                date_ref=r_date,
+            )
+
+        # 4. Replacement assignment history on leave doc
+        for hist in (row.get("replacementAssignmentHistory") or []):
+            rep_id = clean_id(hist.get("employeeId"))
+            rep_name = hist.get("name") or rep_id
+            assigned_ts = hist.get("assignedOn") or hist.get("allocatedAt")
+            if assigned_ts:
+                add_event(
+                    assigned_ts,
+                    "Replacement",
+                    f"Replacement Assigned: {rep_name} ({rep_id})",
+                    actor=hist.get("mode") or "System",
+                    role="Replacement",
+                    detail=f"Shift: {hist.get('assignedDuty') or '-'} · Mode: {hist.get('mode') or '-'}",
+                    status=hist.get("status") or "Assigned",
+                    date_ref=r_date,
+                )
+            if hist.get("releasedOn"):
+                add_event(
+                    hist.get("releasedOn"),
+                    "Cancellation",
+                    f"Replacement Released / Cancelled: {rep_name} ({rep_id})",
+                    actor=clean_id(hist.get("releasedBy")),
+                    role=hist.get("releasedByRole") or "Admin",
+                    detail=hist.get("releaseReason") or "Released",
+                    status="Released",
+                    date_ref=r_date,
+                )
+
+        # 5. Rejection & Cancellation history
+        for rej in (row.get("rejectionHistory") or []):
+            add_event(
+                rej.get("rejectedOn") or rej.get("date"),
+                "Rejection",
+                "Leave Rejected",
+                actor=str(rej.get("rejectedByName") or rej.get("rejectedBy") or ""),
+                role=str(rej.get("stage") or "Authority"),
+                detail=str(rej.get("comment") or rej.get("reason") or "Rejected"),
+                status="Rejected",
+                date_ref=r_date,
+            )
+        for can in (row.get("cancellationHistory") or []):
+            add_event(
+                can.get("cancelledOn"),
+                "Cancellation",
+                "Leave Cancelled",
+                actor=str(can.get("cancelledBy") or ""),
+                role=str(can.get("cancelledByRole") or ""),
+                detail=f"Previous status: {can.get('previousFinalStatus') or '-'}",
+                status="Cancelled",
+                date_ref=r_date,
+            )
+
+    # 6. Duty Notification records & mail deliveries
+    from crew_legacy.database.database_mongo import duty_notification_collection, duty_switch_collection, duty_denial_collection
+    notifs = list(duty_notification_collection.find({"leaveId": {"$in": row_ids}}).sort("createdAt", 1))
+    for n in notifs:
+        n_emp = f"{n.get('employeeName') or n.get('employeeId')} ({n.get('employeeId')})"
+        n_date = str(n.get("date") or "")
+        for dh in (n.get("decisionHistory") or []):
+            act = str(dh.get("action") or "Action")
+            add_event(
+                dh.get("actedAt"),
+                "Notification",
+                f"Duty {act}: {n_emp}",
+                actor=clean_id(dh.get("actedBy")),
+                role=str(dh.get("actorRole") or ""),
+                detail=dh.get("reason") or f"{n.get('assignedDuty') or ''} ({n.get('groupName') or ''})",
+                status=act,
+                date_ref=n_date,
+            )
+        md = n.get("mailDelivery")
+        if isinstance(md, dict) and md.get("attemptedAt"):
+            add_event(
+                md.get("attemptedAt"),
+                "Mail",
+                f"Mail ({md.get('status')}): {md.get('subject') or 'Duty Mail'}",
+                actor=str(md.get("triggeredBy") or "SYSTEM"),
+                role="Mailer",
+                detail=md.get("error") or f"Recipients: {md.get('recipientCount', 0)}",
+                status=str(md.get("status") or ""),
+                mail_info={"subject": md.get("subject"), "recipients": md.get("recipients"), "status": md.get("status")},
+                date_ref=n_date,
+            )
+        cmd = n.get("cancellationMailDelivery")
+        if isinstance(cmd, dict) and cmd.get("attemptedAt"):
+            add_event(
+                cmd.get("attemptedAt"),
+                "Mail",
+                f"Cancellation Mail ({cmd.get('status')}): {cmd.get('subject') or 'Re: Duty Cancelled'}",
+                actor=str(cmd.get("triggeredBy") or "SYSTEM"),
+                role="Mailer",
+                detail=cmd.get("error") or f"Recipients: {cmd.get('recipientCount', 0)} · Reason: {cmd.get('reason') or '-'}",
+                status=str(cmd.get("status") or ""),
+                mail_info={"subject": cmd.get("subject"), "recipients": cmd.get("recipients"), "status": cmd.get("status"), "threadedReply": cmd.get("threadedReply")},
+                date_ref=n_date,
+            )
+
+    # 7. Duty switch / deletion audits
+    switches = list(duty_switch_collection.find({
+        "$or": [
+            {"leaveId": {"$in": row_ids}},
+            {"replacedEmployeeId": emp_id, "date": {"$in": dates}},
+        ]
+    }).sort("changedOn", 1))
+    for sw in switches:
+        add_event(
+            sw.get("changedOn"),
+            "Audit",
+            sw.get("source") or sw.get("switchType") or "Duty Switch",
+            actor=clean_id(sw.get("changedBy")),
+            role="Admin / System",
+            detail=f"{sw.get('employeeName') or sw.get('employeeId') or ''} · {sw.get('reason') or ''}",
+            status=sw.get("direction") or "Updated",
+            date_ref=str(sw.get("date") or ""),
+        )
+
+    # 8. Duty denials / exclusions
+    denials = list(duty_denial_collection.find({"leaveId": {"$in": row_ids}}).sort("createdAt", 1))
+    for dn in denials:
+        add_event(
+            dn.get("createdAt"),
+            "Exclusion",
+            f"Excluded / Denied: {dn.get('employeeName') or dn.get('employeeId')} ({dn.get('employeeId')})",
+            actor=clean_id(dn.get("deniedBy")),
+            role=str(dn.get("deniedByRole") or ""),
+            detail=dn.get("reason") or "-",
+            status=dn.get("status") or "Denied",
+            date_ref=str(dn.get("date") or ""),
+        )
+
+    events.sort(key=lambda e: str(e.get("timestamp") or ""))
+    return {
+        "leaveId": leave_id,
+        "employeeId": emp_id,
+        "employeeName": leave.get("name") or emp_id,
+        "dates": dates,
+        "events": events,
+    }

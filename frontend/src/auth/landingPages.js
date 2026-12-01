@@ -30,6 +30,7 @@ export const LANDING_PAGE_OPTIONS = [
   { value: "/admin/user-access", label: "User Access Control", pageKey: "user_access" },
   { value: "/admin/mail-settings", label: "Mail & Integration Settings", pageKey: "mail_settings" },
   { value: "/admin/audit-trail", label: "Portal Audit Trail", pageKey: "audit_trail" },
+  { value: "/crew/reports?tab=leave-duty-segregation", label: "Crew Reports — Leave & Duty Segregation", pageKey: "admin_leave_duty_report" },
 ];
 
 export const availableLandingPages = (permissions = {}) => LANDING_PAGE_OPTIONS.filter(

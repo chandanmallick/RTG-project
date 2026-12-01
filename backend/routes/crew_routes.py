@@ -494,6 +494,7 @@ def calendar_view(start_date: str = Query(...), end_date: str = Query(...)):
             "_id": 0,
             "employeeId": 1,
             "name": 1,
+            "designation": 1,
             "date": 1,
             "assignedDuty": 1,
             "groupName": 1,
@@ -505,6 +506,7 @@ def calendar_view(start_date: str = Query(...), end_date: str = Query(...)):
             "trainingFinal": 1,
             "trainingOriginalAssignment": 1,
             "replacementMode": 1,
+            "additionalManpower": 1,
             "sportsName": 1,
             "sportsApplicationId": 1,
             "replacementDuty": 1,
@@ -520,6 +522,16 @@ def calendar_view(start_date: str = Query(...), end_date: str = Query(...)):
             "exchangeStatus": 1,
         },
     ))
+    extra_members = {}
+    for rec in records:
+        eid = employee_id(rec)
+        if eid and eid not in roster_employee_ids:
+            extra_members.setdefault(eid, {
+                "employeeId": eid,
+                "name": rec.get("name") or eid,
+                "designation": rec.get("designation") or "Staff",
+                "IsSIC": False,
+            })
     # A replacement can be selected from employees who are not members of the
     # published shift roster. Fetch those assignments separately so the leave
     # employee's calendar cell can still show who is covering the duty.
@@ -875,6 +887,7 @@ def calendar_view(start_date: str = Query(...), end_date: str = Query(...)):
                 "duties": {date: {**daily.get((emp_id, date), {"shift": "-", "leaveType": None, "leaveStatus": None, "trainingName": None, "replacementEmployee": None, "replacementFor": None}), "isHoliday": date in holiday_map, "holidayName": holiday_map.get(date)} for date in dates},
             })
         output.append({"groupName": group_name, "employees": crew})
+
     return output
 
 

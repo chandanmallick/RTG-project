@@ -1306,8 +1306,25 @@ def normalize_members(members):
     return normalized
 
 
-def sync_holiday_comp_off_for_roster_date(date_str: str, holiday_name: str = "Holiday") -> dict:
-    """Award roster C-OFF when a holiday is added after a final roster exists."""
+def _is_operational_shift_duty(value: str) -> bool:
+    duty = str(value or "").strip().upper()
+    return duty in {"MORNING", "EVENING", "NIGHT", "M1", "M2", "E1", "E2", "N1", "N2"}
+
+
+def sync_holiday_comp_off_for_roster_date(
+    date_str: str,
+    holiday_name: str = "Holiday",
+    allow_future: bool = False,
+) -> dict:
+    """Award roster C-OFF for a holiday date, excluding staff on leave/sports/training."""
+    date_str = str(date_str or "").strip()
+    if not date_str:
+        return {"created": 0, "eligible": 0, "skippedOnLeave": 0, "rosterId": None}
+
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    if not allow_future and date_str > today_str:
+        return {"created": 0, "eligible": 0, "skippedOnLeave": 0, "rosterId": None, "skippedFuture": True}
+
     roster = roster_master_collection.find_one(
         {
             "startDate": {"$lte": date_str},
@@ -1316,29 +1333,105 @@ def sync_holiday_comp_off_for_roster_date(date_str: str, holiday_name: str = "Ho
         },
         sort=[("createdOn", -1)],
     )
-    if not roster:
-        return {"created": 0, "eligible": 0, "rosterId": None}
 
-    group_details = {item.get("groupName"): item for item in (roster.get("groupDetails") or [])}
-    eligible = []
-    for group in roster.get("data") or []:
-        group_name = group.get("groupName")
-        shift = str((group.get("data") or {}).get(date_str) or "").strip()
-        if not shift or shift.upper() in {"OFF", "O", "O1", "O2"}:
-            continue
-        detail = group_details.get(group_name) or {}
-        people = [*(detail.get("members") or [])]
-        if detail.get("shiftInCharge"):
-            people.append(detail["shiftInCharge"])
-        for person in people:
-            employee_id = str(person.get("employeeId") or person.get("userId") or "").strip()
-            if employee_id:
-                eligible.append((employee_id, person, group_name, shift))
+    daily_records = list(employee_daily_collection.find({"date": date_str}))
+    if not roster and not daily_records:
+        return {"created": 0, "eligible": 0, "skippedOnLeave": 0, "rosterId": None}
+
+    from crew_legacy.database.database_mongo import leave_request_collection
+    on_leave_ids = set()
+    for lv in leave_request_collection.find({
+        "date": date_str,
+        "finalStatus": "Approved",
+    }):
+        if not lv.get("stationLeaveOnly"):
+            eid = str(lv.get("employeeId") or "").strip()
+            if eid:
+                on_leave_ids.add(eid)
+
+    daily_by_emp = {}
+    for rec in daily_records:
+        eid = str(rec.get("employeeId") or "").strip()
+        if eid:
+            daily_by_emp[eid] = rec
+            duty_upper = str(rec.get("assignedDuty") or "").strip().upper()
+            actual_upper = str(rec.get("actualStatus") or "").strip().upper()
+            if (
+                (rec.get("leaveStatus") == "Approved" and not rec.get("stationLeaveOnly"))
+                or duty_upper in {"SPORTS", "TRAINING", "TR", "S"}
+                or actual_upper in {"SPORTS", "TRAINING", "TR", "S", "LEAVE"}
+            ):
+                on_leave_ids.add(eid)
+
+    eligible_map = {}
+    skipped_on_leave = 0
+
+    active_groups = list(roster_group_collection.find(
+        {"isActive": True},
+        {"groupName": 1, "shiftInCharge": 1, "members": 1},
+    ))
+    active_group_names = {str(g.get("groupName") or "").strip() for g in active_groups if str(g.get("groupName") or "").strip()}
+    active_member_ids = set()
+    for g in active_groups:
+        sic_id = str((g.get("shiftInCharge") or {}).get("employeeId") or "").strip()
+        if sic_id:
+            active_member_ids.add(sic_id)
+        for m in g.get("members") or []:
+            mid = str(m.get("employeeId") or "").strip()
+            if mid:
+                active_member_ids.add(mid)
+
+    # Rule 9: Every Holiday adds 1 C-OFF to Shift Group Person (any duty, only if in an active group)
+    if roster:
+        group_details = {item.get("groupName"): item for item in (roster.get("groupDetails") or [])}
+        for group in roster.get("data") or []:
+            group_name = str(group.get("groupName") or "").strip()
+            if active_group_names and group_name not in active_group_names:
+                continue
+            shift = str((group.get("data") or {}).get(date_str) or "").strip()
+            detail = group_details.get(group_name) or {}
+            people = [*(detail.get("members") or [])]
+            if detail.get("shiftInCharge"):
+                people.append(detail["shiftInCharge"])
+            for person in people:
+                employee_id = str(person.get("employeeId") or person.get("userId") or "").strip()
+                if not employee_id:
+                    continue
+                if active_member_ids and employee_id not in active_member_ids:
+                    continue
+                if employee_id in on_leave_ids:
+                    skipped_on_leave += 1
+                    continue
+                eligible_map[employee_id] = (person, group_name, shift or "Holiday")
+
+    for employee_id, rec in daily_by_emp.items():
+        if employee_id in on_leave_ids:
+            continue
+        group_name = str(rec.get("groupName") or "").strip()
+        if active_member_ids and employee_id not in active_member_ids:
+            continue
+        if active_group_names and group_name not in active_group_names and employee_id not in active_member_ids:
+            continue
+        duty = str(rec.get("assignedDuty") or "").strip()
+        if employee_id not in eligible_map:
+            eligible_map[employee_id] = (
+                {"name": rec.get("name") or employee_id, "designation": rec.get("designation")},
+                group_name,
+                duty or "Holiday",
+            )
 
     created = 0
     now = datetime.utcnow()
-    roster_id = str(roster["_id"])
-    for employee_id, person, group_name, shift in eligible:
+    roster_id = str(roster["_id"]) if roster else None
+
+    for eid in on_leave_ids:
+        if eid in daily_by_emp:
+            employee_daily_collection.update_one(
+                {"employeeId": eid, "date": date_str},
+                {"$set": {"isHoliday": "Y", "holidayName": holiday_name, "compensatoryOffEligible": "No", "updatedOn": now}},
+            )
+
+    for employee_id, (person, group_name, shift) in eligible_map.items():
         employee_daily_collection.update_one(
             {"employeeId": employee_id, "date": date_str},
             {"$set": {"isHoliday": "Y", "holidayName": holiday_name, "compensatoryOffEligible": "Yes", "updatedOn": now}},
@@ -1346,18 +1439,56 @@ def sync_holiday_comp_off_for_roster_date(date_str: str, holiday_name: str = "Ho
         result = compensatory_off_collection.update_one(
             {"employeeId": employee_id, "$or": [{"date": date_str}, {"earnedDate": date_str}]},
             {"$setOnInsert": {
-                "employeeId": employee_id, "employeeName": person.get("name"),
-                "designation": person.get("designation"), "groupName": group_name,
-                "date": date_str, "earnedDate": date_str,
-                "expiryDate": f"{int(date_str[:4]) + 1}-03-31", "status": "Available",
-                "reason": holiday_name, "type": "C-OFF", "createdOn": now,
+                "employeeId": employee_id,
+                "employeeName": person.get("name"),
+                "designation": person.get("designation"),
+                "groupName": group_name,
+                "date": date_str,
+                "earnedDate": date_str,
+                "expiryDate": calculate_expiry(date_str),
+                "status": "Available",
+                "reason": holiday_name,
+                "type": "C-OFF",
+                "createdOn": now,
                 "rosterId": roster_id,
                 "reference": {"type": "Roster Holiday", "rosterId": roster_id, "groupName": group_name, "shift": shift},
             }},
             upsert=True,
         )
         created += int(bool(result.upserted_id))
-    return {"created": created, "eligible": len(eligible), "rosterId": roster_id}
+
+    return {
+        "date": date_str,
+        "holidayName": holiday_name,
+        "created": created,
+        "eligible": len(eligible_map),
+        "skippedOnLeave": skipped_on_leave,
+        "rosterId": roster_id,
+    }
+
+
+def sync_all_holiday_comp_offs(up_to_date: str | None = None) -> dict:
+    """Evaluate all configured holidays up to today and award missing C-OFF credits."""
+    from crew_legacy.database.database_mongo import holiday_master_collection
+    cutoff = str(up_to_date or datetime.now().strftime("%Y-%m-%d")).strip()
+    holidays = list(holiday_master_collection.find({"date": {"$lte": cutoff}}).sort("date", 1))
+    total_created = 0
+    details = []
+    for h in holidays:
+        d_str = str(h.get("date") or "").strip()
+        h_name = str(h.get("holidayName") or h.get("name") or "Holiday").strip()
+        if not d_str:
+            continue
+        res = sync_holiday_comp_off_for_roster_date(d_str, h_name, allow_future=False)
+        total_created += res.get("created", 0)
+        details.append(res)
+    return {
+        "holidaysChecked": len(details),
+        "created": total_created,
+        "cutoffDate": cutoff,
+        "details": details,
+    }
+
 
 @router.get("/calendar-view")
 def get_calendar_view(

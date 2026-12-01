@@ -64,22 +64,25 @@ function DiffBadge({ todayVal, compVal, unit = "" }) {
   const sign = isPositive ? "+" : "";
   const color = isPositive ? "#15803D" : "#DC2626";
   const bg = isPositive ? "#DCFCE7" : "#FEE2E2";
+  const diffStr = Math.abs(diff) >= 100 ? diff.toFixed(1) : diff.toFixed(2);
 
   return (
-    <span
+    <div
       style={{
         display: "inline-block",
-        fontSize: "10.5px",
+        fontSize: "8px",
         fontWeight: 800,
         color,
         background: bg,
-        padding: "1px 5px",
-        borderRadius: "4px",
-        marginLeft: "4px",
+        padding: "1px 3px",
+        borderRadius: "3px",
+        whiteSpace: "nowrap",
+        lineHeight: 1.1,
+        marginTop: "1px",
       }}
     >
-      ({sign}{diff.toFixed(2)}{unit} • {sign}{pct.toFixed(1)}%)
-    </span>
+      ({sign}{diffStr}{unit} • {sign}{pct.toFixed(1)}%)
+    </div>
   );
 }
 
@@ -704,25 +707,32 @@ export default function DailyMobileBriefing() {
                                     sicList.map((p, i) => (
                                       <span key={i} style={{ marginLeft: "4px" }}>
                                         {p.on_leave ? (
-                                          <s style={{ color: "#94A3B8" }}>{p.name}</s>
+                                          <span>
+                                            <s style={{ color: "#94A3B8" }}>{p.name}</s>
+                                            {p.leave_type && (
+                                              <span style={{ fontSize: "9.5px", color: "#DC2626", fontWeight: 700, marginLeft: "3px" }}>
+                                                ({p.leave_type})
+                                              </span>
+                                            )}
+                                          </span>
                                         ) : (
                                           p.name
                                         )}{" "}
                                         {p.on_leave && p.replacement_name && (
-                                          <span style={{ background: "#FEF3C7", color: "#92400E", fontSize: "10px", padding: "1px 5px", borderRadius: "4px", border: "1px solid #FCD34D" }}>
+                                          <span style={{ background: "#FEF3C7", color: "#92400E", fontSize: "10px", fontWeight: 700, padding: "1px 5px", borderRadius: "4px", border: "1px solid #FCD34D" }}>
                                             [Rep: {p.replacement_name}]
                                           </span>
                                         )}
                                         {p.on_leave && p.flashing_r && (
-                                          <span style={{ background: "#FEE2E2", color: "#B91C1C", fontSize: "10px", padding: "1px 5px", borderRadius: "4px", border: "1px solid #FCA5A5" }}>
+                                          <span style={{ background: "#FEE2E2", color: "#B91C1C", fontSize: "10px", fontWeight: 800, padding: "1px 5px", borderRadius: "4px", border: "1px solid #FCA5A5" }}>
                                             [⚠ Flashing R / Replacement Needed]
                                           </span>
                                         )}
                                         {!p.on_leave && p.acting_sic && (
-                                          <span style={{ color: "#D97706", fontSize: "10px" }}>(Acting SIC)</span>
+                                          <span style={{ color: "#D97706", fontSize: "10px", fontWeight: 800 }}>(Acting SIC)</span>
                                         )}
                                         {!p.on_leave && !p.acting_sic && (
-                                          <span style={{ color: "#0057B7", fontSize: "10px" }}>(SIC)</span>
+                                          <span style={{ color: "#0057B7", fontSize: "10px", fontWeight: 800 }}>(SIC)</span>
                                         )}
                                       </span>
                                     ))
@@ -736,18 +746,30 @@ export default function DailyMobileBriefing() {
                                   engList.map((e, ei) => (
                                     <span key={ei} style={{ marginRight: "6px" }}>
                                       {e.on_leave ? (
-                                        <s style={{ color: "#94A3B8" }}>{e.name}</s>
+                                        <span>
+                                          <s style={{ color: "#94A3B8" }}>{e.name}</s>
+                                          {e.leave_type && (
+                                            <span style={{ fontSize: "9.5px", color: "#DC2626", fontWeight: 700, marginLeft: "3px" }}>
+                                              ({e.leave_type})
+                                            </span>
+                                          )}
+                                        </span>
                                       ) : (
                                         e.name
                                       )}
                                       {e.on_leave && e.replacement_name && (
-                                        <span style={{ background: "#FEF3C7", color: "#92400E", fontSize: "10px", padding: "1px 5px", borderRadius: "4px", border: "1px solid #FCD34D", marginLeft: "3px" }}>
+                                        <span style={{ background: "#FEF3C7", color: "#92400E", fontSize: "10px", fontWeight: 700, padding: "1px 5px", borderRadius: "4px", border: "1px solid #FCD34D", marginLeft: "3px" }}>
                                           [Rep: {e.replacement_name}]
                                         </span>
                                       )}
                                       {e.on_leave && e.flashing_r && (
-                                        <span style={{ background: "#FEE2E2", color: "#B91C1C", fontSize: "10px", padding: "1px 5px", borderRadius: "4px", border: "1px solid #FCA5A5", marginLeft: "3px" }}>
+                                        <span style={{ background: "#FEE2E2", color: "#B91C1C", fontSize: "10px", fontWeight: 800, padding: "1px 5px", borderRadius: "4px", border: "1px solid #FCA5A5", marginLeft: "3px" }}>
                                           [⚠ Flashing R / Replacement Needed]
+                                        </span>
+                                      )}
+                                      {!e.on_leave && e.is_replacement_duty && (
+                                        <span style={{ background: "#FEF3C7", color: "#92400E", fontSize: "10px", fontWeight: 700, padding: "1px 4px", borderRadius: "4px", border: "1px solid #FCD34D", marginLeft: "3px" }}>
+                                          [Rep]
                                         </span>
                                       )}
                                       {ei < engList.length - 1 ? "," : ""}
@@ -921,13 +943,14 @@ export default function DailyMobileBriefing() {
                         <span style={{ fontSize: "13px", fontWeight: 800, color: "#64748B" }}>MU</span>
                       </div>
 
-                      {/* Comparison metric chips */}
+                      {/* Comparison metric chips (Side-by-Side Compact) */}
                       <div
                         style={{
                           display: "grid",
                           gridTemplateColumns:
-                            selectedMetric === "all" ? "1fr 1fr 1fr" : "1fr",
-                          gap: "8px",
+                            selectedMetric === "all" ? "repeat(3, minmax(0, 1fr))" : "1fr",
+                          gap: "5px",
+                          marginTop: "4px",
                         }}
                       >
                         {(selectedMetric === "all" || selectedMetric === "yesterday") && (
@@ -935,15 +958,16 @@ export default function DailyMobileBriefing() {
                             style={{
                               background: "#FFFFFF",
                               border: "1px solid #E2E8F0",
-                              borderRadius: "10px",
-                              padding: "8px",
+                              borderRadius: "8px",
+                              padding: "5px 2px",
                               textAlign: "center",
+                              minWidth: 0,
                             }}
                           >
-                            <div style={{ color: "#64748B", fontSize: "9.5px", fontWeight: 700, textTransform: "uppercase" }}>
+                            <div style={{ color: "#64748B", fontSize: "8px", fontWeight: 700, textTransform: "uppercase", lineHeight: 1.1, marginBottom: "1px" }}>
                               Yesterday
                             </div>
-                            <div style={{ fontWeight: 900, fontSize: "13px", color: "#0F172A", margin: "2px 0" }}>
+                            <div style={{ fontWeight: 900, fontSize: "12px", color: "#0F172A", margin: "1px 0", lineHeight: 1.1 }}>
                               {formatNum(yesterday, 1)}
                             </div>
                             <DiffBadge todayVal={opDay} compVal={yesterday} />
@@ -955,15 +979,16 @@ export default function DailyMobileBriefing() {
                             style={{
                               background: "#FFFFFF",
                               border: "1px solid #E2E8F0",
-                              borderRadius: "10px",
-                              padding: "8px",
+                              borderRadius: "8px",
+                              padding: "5px 2px",
                               textAlign: "center",
+                              minWidth: 0,
                             }}
                           >
-                            <div style={{ color: "#64748B", fontSize: "9.5px", fontWeight: 700, textTransform: "uppercase" }}>
+                            <div style={{ color: "#64748B", fontSize: "8px", fontWeight: 700, textTransform: "uppercase", lineHeight: 1.1, marginBottom: "1px" }}>
                               7-Day Avg
                             </div>
-                            <div style={{ fontWeight: 900, fontSize: "13px", color: "#0F172A", margin: "2px 0" }}>
+                            <div style={{ fontWeight: 900, fontSize: "12px", color: "#0F172A", margin: "1px 0", lineHeight: 1.1 }}>
                               {formatNum(avg7, 1)}
                             </div>
                             <DiffBadge todayVal={opDay} compVal={avg7} />
@@ -975,15 +1000,16 @@ export default function DailyMobileBriefing() {
                             style={{
                               background: "#FFFFFF",
                               border: "1px solid #E2E8F0",
-                              borderRadius: "10px",
-                              padding: "8px",
+                              borderRadius: "8px",
+                              padding: "5px 2px",
                               textAlign: "center",
+                              minWidth: 0,
                             }}
                           >
-                            <div style={{ color: "#64748B", fontSize: "9.5px", fontWeight: 700, textTransform: "uppercase" }}>
+                            <div style={{ color: "#64748B", fontSize: "8px", fontWeight: 700, textTransform: "uppercase", lineHeight: 1.1, marginBottom: "1px" }}>
                               Last Year
                             </div>
-                            <div style={{ fontWeight: 900, fontSize: "13px", color: "#0F172A", margin: "2px 0" }}>
+                            <div style={{ fontWeight: 900, fontSize: "12px", color: "#0F172A", margin: "1px 0", lineHeight: 1.1 }}>
                               {formatNum(lastYear, 1)}
                             </div>
                             <DiffBadge todayVal={opDay} compVal={lastYear} />
@@ -1098,28 +1124,29 @@ export default function DailyMobileBriefing() {
                         <div
                           style={{
                             display: "grid",
-                            gridTemplateColumns: selectedMetric === "all" ? "1fr 1fr 1fr" : "1fr",
-                            gap: "8px",
+                            gridTemplateColumns: selectedMetric === "all" ? "repeat(3, minmax(0, 1fr))" : "1fr",
+                            gap: "5px",
+                            marginTop: "4px",
                           }}
                         >
                           {(selectedMetric === "all" || selectedMetric === "yesterday") && (
-                            <div style={{ background: "#FFFFFF", border: "1px solid #E2E8F0", borderRadius: "10px", padding: "8px", textAlign: "center" }}>
-                              <div style={{ color: "#64748B", fontSize: "9.5px", fontWeight: 700, textTransform: "uppercase" }}>Yesterday</div>
-                              <div style={{ fontWeight: 900, fontSize: "13px", color: "#0F172A", margin: "2px 0" }}>{formatNum(yestD, 0)}</div>
+                            <div style={{ background: "#FFFFFF", border: "1px solid #E2E8F0", borderRadius: "8px", padding: "5px 2px", textAlign: "center", minWidth: 0 }}>
+                              <div style={{ color: "#64748B", fontSize: "8px", fontWeight: 700, textTransform: "uppercase", lineHeight: 1.1, marginBottom: "1px" }}>Yesterday</div>
+                              <div style={{ fontWeight: 900, fontSize: "12px", color: "#0F172A", margin: "1px 0", lineHeight: 1.1 }}>{formatNum(yestD, 0)}</div>
                               <DiffBadge todayVal={opD} compVal={yestD} unit=" MW" />
                             </div>
                           )}
                           {(selectedMetric === "all" || selectedMetric === "avg7") && (
-                            <div style={{ background: "#FFFFFF", border: "1px solid #E2E8F0", borderRadius: "10px", padding: "8px", textAlign: "center" }}>
-                              <div style={{ color: "#64748B", fontSize: "9.5px", fontWeight: 700, textTransform: "uppercase" }}>7-Day Avg</div>
-                              <div style={{ fontWeight: 900, fontSize: "13px", color: "#0F172A", margin: "2px 0" }}>{formatNum(avg7D, 0)}</div>
+                            <div style={{ background: "#FFFFFF", border: "1px solid #E2E8F0", borderRadius: "8px", padding: "5px 2px", textAlign: "center", minWidth: 0 }}>
+                              <div style={{ color: "#64748B", fontSize: "8px", fontWeight: 700, textTransform: "uppercase", lineHeight: 1.1, marginBottom: "1px" }}>7-Day Avg</div>
+                              <div style={{ fontWeight: 900, fontSize: "12px", color: "#0F172A", margin: "1px 0", lineHeight: 1.1 }}>{formatNum(avg7D, 0)}</div>
                               <DiffBadge todayVal={opD} compVal={avg7D} unit=" MW" />
                             </div>
                           )}
                           {(selectedMetric === "all" || selectedMetric === "last_year") && (
-                            <div style={{ background: "#FFFFFF", border: "1px solid #E2E8F0", borderRadius: "10px", padding: "8px", textAlign: "center" }}>
-                              <div style={{ color: "#64748B", fontSize: "9.5px", fontWeight: 700, textTransform: "uppercase" }}>Last Year</div>
-                              <div style={{ fontWeight: 900, fontSize: "13px", color: "#0F172A", margin: "2px 0" }}>{formatNum(lastYearD, 0)}</div>
+                            <div style={{ background: "#FFFFFF", border: "1px solid #E2E8F0", borderRadius: "8px", padding: "5px 2px", textAlign: "center", minWidth: 0 }}>
+                              <div style={{ color: "#64748B", fontSize: "8px", fontWeight: 700, textTransform: "uppercase", lineHeight: 1.1, marginBottom: "1px" }}>Last Year</div>
+                              <div style={{ fontWeight: 900, fontSize: "12px", color: "#0F172A", margin: "1px 0", lineHeight: 1.1 }}>{formatNum(lastYearD, 0)}</div>
                               <DiffBadge todayVal={opD} compVal={lastYearD} unit=" MW" />
                             </div>
                           )}

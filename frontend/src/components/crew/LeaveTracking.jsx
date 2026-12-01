@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
-import { Alert, Box, Button, Checkbox, Chip, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, Paper, Stack, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, TextField, Tooltip, Typography } from "@mui/material";
+import { Alert, Box, Button, Checkbox, Chip, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, IconButton, Paper, Stack, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, TextField, Tooltip, Typography } from "@mui/material";
 import dayjs from "dayjs";
-import { RotateCcw } from "lucide-react";
+import { RotateCcw, Download, Eye } from "lucide-react";
 import api from "../../crewLegacy/api";
 
 import LeaveProgress from "./LeaveProgress";
@@ -16,6 +16,38 @@ export default function LeaveTracking({ leave, onCancel, onCancelGroup, busy, gr
   const [open, setOpen] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [selectedDates, setSelectedDates] = useState([]);
+  const [downloadingCopy, setDownloadingCopy] = useState(false);
+  const [isAdminUser, setIsAdminUser] = useState(false);
+  const [chronologyOpen, setChronologyOpen] = useState(false);
+  const [chronologyLoading, setChronologyLoading] = useState(false);
+  const [chronologyEvents, setChronologyEvents] = useState([]);
+  const [chronologyError, setChronologyError] = useState("");
+
+  const isFinalized = useMemo(
+    () => ["Approved", "Rejected", "Cancelled"].includes(leave?.finalStatus) || (groupRows || []).some(r => ["Approved", "Rejected", "Cancelled"].includes(r.finalStatus)),
+    [leave, groupRows],
+  );
+
+  const downloadFinalCopy = async () => {
+    if (!leave?.id || demo) return;
+    setDownloadingCopy(true);
+    try {
+      const response = await api.get(`/leave/download-copy/${leave.id}`, { responseType: "blob" });
+      const blob = new Blob([response.data], { type: "application/pdf" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `Leave_Application_${leave.employeeId || "copy"}_${leave.date || "final"}.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      alert(err.response?.data?.detail || "Unable to download leave application copy.");
+    } finally {
+      setDownloadingCopy(false);
+    }
+  };
 
   // Every row sharing this application (same leaveGroupId, or the sibling rows
   // the caller resolved for legacy records). Used to cancel the whole
@@ -200,7 +232,34 @@ export default function LeaveTracking({ leave, onCancel, onCancelGroup, busy, gr
   useEffect(() => {
     if (!open) return;
     setSelectedDates([]);
-  }, [open, activeRows]);
+    setChronologyOpen(false);
+    setChronologyEvents([]);
+    setChronologyError("");
+    if (!demo) {
+      api.get("/leave/my-role")
+        .then(res => setIsAdminUser(Boolean(res.data?.isAdmin)))
+        .catch(() => setIsAdminUser(false));
+    }
+  }, [open, activeRows, demo]);
+
+  const loadExtendedChronology = async () => {
+    if (!leave?.id || demo) return;
+    if (chronologyOpen && chronologyEvents.length > 0) {
+      setChronologyOpen(false);
+      return;
+    }
+    setChronologyOpen(true);
+    setChronologyLoading(true);
+    setChronologyError("");
+    try {
+      const res = await api.get(`/leave/admin-chronology/${leave.id}`);
+      setChronologyEvents(res.data?.events || []);
+    } catch (err) {
+      setChronologyError(err.response?.data?.detail || "Unable to load extended chronology.");
+    } finally {
+      setChronologyLoading(false);
+    }
+  };
 
   const toggleDate = (date, checked) => setSelectedDates(current => (
     checked ? Array.from(new Set([...current, date])) : current.filter(value => value !== date)
@@ -224,10 +283,37 @@ export default function LeaveTracking({ leave, onCancel, onCancelGroup, busy, gr
   };
 
   return <>
-    <LeaveDelete rows={applicationRows} busy={busy} demo={demo} onUpdated={onUpdated} onDemoDelete={onDemoDelete} />
-    <Button size="small" onClick={() => { setExpanded(false); setOpen(true); }}>Track leave</Button>
-    {showDateManagement && activeRows.length > 0 && <Button size="small" onClick={() => { setExpanded(true); setOpen(true); }}>{selectedDatesOnly ? "Cancel selected dates" : applicationRows.some(row => row.finalStatus === "Approved") ? "Approved leave dates" : "Manage dates"}</Button>}
-    {!selectedDatesOnly && <LeavePeriodEditor leave={leave} groupRows={applicationRows} demo={demo} onUpdated={onUpdated} onDemoEdit={onDemoEdit} />}
+    <Stack direction="row" spacing={0.25} alignItems="center" justifyContent="center" flexWrap="nowrap">
+      <LeaveDelete rows={applicationRows} busy={busy} demo={demo} onUpdated={onUpdated} onDemoDelete={onDemoDelete} />
+      <Tooltip title="Track leave & dates" arrow>
+        <IconButton
+          size="small"
+          color="primary"
+          aria-label="Track leave & dates"
+          onClick={() => { setExpanded(Boolean(showDateManagement && activeRows.length > 0)); setOpen(true); }}
+          sx={{ p: 0.45 }}
+        >
+          <Eye size={15} />
+        </IconButton>
+      </Tooltip>
+      {!demo && isFinalized && (
+        <Tooltip title={downloadingCopy ? "Downloading..." : "Download Final Copy"} arrow>
+          <span>
+            <IconButton
+              size="small"
+              color="primary"
+              aria-label="Download Final Copy"
+              disabled={downloadingCopy}
+              onClick={downloadFinalCopy}
+              sx={{ p: 0.45 }}
+            >
+              <Download size={15} />
+            </IconButton>
+          </span>
+        </Tooltip>
+      )}
+      {!selectedDatesOnly && <LeavePeriodEditor leave={leave} groupRows={applicationRows} demo={demo} onUpdated={onUpdated} onDemoEdit={onDemoEdit} />}
+    </Stack>
     <Dialog open={open} onClose={() => setOpen(false)} fullWidth maxWidth="md" slotProps={{ paper: { sx: { borderRadius: 5, overflow: "hidden", boxShadow: "0 24px 80px #32305730" } } }}>
       <DialogTitle sx={{ bgcolor: "#F0EDFF", p: 3, color: "#343055", fontWeight: 850 }}>Leave tracking<Typography variant="body2" color="text.secondary">{leave.name} ({leave.employeeId}) · {leave.date}</Typography></DialogTitle>
       <DialogContent dividers><Stack sx={{ gap: 2 }}>
@@ -491,6 +577,63 @@ export default function LeaveTracking({ leave, onCancel, onCancelGroup, busy, gr
           </DialogActions>
         </Dialog>
 
+        {!demo && isAdminUser && (
+          <Paper variant="outlined" sx={{ p: 1.5, borderRadius: 3, border: "1px solid #C7D2FE", bgcolor: "#EEF2FF" }}>
+            <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={1}>
+              <Box>
+                <Typography sx={{ fontSize: 13, fontWeight: 900, color: "#312E81" }}>
+                  Extended Chronology &amp; Audit Trail (Admin Only)
+                </Typography>
+                <Typography sx={{ fontSize: 11, color: "#4338CA" }}>
+                  Complete timeline of approvals, replacement assignments, cancellations, exclusions, and trailing mails
+                </Typography>
+              </Box>
+              <Button size="small" variant="contained" onClick={loadExtendedChronology} sx={{ bgcolor: "#4338CA", fontWeight: 850, textTransform: "none" }}>
+                {chronologyOpen ? "Hide Chronology" : "View Full Chronology"}
+              </Button>
+            </Stack>
+            {chronologyOpen && (
+              <Box sx={{ mt: 1.5 }}>
+                {chronologyLoading ? (
+                  <Typography sx={{ fontSize: 12, color: "#4338CA" }}>Loading full chronology...</Typography>
+                ) : chronologyError ? (
+                  <Alert severity="error">{chronologyError}</Alert>
+                ) : chronologyEvents.length === 0 ? (
+                  <Typography sx={{ fontSize: 12, color: "#64748B" }}>No chronology events recorded.</Typography>
+                ) : (
+                  <TableContainer component={Paper} variant="outlined" sx={{ maxHeight: 320, borderRadius: 2 }}>
+                    <Table size="small" stickyHeader>
+                      <TableHead>
+                        <TableRow>
+                          <TableCell sx={{ fontWeight: 900, fontSize: 11 }}>Time</TableCell>
+                          <TableCell sx={{ fontWeight: 900, fontSize: 11 }}>Date</TableCell>
+                          <TableCell sx={{ fontWeight: 900, fontSize: 11 }}>Event</TableCell>
+                          <TableCell sx={{ fontWeight: 900, fontSize: 11 }}>Actor</TableCell>
+                          <TableCell sx={{ fontWeight: 900, fontSize: 11 }}>Detail / Reason</TableCell>
+                        </TableRow>
+                      </TableHead>
+                      <TableBody>
+                        {chronologyEvents.map((ev, idx) => (
+                          <TableRow key={idx} hover>
+                            <TableCell sx={{ fontSize: 11, whiteSpace: "nowrap" }}>{ev.displayTime || "-"}</TableCell>
+                            <TableCell sx={{ fontSize: 11, whiteSpace: "nowrap" }}>{ev.date || "-"}</TableCell>
+                            <TableCell sx={{ fontSize: 11 }}>
+                              <Chip size="small" label={ev.category} sx={{ height: 18, fontSize: 10, fontWeight: 800, mr: 0.5 }} />
+                              <strong>{ev.title}</strong>
+                            </TableCell>
+                            <TableCell sx={{ fontSize: 11 }}>{ev.actor || "-"}{ev.role ? ` (${ev.role})` : ""}</TableCell>
+                            <TableCell sx={{ fontSize: 11 }}>{ev.detail || "-"}</TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </TableContainer>
+                )}
+              </Box>
+            )}
+          </Paper>
+        )}
+
         {showDateManagement && (
           <Box sx={{ border: "1px solid #BFDBFE", borderRadius: 2, background: "#F8FBFF", p: 1.2 }}>
             <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={1}>
@@ -526,6 +669,11 @@ export default function LeaveTracking({ leave, onCancel, onCancelGroup, busy, gr
         {showDateManagement && expanded && <Button disabled={busy || !selectedDates.length} color="warning" onClick={cancelSelected}>Cancel selected ({selectedDates.length})</Button>}
         {!showDateManagement && !isMultiDay && leave.canCancel && onCancel && <Button disabled={busy} color="warning" onClick={() => { setOpen(false); onCancel(leave); }}>Cancel leave</Button>}
         {!selectedDatesOnly && onReapply && leave.isOwner && applicationRows.some(row => row.finalStatus === "Approved") && <Button onClick={() => { setOpen(false); onReapply(); }}>Apply revised dates</Button>}
+        {!demo && isFinalized && (
+          <Button variant="outlined" startIcon={<Download size={15} />} disabled={downloadingCopy} onClick={downloadFinalCopy} sx={{ fontWeight: 800 }}>
+            {downloadingCopy ? "Downloading..." : "Download Final Copy"}
+          </Button>
+        )}
         <Button onClick={() => setOpen(false)}>Close</Button>
       </DialogActions>
     </Dialog>

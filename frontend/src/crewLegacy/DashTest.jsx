@@ -118,12 +118,19 @@ export default function DashTest({ demo = false }) {
     if (!n) return false;
     const isDenied = Boolean(n.isDenied || n.status === "Denied");
     if (!isDenied) return false;
-    // If date has elapsed (prior to today), do not display denial on dashboard for blinking
+    if (n.unread === false || n.isSlotReassigned) return false;
     if (n.date && dayjs(n.date).isBefore(dayjs(today), "day")) {
       return false;
     }
     return true;
   }, [today]);
+
+  const handleMarkDenialRead = async (notifId) => {
+    try {
+      await api.put(`/notifications/read/${notifId}`);
+      setDutyNotifs((prev) => prev.map((item) => (item._id === notifId ? { ...item, unread: false, isDenied: false } : item)));
+    } catch { /* ignore */ }
+  };
 
   const loadActivationProcessMode = useCallback(async () => {
     try {
@@ -453,7 +460,7 @@ export default function DashTest({ demo = false }) {
               {dutyNotifs.some(isDenialActive) ? (
                 // DENIAL DISPLAYED FULL (LANDSCAPE)
                 <Box>
-                  {dutyNotifs.filter(isDenialActive).map(n => (
+                  {dutyNotifs.filter(isDenialActive).slice(0, 1).map(n => (
                     <Box key={`denied-bar-${n._id}`}>
                       <Stack direction={{ xs: "column", sm: "row" }} alignItems={{ sm: "center" }} justifyContent="space-between" spacing={1} sx={{ mb: 1 }}>
                         <Stack direction="row" alignItems="center" spacing={1}>
@@ -473,10 +480,22 @@ export default function DashTest({ demo = false }) {
                             {dayjs(n.date).format("DD-MMM-YYYY")}
                           </Typography>
                         </Stack>
-                        <Button
-                          size="small"
-                          variant="outlined"
-                          onClick={(e) => { e.stopPropagation(); setDutyFullListOpen(true); }}
+                        <Stack direction="row" spacing={0.75} alignItems="center">
+                          {dutyNotifs.filter(isDenialActive).length > 1 && (
+                            <Chip size="small" label={`+${dutyNotifs.filter(isDenialActive).length - 1} more unread`} sx={{ height: 22, fontSize: "0.68rem", fontWeight: 850, bgcolor: "#FEE2E2", color: "#991B1B" }} />
+                          )}
+                          <Button
+                            size="small"
+                            variant="outlined"
+                            onClick={(e) => { e.stopPropagation(); handleMarkDenialRead(n._id); }}
+                            sx={{ fontSize: 11, fontWeight: 850, textTransform: "none", color: "#03624C", borderColor: "#86EFAC", bgcolor: "#F0FDF4", "&:hover": { bgcolor: "#DCFCE7" } }}
+                          >
+                            Mark Read ✓
+                          </Button>
+                          <Button
+                            size="small"
+                            variant="outlined"
+                            onClick={(e) => { e.stopPropagation(); setDutyFullListOpen(true); }}
                           sx={{
                             fontSize: 11,
                             fontWeight: 850,
@@ -489,6 +508,7 @@ export default function DashTest({ demo = false }) {
                         >
                           View Full List (Pop-up) ↗
                         </Button>
+                        </Stack>
                       </Stack>
 
                       <Box sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", md: "1.4fr 1fr 1.6fr" }, gap: 1.5, alignItems: "center", bgcolor: "rgba(255, 255, 255, 0.85)", p: 1.2, borderRadius: 2 }}>
@@ -826,8 +846,16 @@ export default function DashTest({ demo = false }) {
                 </Typography>
               )}
 
-              {isAdmin && (
-                <Stack direction="row" spacing={1} sx={{ mt: 1.2, pt: 1, borderTop: "1px dashed #FECACA" }}>
+              <Stack direction="row" spacing={1} flexWrap="wrap" sx={{ mt: 1.2, pt: 1, borderTop: "1px dashed #FECACA" }}>
+                <Button
+                  size="small"
+                  variant="outlined"
+                  onClick={() => handleMarkDenialRead(n._id)}
+                  sx={{ fontSize: 11, fontWeight: 850, textTransform: "none", color: "#03624C", borderColor: "#86EFAC", bgcolor: "#F0FDF4", "&:hover": { bgcolor: "#DCFCE7" } }}
+                >
+                  Mark Read ✓
+                </Button>
+              {isAdmin && (<>
                   <Button
                     size="small"
                     variant="outlined"
@@ -862,8 +890,8 @@ export default function DashTest({ demo = false }) {
                   >
                     {reallocatingId === n._id ? "Allocating..." : "Auto Sequential Allocate ⚡"}
                   </Button>
+                </>)}
                 </Stack>
-              )}
             </Box>
           ))}
 

@@ -41,7 +41,6 @@ import TopNavbar from "../components/layout/TopNavbar";
 import API from "../services/api";
 import defaultGridGeoJson from "../data/power_map/eastern_region_power_grid.json";
 import easternRegionBoundaries from "../data/power_map/eastern_region_boundaries.json";
-import easternRegionDistricts from "../data/power_map/eastern_region_districts.json";
 import NasaWeatherModal from "../components/weather/NasaWeatherModal";
 
 const DEFAULT_OPENINFRA_LINE_COLORS = {
@@ -550,7 +549,7 @@ export default function WestBengalPowerMap() {
             },
             "er-districts": {
               type: "geojson",
-              data: easternRegionDistricts || "/geodata/eastern_region_districts.json",
+              data: "/geodata/eastern_region_districts.json",
             },
             "base-tiles": {
               type: "raster",

@@ -10,7 +10,12 @@ import {
   Dialog,
   DialogActions,
   DialogContent,
+  Checkbox,
+
   DialogTitle,
+
+  FormControlLabel,
+
   IconButton,
   Popover,
   Stack,
@@ -213,7 +218,7 @@ function DutyNotificationItems({ notifications, loading, error, refresh, limit =
           }
           const palette = statusPalette(notification.status);
           return (
-            <Box key={notification._id} role="link" tabIndex={0} onClick={() => markRead(notification, notificationDestination(notification))} onKeyDown={(event) => { if (event.key === "Enter") markRead(notification, notificationDestination(notification)); }} sx={{ p: dense ? 1.1 : 1.4, borderRadius: 2.5, border: "1px solid #D7E4F6", background: "#FFFFFF", cursor: "pointer", "&:hover": { background: "#F8FAFC", borderColor: "#93C5FD" } }}>
+            <Box key={notification._id} role="button" tabIndex={0} onClick={() => { if (notification.canDeny) { setSelected(notification); setReason(""); } else { markRead(notification); } }} onKeyDown={(event) => { if (event.key === "Enter") { if (notification.canDeny) { setSelected(notification); setReason(""); } else { markRead(notification); } } }} sx={{ p: dense ? 1.1 : 1.4, borderRadius: 2.5, border: "1px solid #D7E4F6", background: "#FFFFFF", cursor: "pointer", "&:hover": { background: "#F8FAFC", borderColor: "#93C5FD" } }}>
               <Stack direction="row" justifyContent="space-between" alignItems="flex-start" spacing={1}>
                 <Box sx={{ minWidth: 0 }}>
                   <Typography sx={{ color: "#08103A", fontSize: dense ? 13.5 : 14, lineHeight: 1.3, fontWeight: 900 }}>
@@ -315,8 +320,441 @@ export function DutyNotificationBell() {
   );
 }
 
-export function DutyNotificationBoard({ limit = 2 }) {
-  const state = useDutyNotifications();
+
+
+
+export function HalfDutyDeclarationModal({ open, onClose, item, onDeclared }) {
+  const [willing, setWilling] = useState(true);
+  const [remarks, setRemarks] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (open) {
+      setWilling(true);
+      setRemarks("");
+      setError("");
+    }
+  }, [open, item?.date]);
+
+  if (!item) return null;
+
+  const submit = async () => {
+    if (!willing) return;
+    setSaving(true);
+    setError("");
+    try {
+      const res = await axios.post(
+        `${BASE_URL}/crew/replacement/half-duty-declaration`,
+        { date: item.date, willing: true, remarks: remarks.trim() },
+        authConfig(),
+      );
+      if (onDeclared) await onDeclared(res.data);
+      onClose();
+    } catch (err) {
+      setError(err?.response?.data?.detail || "Failed to save half-duty declaration.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Dialog open={Boolean(open)} onClose={onClose} fullWidth maxWidth="xs">
+      <DialogTitle sx={{ fontWeight: 900 }}>Half-Duty Declaration (C-OFF)</DialogTitle>
+      <DialogContent dividers>
+        <Stack spacing={1.2}>
+          <Typography sx={{ fontSize: 12.5, fontWeight: 850 }}>
+            {dutyDate(item.date)} ({item.weekday}) — {item.ruleType}
+          </Typography>
+          <Typography sx={{ fontSize: 12, color: "#475569" }}>
+            {item.assignedDuty} replacement{item.replacementFor ? ` for ${item.replacementFor}` : ""}. For Night replacement on a Friday or Day Before Holiday, C-OFF is granted only if you declare willingness to perform half duty on that day.
+          </Typography>
+          {error && <Alert severity="error" sx={{ fontSize: 12 }}>{error}</Alert>}
+          <FormControlLabel
+            control={<Checkbox checked={willing} onChange={(e) => setWilling(e.target.checked)} />}
+            label={<Typography sx={{ fontSize: 12, fontWeight: 750 }}>I am willing to perform half duty on that day for C-OFF eligibility.</Typography>}
+          />
+          <TextField
+            fullWidth
+            size="small"
+            label="Remarks (optional)"
+            value={remarks}
+            onChange={(e) => setRemarks(e.target.value)}
+          />
+        </Stack>
+      </DialogContent>
+      <DialogActions>
+        <Button onClick={onClose}>Cancel</Button>
+        <Button variant="contained" disabled={!willing || saving} onClick={submit}>
+          {saving ? "Submitting..." : "Submit Declaration"}
+        </Button>
+      </DialogActions>
+    </Dialog>
+  );
+}
+
+export function HalfDutyDeclarationWidget({ alwaysShow = false } = {}) {
+
+  const [items, setItems] = useState([]);
+
+  const [open, setOpen] = useState(false);
+
+  const [selected, setSelected] = useState(null);
+
+  const [willing, setWilling] = useState(true);
+
+  const [remarks, setRemarks] = useState("");
+
+  const [saving, setSaving] = useState(false);
+
+  const [feedback, setFeedback] = useState("");
+
+
+
+  const loadEligible = useCallback(async () => {
+
+    try {
+
+      const res = await axios.get(`${BASE_URL}/crew/replacement/half-duty-eligible`, authConfig());
+
+      setItems(Array.isArray(res.data) ? res.data : []);
+
+    } catch {
+
+      setItems([]);
+
+    }
+
+  }, []);
+
+
+
+  useEffect(() => {
+
+    loadEligible();
+
+  }, [loadEligible]);
+
+
+
+  if (!alwaysShow && !items.length) return null;
+
+  const pendingCount = items.filter((item) => !item.halfDutyDeclared).length;
+
+
+
+  const submitDeclaration = async () => {
+
+    if (!selected || !willing) return;
+
+    setSaving(true);
+
+    setFeedback("");
+
+    try {
+
+      const res = await axios.post(
+
+        `${BASE_URL}/crew/replacement/half-duty-declaration`,
+
+        { date: selected.date, willing: true, remarks: remarks.trim() },
+
+        authConfig(),
+
+      );
+
+      setFeedback(res.data?.message || "Half-duty declaration saved.");
+
+      setSelected(null);
+
+      setRemarks("");
+
+      await loadEligible();
+
+    } catch (err) {
+
+      setFeedback(err?.response?.data?.detail || "Failed to save half-duty declaration.");
+
+    } finally {
+
+      setSaving(false);
+
+    }
+
+  };
+
+
+
+  return (
+
+    <>
+
+      <Button
+
+        size="small"
+
+        variant="outlined"
+
+        onClick={() => { setOpen(true); setFeedback(""); }}
+
+        sx={{
+
+          minHeight: 22,
+
+          px: 1,
+
+          py: .2,
+
+          borderRadius: 1.5,
+
+          textTransform: "none",
+
+          fontSize: 10,
+
+          fontWeight: 900,
+
+          color: pendingCount ? "#9A6700" : "#166534",
+
+          borderColor: pendingCount ? "#FCD34D" : "#86EFAC",
+
+          background: pendingCount ? "#FFFBEB" : "#F0FDF4",
+
+        }}
+
+      >
+
+        {pendingCount ? `Half-Duty Declaration (${pendingCount})` : items.length ? "Half-Duty Declared ✓" : "Half-Duty Declaration (C-OFF)"}
+
+      </Button>
+
+      <Dialog open={open} onClose={() => setOpen(false)} fullWidth maxWidth="sm">
+
+        <DialogTitle sx={{ fontWeight: 900 }}>Night Replacement — Half-Duty Declaration (C-OFF)</DialogTitle>
+
+        <DialogContent dividers>
+
+          <Stack spacing={1.25}>
+
+            <Typography sx={{ fontSize: 12, color: "#475569" }}>
+
+              For Night replacement on a Friday or Day Before Holiday, C-OFF is granted only if you declare willingness to perform half duty on that day.
+
+            </Typography>
+
+            {feedback && <Alert severity="info" sx={{ py: .25, fontSize: 12 }}>{feedback}</Alert>}
+
+            {!items.length && (
+
+              <Alert severity="info" sx={{ fontSize: 12 }}>
+
+                No Friday Night or Day-Before-Holiday Night replacement duties found for your account.
+
+              </Alert>
+
+            )}
+
+            {items.map((item) => (
+
+              <Box
+
+                key={item.date}
+
+                sx={{
+
+                  p: 1.25,
+
+                  borderRadius: 2,
+
+                  border: "1px solid",
+
+                  borderColor: item.halfDutyDeclared ? "#86EFAC" : "#FCD34D",
+
+                  background: item.halfDutyDeclared ? "#F0FDF4" : "#FFFBEB",
+
+                }}
+
+              >
+
+                <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={1}>
+
+                  <Box>
+
+                    <Typography sx={{ fontSize: 12.5, fontWeight: 900 }}>
+
+                      {dutyDate(item.date)} ({item.weekday}) — {item.ruleType}
+
+                    </Typography>
+
+                    <Typography sx={{ fontSize: 11, color: "#475569" }}>
+
+                      {item.assignedDuty} replacement{item.replacementFor ? ` for ${item.replacementFor}` : ""}
+
+                      {item.compOffGranted ? ` · C-OFF ${item.compOffStatus || "Granted"}` : ""}
+
+                    </Typography>
+
+                  </Box>
+
+                  {item.halfDutyDeclared ? (
+
+                    <Chip size="small" label="Declared ✓" color="success" sx={{ fontWeight: 850 }} />
+
+                  ) : (
+
+                    <Button
+
+                      size="small"
+
+                      variant="contained"
+
+                      onClick={() => { setSelected(item); setWilling(true); setRemarks(""); }}
+
+                      sx={{ textTransform: "none", fontWeight: 850, background: "#9A6700", "&:hover": { background: "#78350F" } }}
+
+                    >
+
+                      Fill Declaration
+
+                    </Button>
+
+                  )}
+
+                </Stack>
+
+              </Box>
+
+            ))}
+
+            {selected && (
+
+              <Box sx={{ p: 1.5, borderRadius: 2, border: "1px solid #CBD5E1", background: "#F8FAFC" }}>
+
+                <Typography sx={{ fontSize: 12.5, fontWeight: 900, mb: .5 }}>
+
+                  Declare Half Duty for {dutyDate(selected.date)} ({selected.ruleType})
+
+                </Typography>
+
+                <FormControlLabel
+
+                  control={<Checkbox checked={willing} onChange={(e) => setWilling(e.target.checked)} />}
+
+                  label={<Typography sx={{ fontSize: 12, fontWeight: 700 }}>I am willing to perform half duty on that day for C-OFF eligibility.</Typography>}
+
+                />
+
+                <TextField
+
+                  fullWidth
+
+                  size="small"
+
+                  label="Remarks (optional)"
+
+                  value={remarks}
+
+                  onChange={(e) => setRemarks(e.target.value)}
+
+                  sx={{ mt: 1 }}
+
+                />
+
+                <Stack direction="row" justifyContent="flex-end" spacing={1} sx={{ mt: 1.25 }}>
+
+                  <Button size="small" onClick={() => setSelected(null)}>Cancel</Button>
+
+                  <Button size="small" variant="contained" disabled={!willing || saving} onClick={submitDeclaration}>
+
+                    {saving ? "Submitting..." : "Submit Declaration"}
+
+                  </Button>
+
+                </Stack>
+
+              </Box>
+
+            )}
+
+          </Stack>
+
+        </DialogContent>
+
+        <DialogActions>
+
+          <Button onClick={() => setOpen(false)}>Close</Button>
+
+        </DialogActions>
+
+      </Dialog>
+
+    </>
+
+  );
+
+}
+
+
+
+export function DutyNotificationBoard({ limit = 2 }) {
+  const state = useDutyNotifications();
+  const [selectedRepl, setSelectedRepl] = useState(null);
+  const [replReason, setReplReason] = useState("");
+  const [replWorking, setReplWorking] = useState(false);
+  const [halfDutyMap, setHalfDutyMap] = useState({});
+  const [halfDutyModalItem, setHalfDutyModalItem] = useState(null);
+
+  const loadHalfDutyMap = useCallback(async () => {
+    try {
+      const res = await axios.get(`${BASE_URL}/crew/replacement/half-duty-eligible`, authConfig());
+      const map = {};
+      (Array.isArray(res.data) ? res.data : []).forEach((it) => {
+        if (it?.date) map[it.date] = it;
+      });
+      setHalfDutyMap(map);
+    } catch {
+      setHalfDutyMap({});
+    }
+  }, []);
+
+  useEffect(() => {
+    loadHalfDutyMap();
+  }, [loadHalfDutyMap]);
+
+  const handleSummaryClick = async (notification) => {
+    const isLeave = notification.notificationKind !== "replacement";
+    if (isLeave) {
+      window.location.assign(notificationDestination(notification));
+      return;
+    }
+    if (notification.canDeny) {
+      setSelectedRepl(notification);
+      setReplReason("");
+      return;
+    }
+    if (notification.unread) {
+      try {
+        await axios.put(`${BASE_URL}/crew/notifications/read/${notification._id}`, {}, authConfig());
+        state.refresh(true);
+      } catch { /* ignore */ }
+    }
+  };
+
+  const confirmSummaryDecline = async () => {
+    if (!selectedRepl || !replReason.trim()) return;
+    setReplWorking(true);
+    try {
+      await axios.put(
+        `${BASE_URL}/crew/replacement/notifications/deny/${selectedRepl._id}`,
+        { reason: replReason.trim() },
+        authConfig(),
+      );
+      setSelectedRepl(null);
+      setReplReason("");
+      state.refresh(true);
+    } catch { /* ignore */ } finally {
+      setReplWorking(false);
+    }
+  };
   const ordered = useMemo(() => [...state.notifications].sort((left, right) => {
     if (Boolean(left.unread) !== Boolean(right.unread)) return left.unread ? -1 : 1;
     return new Date(right.createdAt || 0) - new Date(left.createdAt || 0);
@@ -327,9 +765,14 @@ export function DutyNotificationBoard({ limit = 2 }) {
   return (
     <Box sx={{ mt: 1, pt: .75, width: "100%", minWidth: 0, maxWidth: "100%", overflow: "hidden", borderTop: "1px solid #E2E8F0" }}>
       <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: .55 }}>
-        <Box>
+        <Stack direction="row" alignItems="center" spacing={1}>
+
           <Typography sx={{ color: "#08103A", fontSize: 12.5, fontWeight: 950 }}>Crew Notifications</Typography>
-        </Box>
+
+          <HalfDutyDeclarationWidget />
+
+        </Stack>
+
         <IconButton size="small" onClick={() => state.refresh()} sx={{ p: .35 }}><RefreshCw size={13} /></IconButton>
       </Stack>
 
@@ -347,8 +790,8 @@ export function DutyNotificationBoard({ limit = 2 }) {
                 key={notification._id}
                 role="link"
                 tabIndex={0}
-                onClick={() => window.location.assign(notificationDestination(notification))}
-                onKeyDown={(event) => { if (event.key === "Enter") window.location.assign(notificationDestination(notification)); }}
+                onClick={() => handleSummaryClick(notification)}
+                onKeyDown={(event) => { if (event.key === "Enter") handleSummaryClick(notification); }}
                 sx={{
                   width: "100%",
                   minWidth: 0,
@@ -368,6 +811,25 @@ export function DutyNotificationBoard({ limit = 2 }) {
                 <Typography title={summary} sx={{ minWidth: 0, width: 0, flex: "1 1 0", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: "#334155", fontSize: 10.2, fontWeight: notification.unread ? 800 : 650 }}>
                   {summary}
                 </Typography>
+                {halfDutyMap[String(notification.date || "").slice(0, 10)] && (
+                  <Chip
+                    label={halfDutyMap[String(notification.date || "").slice(0, 10)].halfDutyDeclared ? "Half-Duty ✓" : "Declare Half-Duty"}
+                    size="small"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const match = halfDutyMap[String(notification.date || "").slice(0, 10)];
+                      if (match && !match.halfDutyDeclared) setHalfDutyModalItem(match);
+                    }}
+                    sx={{
+                      flexShrink: 0,
+                      height: 19,
+                      fontSize: 8.5,
+                      fontWeight: 900,
+                      color: halfDutyMap[String(notification.date || "").slice(0, 10)].halfDutyDeclared ? "#166534" : "#9A6700",
+                      background: halfDutyMap[String(notification.date || "").slice(0, 10)].halfDutyDeclared ? "#DCFCE7" : "#FEF3C7",
+                    }}
+                  />
+                )}
                 <Chip label={isLeave ? "LEAVE" : displayStatus(notification.status)} size="small" sx={{ flexShrink: 0, height: 19, color: isLeave ? "#B91C1C" : "#0057B7", background: isLeave ? "#FEE2E2" : "#E8F1FB", fontSize: 8.5, fontWeight: 900 }} />
               </Box>
             );
@@ -384,6 +846,25 @@ export function DutyNotificationBoard({ limit = 2 }) {
           )}
         </Stack>
       )}
+      <Dialog open={Boolean(selectedRepl)} onClose={() => setSelectedRepl(null)} fullWidth maxWidth="xs">
+        <DialogTitle sx={{ fontWeight: 900 }}>Decline replacement duty</DialogTitle>
+        <DialogContent>
+          <Typography sx={{ mb: 1.5, color: "#475569", fontSize: 12 }}>
+            {selectedRepl?.assignedDuty || "Duty"} on {dutyDate(selectedRepl?.date)}. The decision and reason will be recorded.
+          </Typography>
+          <TextField autoFocus fullWidth multiline minRows={3} label="Reason for declining" value={replReason} onChange={(event) => setReplReason(event.target.value)} />
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setSelectedRepl(null)}>Cancel</Button>
+          <Button color="error" variant="contained" disabled={!replReason.trim() || replWorking} onClick={confirmSummaryDecline}>Confirm decline</Button>
+        </DialogActions>
+      </Dialog>
+      <HalfDutyDeclarationModal
+        open={Boolean(halfDutyModalItem)}
+        onClose={() => setHalfDutyModalItem(null)}
+        item={halfDutyModalItem}
+        onDeclared={loadHalfDutyMap}
+      />
     </Box>
   );
 }

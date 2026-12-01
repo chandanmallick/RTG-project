@@ -22,7 +22,7 @@ const yesterday = () => {
   return localDate(value);
 };
 
-export default function PastCompOffAdmin() {
+export default function PastCompOffAdmin({ embedded = false } = {}) {
   const fileRef = useRef(null);
   const [employees, setEmployees] = useState([]);
   const [groups, setGroups] = useState([]);
@@ -33,9 +33,24 @@ export default function PastCompOffAdmin() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [syncingHolidays, setSyncingHolidays] = useState(false);
+
+  const syncHolidays = async () => {
+    setSyncingHolidays(true);
+    try {
+      const result = await crewApi.syncHolidayCompOffs();
+      setMessage({ severity: "success", text: result.message || "Holiday C-OFF sync completed." });
+      setHistoryScope("all");
+      setHistory(await crewApi.manualCompOffs("all"));
+    } catch (error) {
+      setMessage({ severity: "error", text: error.response?.data?.detail || error.message || "Holiday C-OFF sync failed." });
+    } finally {
+      setSyncingHolidays(false);
+    }
+  };
   const [message, setMessage] = useState(null);
   const [importResult, setImportResult] = useState(null);
-  const [historyScope, setHistoryScope] = useState("manual");
+  const [historyScope, setHistoryScope] = useState("all");
   const [historySearch, setHistorySearch] = useState("");
   const [historyGroup, setHistoryGroup] = useState("all");
   const [historyStatus, setHistoryStatus] = useState("all");
@@ -162,15 +177,18 @@ export default function PastCompOffAdmin() {
     }
   };
 
-  return (
-    <AppShell>
+  const content = (
+    <>
       <Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" alignItems={{ md: "center" }} gap={2}>
         <Box>
           <Typography sx={{ fontSize: 12, fontWeight: 900, color: "#17876D", letterSpacing: ".12em", textTransform: "uppercase" }}>Admin Module</Typography>
           <Typography variant="h4" sx={{ fontWeight: 900, color: "#0F172A", letterSpacing: "-.035em", mt: .5 }}>Past C-OFF Administration</Typography>
           <Typography sx={{ color: "#64748B", mt: .5 }}>Credit old holiday duties to active shift-group employees. Only dates before today are accepted.</Typography>
         </Box>
-        <Button onClick={load} disabled={loading} startIcon={<RefreshCw size={17} />} variant="outlined" sx={{ borderRadius: 3, textTransform: "none", fontWeight: 900 }}>Refresh</Button>
+        <Stack direction="row" spacing={1} flexWrap="wrap">
+          <Button onClick={syncHolidays} disabled={syncingHolidays || loading} startIcon={<CalendarPlus size={17} />} variant="contained" sx={{ borderRadius: 3, textTransform: "none", fontWeight: 900, background: "#03624C", "&:hover": { background: "#024E3C" } }}>{syncingHolidays ? "Syncing..." : "Sync Holiday C-OFFs"}</Button>
+          <Button onClick={() => load(historyScope)} disabled={loading} startIcon={<RefreshCw size={17} />} variant="outlined" sx={{ borderRadius: 3, textTransform: "none", fontWeight: 900 }}>Refresh</Button>
+        </Stack>
       </Stack>
 
       {message && <Alert severity={message.severity} onClose={() => setMessage(null)}>{message.text}</Alert>}
@@ -229,6 +247,11 @@ export default function PastCompOffAdmin() {
           </Box>
         </GlassCard>
       </>}
-    </AppShell>
-  );
+    </>
+  );
+
+  if (embedded) {
+    return <Stack spacing={2.5}>{content}</Stack>;
+  }
+  return <AppShell>{content}</AppShell>;
 }

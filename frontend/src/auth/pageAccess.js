@@ -22,6 +22,7 @@ export const ROUTE_PAGE_KEYS = {
   "/admin/user-access": "user_access",
   "/admin/mail-settings": "mail_settings",
   "/admin/audit-trail": "audit_trail",
+  "/admin/leave-duty-report": "admin_leave_duty_report",
   "/admin/past-comp-off": "crew_setup",
   "/crew/dashboard": "crew_dashboard",
   "/crew/dash-test": "crew_dashboard",

@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { Alert, Button, Checkbox, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, Stack, Typography } from "@mui/material";
+import { Alert, Button, Checkbox, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, IconButton, Stack, Tooltip, Typography } from "@mui/material";
+import { Trash2 } from "lucide-react";
 import api from "../../crewLegacy/api";
 
 // Use the server's live delete permission for every date, regardless of status.
@@ -37,7 +38,7 @@ export default function LeaveDelete({ rows = [], busy, demo, onUpdated, onDemoDe
   };
 
   return <>
-    <Button size="small" color="error" disabled={busy || saving} onClick={() => { setSelected(eligible.map(row => row.id)); setError(""); setOpen(true); }}>Delete leave</Button>
+    <Tooltip title="Delete leave" arrow><span><IconButton size="small" color="error" aria-label="Delete leave" disabled={busy || saving} onClick={() => { setSelected(eligible.map(row => row.id)); setError(""); setOpen(true); }} sx={{ p: 0.45 }}><Trash2 size={15} /></IconButton></span></Tooltip>
     <Dialog open={open} onClose={() => !saving && setOpen(false)} fullWidth maxWidth="sm" PaperProps={{ sx: { borderRadius: 4 } }}>
       <DialogTitle>Delete leave records</DialogTitle>
       <DialogContent dividers>

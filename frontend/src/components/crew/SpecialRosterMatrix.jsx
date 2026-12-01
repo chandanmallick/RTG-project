@@ -70,9 +70,12 @@ import {
   Users,
   Wand2,
   X,
+  Eye,
+  LayoutGrid,
 } from "lucide-react";
 import dayjs from "dayjs";
 import api from "../../crewLegacy/api";
+import ReplacementSwapModal from "./ReplacementSwapModal";
 
 const SHIFT_CONFIG = {
   Morning: {
@@ -408,6 +411,15 @@ export default function SpecialRosterMatrix({
   const [shiftSicReason, setShiftSicReason] = useState("");
   const [shiftSicSaving, setShiftSicSaving] = useState(false);
 
+  // Replacement Duty Swapping Modal state
+  const [swapModalOpen, setSwapModalOpen] = useState(false);
+  const [swapInitialAssignment, setSwapInitialAssignment] = useState(null);
+
+  const handleOpenSwapModal = (assignment = null) => {
+    setSwapInitialAssignment(assignment);
+    setSwapModalOpen(true);
+  };
+
   const openShiftSicModal = (dateStr, shiftKey, candidates = [], movedSIC = null) => {
     let list = Array.isArray(candidates) && candidates.length > 0 ? [...candidates] : [];
     if (list.length === 0) {
@@ -641,6 +653,195 @@ export default function SpecialRosterMatrix({
   const [previewOnly, setPreviewOnly] = useState(true);
   const [seqRunning, setSeqRunning] = useState(false);
   const [seqResults, setSeqResults] = useState(null);
+
+  // Simulation View States: "calendar" | "members" | "table"
+  const [simResultView, setSimResultView] = useState("calendar");
+  const [simulatedMatrixPreview, setSimulatedMatrixPreview] = useState(false);
+  const [memberFilterGroup, setMemberFilterGroup] = useState("ALL");
+  const [memberSearchQuery, setMemberSearchQuery] = useState("");
+  const [onlySimulatedMembers, setOnlySimulatedMembers] = useState(false);
+
+  // Extract all team members across the roster grid + simulation allocations
+  const allTeamMembers = useMemo(() => {
+    const map = new Map();
+    if (matrixData?.grid) {
+      Object.values(matrixData.grid).forEach((dayShifts) => {
+        Object.values(dayShifts || {}).forEach((list) => {
+          (list || []).forEach((p) => {
+            const eid = String(p.employeeId || "").trim();
+            if (eid && !map.has(eid)) {
+              map.set(eid, {
+                employeeId: eid,
+                name: p.name || eid,
+                designation: p.designation || "Staff",
+                groupName: p.groupName || "General",
+              });
+            }
+          });
+        });
+      });
+    }
+    if (seqResults?.allocations) {
+      seqResults.allocations.forEach((a) => {
+        const eid = String(a.allocatedEmployeeId || "").trim();
+        if (eid && !map.has(eid)) {
+          map.set(eid, {
+            employeeId: eid,
+            name: a.allocatedEmployeeName || eid,
+            designation: a.allocatedDesignation || "Staff",
+            groupName: a.allocatedGroupName || "Pool",
+          });
+        }
+      });
+    }
+    return Array.from(map.values()).sort((a, b) => {
+      const gA = (a.groupName || "").toLowerCase();
+      const gB = (b.groupName || "").toLowerCase();
+      if (gA !== gB) return gA.localeCompare(gB);
+      return (a.name || "").localeCompare(b.name || "");
+    });
+  }, [matrixData?.grid, seqResults?.allocations]);
+
+  // Lookup member's baseline duty on a date
+  const getMemberDutyOnDate = (employeeId, dateStr) => {
+    const eid = String(employeeId || "").trim();
+    const dayData = matrixData.grid?.[dateStr];
+    if (!dayData) return null;
+
+    for (const sh of ["Morning", "Evening", "Night"]) {
+      const found = (dayData[sh] || []).find((p) => String(p.employeeId).trim() === eid);
+      if (found) {
+        return {
+          type: "shift",
+          shift: sh,
+          groupName: found.groupName,
+          isSIC: found.isSIC,
+          replacementDuty: found.replacementDuty,
+        };
+      }
+    }
+
+    const leaveFound = (dayData["Leave"] || []).find((l) => String(l.employeeId).trim() === eid);
+    if (leaveFound) {
+      return {
+        type: "leave",
+        leaveType: leaveFound.leaveType || "Leave",
+        groupName: leaveFound.groupName,
+      };
+    }
+
+    const offFound = (dayData["Off"] || []).find((p) => String(p.employeeId).trim() === eid);
+    if (offFound) {
+      return {
+        type: "off",
+        groupName: offFound.groupName,
+      };
+    }
+
+    const genFound = (dayData["General"] || []).find((p) => String(p.employeeId).trim() === eid);
+    if (genFound) {
+      return {
+        type: "general",
+        groupName: genFound.groupName,
+      };
+    }
+
+    return null;
+  };
+
+  // Effective grid with simulation overlay when previewing on full matrix
+  const effectiveGrid = useMemo(() => {
+    if (!simulatedMatrixPreview || !seqResults?.allocations?.length) {
+      return matrixData.grid;
+    }
+    const cloned = JSON.parse(JSON.stringify(matrixData.grid || {}));
+
+    seqResults.allocations.forEach((alloc) => {
+      const dt = alloc.date;
+      const sh = alloc.shift;
+      if (!cloned[dt]) cloned[dt] = {};
+      if (!cloned[dt][sh]) cloned[dt][sh] = [];
+      if (!cloned[dt]["Leave"]) cloned[dt]["Leave"] = [];
+
+      const matchingLeave = cloned[dt]["Leave"].find(
+        (l) =>
+          String(l.employeeId) === String(alloc.absenteeEmployeeId) ||
+          (alloc.absenteeName && l.name && l.name.toLowerCase() === alloc.absenteeName.toLowerCase())
+      );
+      if (matchingLeave) {
+        matchingLeave.replacement = {
+          employeeId: alloc.allocatedEmployeeId,
+          name: alloc.allocatedEmployeeName,
+          designation: alloc.allocatedDesignation,
+          groupName: alloc.allocatedGroupName,
+          isSimulated: true,
+        };
+        matchingLeave.replacementAssigned = true;
+        matchingLeave.isSimulatedReplacement = true;
+      } else {
+        const alreadyInShift = cloned[dt][sh].some(
+          (p) => String(p.employeeId) === String(alloc.allocatedEmployeeId)
+        );
+        if (!alreadyInShift) {
+          cloned[dt][sh].push({
+            employeeId: alloc.allocatedEmployeeId,
+            name: alloc.allocatedEmployeeName,
+            designation: alloc.allocatedDesignation,
+            groupName: alloc.allocatedGroupName || "Pool",
+            replacementDuty: true,
+            isSimulated: true,
+            replacementFor: {
+              employeeId: alloc.absenteeEmployeeId,
+              name: alloc.absenteeName,
+            },
+            reason: alloc.reason || "Simulated sequential replacement",
+          });
+        }
+      }
+    });
+
+    return cloned;
+  }, [matrixData.grid, simulatedMatrixPreview, seqResults]);
+
+  const activeGrid = (simulatedMatrixPreview && effectiveGrid) ? effectiveGrid : matrixData.grid;
+
+  // Reusable commit simulation function
+  const handleCommitSimulation = async () => {
+    if (!seqResults || seqRunning) return;
+    setSeqRunning(true);
+    try {
+      const { data } = await api.post("/special-events/sequential-allocate", {
+        startDate: seqStartDate || startDate,
+        endDate: seqEndDate || endDate,
+        eventId: selectedEventId || undefined,
+        sourcePool,
+        sourceDepartments,
+        targetShifts: seqTargetShifts,
+        maxDutiesPerPerson: Number(maxDuties) || 2,
+        previewOnly: false,
+        allocationType,
+        leaveScope: seqLeaveScope,
+        surgePerShift: Number(surgePerShift) || 1,
+      });
+      setSeqResults(data);
+      if (data.deniedDuties) {
+        setDeniedDutiesList(data.deniedDuties);
+      }
+      setSimulatedMatrixPreview(false);
+      setNotice({
+        severity: "success",
+        text: `Sequential allocation committed! ${data.allocatedCount} duties confirmed.`,
+      });
+      await loadMatrix();
+    } catch (err) {
+      setNotice({
+        severity: "error",
+        text: err.response?.data?.detail || "Commit failed.",
+      });
+    } finally {
+      setSeqRunning(false);
+    }
+  };
   const [deniedDutiesList, setDeniedDutiesList] = useState([]);
   const [loadingDenied, setLoadingDenied] = useState(false);
 
@@ -1047,17 +1248,44 @@ export default function SpecialRosterMatrix({
   };
 
   // Release / Remove an existing replacement assignment
-  const handleReleaseReplacement = async (leaveId, empName) => {
+  const handleReleaseReplacement = async (leaveId, empName, dateStr, empId) => {
     if (!window.confirm(`Release replacement assignment for ${empName}?`)) return;
     setLoading(true);
     try {
-      await api.delete(`/replacement/assign/${leaveId}`);
+      const validLeaveId = leaveId && String(leaveId) !== "undefined" && String(leaveId) !== "null";
+      if (validLeaveId) {
+        await api.delete(`/replacement/assign/${leaveId}`, {
+          params: {
+            date: dateStr || undefined,
+            employeeId: empId || undefined,
+          }
+        });
+      } else if (dateStr && empId) {
+        await api.delete("/special-events/daily-assignment", {
+          params: { date: dateStr, employeeId: empId }
+        });
+      }
       setNotice({
         severity: "success",
         text: `Replacement released for ${empName}. Slot is now open for replacement.`,
       });
       await loadMatrix();
     } catch (err) {
+      if (dateStr && empId) {
+        try {
+          await api.delete("/special-events/daily-assignment", {
+            params: { date: dateStr, employeeId: empId }
+          });
+          setNotice({
+            severity: "success",
+            text: `Replacement assignment removed for ${empName}.`,
+          });
+          await loadMatrix();
+          return;
+        } catch {
+          // ignore fallback
+        }
+      }
       setNotice({
         severity: "error",
         text: err.response?.data?.detail || "Failed to release replacement.",
@@ -1262,13 +1490,17 @@ export default function SpecialRosterMatrix({
           mb: 0.35,
           borderRadius: 1.5,
           border: "1px solid",
-          borderColor: person.onLeave
+          borderColor: person.isSimulated
+            ? "#8B5CF6"
+            : person.onLeave
             ? "#FCA5A5"
             : person.replacementDuty
             ? "#86EFAC"
             : (grp.borderColor || "#CBD5E1"),
-          borderLeft: `4px solid ${person.onLeave ? "#DC2626" : grp.accent}`,
-          bgcolor: person.onLeave
+          borderLeft: `4px solid ${person.isSimulated ? "#7C3AED" : (person.onLeave ? "#DC2626" : grp.accent)}`,
+          bgcolor: person.isSimulated
+            ? "#FAF5FF"
+            : person.onLeave
             ? "#FEF2F2"
             : person.replacementDuty
             ? "#F0FDF4"
@@ -1305,6 +1537,22 @@ export default function SpecialRosterMatrix({
                 {person.name}
               </Typography>
               <Stack direction="row" spacing={0.3} alignItems="center">
+                {person.isSimulated && (
+                  <Chip
+                    size="small"
+                    label="⚡ Simulated"
+                    sx={{
+                      height: 15,
+                      fontSize: "0.58rem",
+                      fontWeight: 950,
+                      bgcolor: "#EDE9FE",
+                      color: "#6D28D9",
+                      border: "1px solid #C4B5FD",
+                      px: 0.1,
+                      "& .MuiChip-label": { px: 0.4 },
+                    }}
+                  />
+                )}
                 {person.isSIC && (
                   <Chip
                     size="small"
@@ -1366,6 +1614,36 @@ export default function SpecialRosterMatrix({
                     </IconButton>
                   </Tooltip>
                 )}
+                <Tooltip title={`Swap replacement duty of ${person.name} with another`}>
+                  <IconButton
+                    size="small"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleOpenSwapModal({
+                        date: dateStr,
+                        shift: shiftKey,
+                        groupName: person.groupName,
+                        replacementEmployeeId: person.employeeId,
+                        replacementEmployeeName: person.name,
+                        replacementDesignation: person.designation,
+                        absenteeId: person.replacementFor?.employeeId,
+                        absenteeName: person.replacementFor?.name,
+                        absenceType: "Duty Replacement",
+                        isSIC: Boolean(person.isSIC),
+                      });
+                    }}
+                    sx={{
+                      p: 0.15,
+                      color: "#4338CA",
+                      bgcolor: "#EEF2FF",
+                      border: "1px solid #C7D2FE",
+                      borderRadius: 1,
+                      "&:hover": { bgcolor: "#E0E7FF" },
+                    }}
+                  >
+                    <ArrowLeftRight size={10} />
+                  </IconButton>
+                </Tooltip>
                 <Tooltip title={`Group: ${personGroup}`}>
                   <Chip
                     size="small"
@@ -1496,7 +1774,7 @@ export default function SpecialRosterMatrix({
                           size="small"
                           onClick={(e) => {
                             e.stopPropagation();
-                            handleReleaseReplacement(person.leaveId, person.name);
+                            handleReleaseReplacement(person.leaveId, person.name, dateStr, person.employeeId);
                           }}
                           sx={{ p: 0.2, color: "#991B1B", "&:hover": { bgcolor: "#FEE2E2" } }}
                         >
@@ -1788,12 +2066,42 @@ export default function SpecialRosterMatrix({
                       }}
                     />
                   </Stack>
+                  <Tooltip title="Swap this replacement duty with another">
+                    <IconButton
+                      size="small"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleOpenSwapModal({
+                          date: dateStr,
+                          shift: shiftKey,
+                          groupName: l.groupName || repGroup,
+                          replacementEmployeeId: l.replacement?.employeeId,
+                          replacementEmployeeName: l.replacement?.name,
+                          replacementDesignation: l.replacement?.designation,
+                          absenteeId: l.employeeId,
+                          absenteeName: l.name,
+                          absenceType: l.leaveType || "Leave",
+                          absenceId: l.leaveId,
+                          isSIC: Boolean(l.isSIC),
+                        });
+                      }}
+                      sx={{
+                        p: 0.15,
+                        mr: 0.3,
+                        color: "#4338CA",
+                        bgcolor: "#EEF2FF",
+                        "&:hover": { bgcolor: "#E0E7FF" },
+                      }}
+                    >
+                      <ArrowLeftRight size={10} />
+                    </IconButton>
+                  </Tooltip>
                   <Tooltip title="Release replacement">
                     <IconButton
                       size="small"
                       onClick={(e) => {
                         e.stopPropagation();
-                        handleReleaseReplacement(l.leaveId, l.name);
+                        handleReleaseReplacement(l.leaveId, l.name, dateStr, l.employeeId);
                       }}
                       sx={{
                         p: 0.15,
@@ -1966,6 +2274,23 @@ export default function SpecialRosterMatrix({
               Sequential Roster Pool
             </Button>
 
+            <Button
+              variant="contained"
+              startIcon={<ArrowLeftRight size={15} />}
+              onClick={() => handleOpenSwapModal(null)}
+              sx={{
+                bgcolor: "#4338CA",
+                color: "#FFF",
+                fontWeight: 900,
+                borderRadius: 2.5,
+                textTransform: "none",
+                boxShadow: "0 4px 14px rgba(67, 56, 202, 0.25)",
+                "&:hover": { bgcolor: "#3730A3" },
+              }}
+            >
+              Swap Replacements
+            </Button>
+
             {selectedEventId && matrixData.event && (
               <Button
                 variant={matrixData.event.rosterCommitted ? "outlined" : "contained"}
@@ -2064,6 +2389,99 @@ export default function SpecialRosterMatrix({
           </Alert>
         )}
       </Paper>
+
+      {/* SIMULATION PREVIEW ACTIVE BANNER */}
+      {simulatedMatrixPreview && seqResults && (
+        <Paper
+          elevation={3}
+          sx={{
+            p: 1.5,
+            mb: 2,
+            borderRadius: 2.5,
+            bgcolor: "#FEF3C7",
+            border: "2px solid #F59E0B",
+            boxShadow: "0 6px 20px rgba(245, 158, 11, 0.25)",
+          }}
+        >
+          <Stack direction="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" spacing={1.5}>
+            <Stack direction="row" spacing={1.5} alignItems="center">
+              <Box
+                sx={{
+                  width: 38,
+                  height: 38,
+                  borderRadius: "10px",
+                  bgcolor: "#FDE68A",
+                  color: "#B45309",
+                  display: "grid",
+                  placeItems: "center",
+                }}
+              >
+                <Sparkles size={22} />
+              </Box>
+              <Box>
+                <Stack direction="row" spacing={1} alignItems="center">
+                  <Typography fontWeight={900} fontSize={14.5} color="#92400E">
+                    SIMULATION PREVIEW ACTIVE · {seqResults.allocatedCount} of {seqResults.totalRequirements} Duties Simulated
+                  </Typography>
+                  <Chip
+                    size="small"
+                    label="Live Matrix Preview"
+                    sx={{ bgcolor: "#F59E0B", color: "#FFF", fontWeight: 900, fontSize: "0.68rem" }}
+                  />
+                </Stack>
+                <Typography variant="caption" color="#B45309" fontWeight={600}>
+                  Viewing all team members across shifts with simulated replacement assignments. Unsaved until committed.
+                </Typography>
+              </Box>
+            </Stack>
+            <Stack direction="row" spacing={1} alignItems="center">
+              <Button
+                variant="contained"
+                onClick={handleCommitSimulation}
+                disabled={seqRunning}
+                sx={{
+                  bgcolor: "#059669 !important",
+                  color: "#FFF",
+                  fontWeight: 900,
+                  textTransform: "none",
+                  borderRadius: 2,
+                  px: 2,
+                  boxShadow: "0 4px 12px rgba(5, 150, 105, 0.3)",
+                  "&:hover": { bgcolor: "#047857 !important" },
+                }}
+              >
+                {seqRunning ? "Committing..." : "⚡ Accept & Commit to Live Roster"}
+              </Button>
+              <Button
+                variant="outlined"
+                onClick={() => setSequentialDialogOpen(true)}
+                sx={{
+                  color: "#78350F",
+                  borderColor: "#D97706",
+                  fontWeight: 800,
+                  textTransform: "none",
+                  borderRadius: 2,
+                  "&:hover": { borderColor: "#B45309", bgcolor: "#FDE68A" },
+                }}
+              >
+                ⚙️ Simulation Details
+              </Button>
+              <Button
+                variant="outlined"
+                color="error"
+                onClick={() => setSimulatedMatrixPreview(false)}
+                sx={{
+                  fontWeight: 800,
+                  textTransform: "none",
+                  borderRadius: 2,
+                }}
+              >
+                ✕ Exit Preview
+              </Button>
+            </Stack>
+          </Stack>
+        </Paper>
+      )}
 
       {/* INTERACTIVE DUTY TYPE VS DAYS MATRIX */}
       {/* MAIN DUTY MATRIX TABLE WITH EXPLICIT HORIZONTAL & VERTICAL SCROLLBARS */}
@@ -2212,14 +2630,14 @@ export default function SpecialRosterMatrix({
 
                       {/* Day Cells for this Shift */}
                       {(matrixData.dates || []).map((dateStr) => {
-                        const rawShiftList = matrixData.grid?.[dateStr]?.[shiftKey] || [];
+                        const rawShiftList = activeGrid?.[dateStr]?.[shiftKey] || [];
                         const isDragTarget =
                           dragOverCell &&
                           dragOverCell.date === dateStr &&
                           dragOverCell.shift === shiftKey;
 
                         const shiftLeaves = (shiftKey !== "Leave" && shiftKey !== "Off")
-                          ? (matrixData.grid?.[dateStr]?.["Leave"] || []).filter((l) => {
+                          ? (activeGrid?.[dateStr]?.["Leave"] || []).filter((l) => {
                               // USER REQUIREMENT: Only shift/Control Room person. Remove cover for general shift persons.
                               if (l.isShiftPerson === false) return false;
                               const grp = (l.groupName || "").toLowerCase();
@@ -2998,8 +3416,8 @@ export default function SpecialRosterMatrix({
             {/* Results Display */}
             {seqResults && (
               <Grid container spacing={2}>
-                {/* Main Allocations Table */}
-                <Grid item xs={12} lg={8.5}>
+                {/* Main Allocations Multi-View Section */}
+                <Grid item xs={12} lg={(seqResults.deniedDuties || deniedDutiesList || []).length > 0 ? 8.5 : 12}>
                   <Box
                     sx={{
                       border: "1.5px solid #E2E8F0",
@@ -3011,10 +3429,11 @@ export default function SpecialRosterMatrix({
                       flexDirection: "column",
                     }}
                   >
+                    {/* Header with Title, Mode Badge, Commit Button & Layout Switcher */}
                     <Box sx={{ p: 1.5, bgcolor: "#F8FAFC", borderBottom: "1px solid #E2E8F0" }}>
                       <Stack direction="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" spacing={1}>
                         <Box>
-                          <Typography fontWeight={900} fontSize={14} color="#1E293B">
+                          <Typography fontWeight={900} fontSize={14.5} color="#1E293B">
                             Allocation Results · {seqResults.allocatedCount} of {seqResults.totalRequirements} Allocated
                           </Typography>
                           <Typography variant="caption" color="#64748B">
@@ -3039,43 +3458,33 @@ export default function SpecialRosterMatrix({
                           {seqResults.previewOnly && seqResults.allocatedCount > 0 && (
                             <Button
                               size="small"
+                              variant="outlined"
+                              startIcon={<Eye size={14} />}
+                              onClick={() => {
+                                setSimulatedMatrixPreview(true);
+                                setSequentialDialogOpen(false);
+                              }}
+                              sx={{
+                                bgcolor: "#EFF6FF",
+                                color: "#2563EB",
+                                borderColor: "#93C5FD",
+                                fontWeight: 850,
+                                fontSize: 11.5,
+                                textTransform: "none",
+                                borderRadius: 1.8,
+                                py: 0.4,
+                                "&:hover": { bgcolor: "#DBEAFE", borderColor: "#60A5FA" },
+                              }}
+                            >
+                              Preview on Duty Matrix
+                            </Button>
+                          )}
+                          {seqResults.previewOnly && seqResults.allocatedCount > 0 && (
+                            <Button
+                              size="small"
                               variant="contained"
                               disabled={seqRunning}
-                              onClick={async () => {
-                                setPreviewOnly(false);
-                                setSeqRunning(true);
-                                try {
-                                  const { data } = await api.post("/special-events/sequential-allocate", {
-                                    startDate: seqStartDate || startDate,
-                                    endDate: seqEndDate || endDate,
-                                    eventId: selectedEventId || undefined,
-                                    sourcePool,
-                                    sourceDepartments,
-                                    targetShifts: seqTargetShifts,
-                                    maxDutiesPerPerson: Number(maxDuties) || 2,
-                                    previewOnly: false,
-                                    allocationType,
-                                    leaveScope: seqLeaveScope,
-                                    surgePerShift: Number(surgePerShift) || 1,
-                                  });
-                                  setSeqResults(data);
-                                  if (data.deniedDuties) {
-                                    setDeniedDutiesList(data.deniedDuties);
-                                  }
-                                  setNotice({
-                                    severity: "success",
-                                    text: `Sequential allocation committed! ${data.allocatedCount} duties confirmed.`,
-                                  });
-                                  await loadMatrix();
-                                } catch (err) {
-                                  setNotice({
-                                    severity: "error",
-                                    text: err.response?.data?.detail || "Commit failed.",
-                                  });
-                                } finally {
-                                  setSeqRunning(false);
-                                }
-                              }}
+                              onClick={handleCommitSimulation}
                               sx={{
                                 bgcolor: "#059669 !important",
                                 color: "#FFF",
@@ -3091,108 +3500,647 @@ export default function SpecialRosterMatrix({
                           )}
                         </Stack>
                       </Stack>
+
+                      {/* View Switcher Controls */}
+                      <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" sx={{ mt: 1.2, pt: 1, borderTop: "1px dashed #E2E8F0" }}>
+                        <Typography fontSize={11.5} fontWeight={800} color="#475569">
+                          Layout View:
+                        </Typography>
+                        <Box sx={{ bgcolor: "#F1F5F9", p: 0.35, borderRadius: 2, display: "flex", gap: 0.5 }}>
+                          <Button
+                            size="small"
+                            onClick={() => setSimResultView("calendar")}
+                            startIcon={<Calendar size={13} />}
+                            sx={{
+                              textTransform: "none",
+                              fontSize: 11.5,
+                              fontWeight: 800,
+                              borderRadius: 1.5,
+                              py: 0.3,
+                              px: 1.2,
+                              bgcolor: simResultView === "calendar" ? "#6D28D9 !important" : "transparent",
+                              color: simResultView === "calendar" ? "#FFF" : "#64748B",
+                            }}
+                          >
+                            Shift Calendar
+                          </Button>
+                          <Button
+                            size="small"
+                            onClick={() => setSimResultView("members")}
+                            startIcon={<Users size={13} />}
+                            sx={{
+                              textTransform: "none",
+                              fontSize: 11.5,
+                              fontWeight: 800,
+                              borderRadius: 1.5,
+                              py: 0.3,
+                              px: 1.2,
+                              bgcolor: simResultView === "members" ? "#6D28D9 !important" : "transparent",
+                              color: simResultView === "members" ? "#FFF" : "#64748B",
+                            }}
+                          >
+                            All Team Members
+                          </Button>
+                          <Button
+                            size="small"
+                            onClick={() => setSimResultView("table")}
+                            startIcon={<Clock size={13} />}
+                            sx={{
+                              textTransform: "none",
+                              fontSize: 11.5,
+                              fontWeight: 800,
+                              borderRadius: 1.5,
+                              py: 0.3,
+                              px: 1.2,
+                              bgcolor: simResultView === "table" ? "#6D28D9 !important" : "transparent",
+                              color: simResultView === "table" ? "#FFF" : "#64748B",
+                            }}
+                          >
+                            Detailed List
+                          </Button>
+                        </Box>
+                        {simResultView === "calendar" && (
+                          <Typography variant="caption" color="#6D28D9" fontWeight={750} sx={{ ml: 1 }}>
+                            🗓️ Date × Shift coverage calendar
+                          </Typography>
+                        )}
+                        {simResultView === "members" && (
+                          <Typography variant="caption" color="#6D28D9" fontWeight={750} sx={{ ml: 1 }}>
+                            👥 Complete crew member roster with simulated highlights
+                          </Typography>
+                        )}
+                      </Stack>
                     </Box>
 
-                    <TableContainer sx={{ flexGrow: 1, maxHeight: 460 }}>
-                      {seqResults.allocations?.length > 0 ? (
-                        <Table size="small" stickyHeader>
-                          <TableHead>
-                            <TableRow sx={{ bgcolor: "#F1F5F9" }}>
-                              <TableCell sx={{ fontWeight: 900 }}>Date</TableCell>
-                              <TableCell sx={{ fontWeight: 900 }}>Shift</TableCell>
-                              <TableCell sx={{ fontWeight: 900 }}>Duty Level</TableCell>
-                              <TableCell sx={{ fontWeight: 900 }}>Slot Type</TableCell>
-                              <TableCell sx={{ fontWeight: 900 }}>Target / Replaced</TableCell>
-                              <TableCell sx={{ fontWeight: 900 }}>Allocated Person</TableCell>
-                              <TableCell sx={{ fontWeight: 900 }}>Group</TableCell>
-                              <TableCell sx={{ fontWeight: 900 }}>Status</TableCell>
-                            </TableRow>
-                          </TableHead>
-                          <TableBody>
-                            {seqResults.allocations.map((a, idx) => {
-                              const allocGrp = (a.allocatedGroupName && String(a.allocatedGroupName).trim()) || "General";
-                              const grp = getGroupStyle(allocGrp);
-                              const dutyNum = a.dutyNumber || 1;
+                    {/* VIEW 1: SHIFT CALENDAR VIEW (Date × Shift Matrix) */}
+                    {simResultView === "calendar" && (() => {
+                      const simDates = (matrixData.dates || []).filter(
+                        (d) => (!seqStartDate || d >= seqStartDate) && (!seqEndDate || d <= seqEndDate)
+                      );
+                      const displayDates = simDates.length > 0 ? simDates : (matrixData.dates || []);
 
-                              return (
-                                <TableRow key={idx} hover>
-                                  <TableCell sx={{ fontWeight: 800 }}>{a.date}</TableCell>
-                                  <TableCell>
-                                    <Chip size="small" label={a.shift} sx={{ fontWeight: 800 }} />
+                      return (
+                        <TableContainer sx={{ flexGrow: 1, maxHeight: 480, overflow: "auto" }}>
+                          <Table size="small" stickyHeader>
+                            <TableHead>
+                              <TableRow sx={{ bgcolor: "#F8FAFC" }}>
+                                <TableCell sx={{ fontWeight: 900, color: "#334155", width: 140, bgcolor: "#F8FAFC", position: "sticky", left: 0, zIndex: 3 }}>
+                                  Duty / Shift
+                                </TableCell>
+                                {displayDates.map((d) => (
+                                  <TableCell key={d} align="center" sx={{ fontWeight: 800, color: "#1E293B", minWidth: 155, bgcolor: "#F8FAFC" }}>
+                                    {dayjs(d).format("DD-MMM")}
+                                    <Typography variant="caption" display="block" color="#64748B" fontWeight={700}>
+                                      {dayjs(d).format("ddd")}
+                                    </Typography>
                                   </TableCell>
-                                  <TableCell>
-                                    <Chip
-                                      size="small"
-                                      label={a.dutyDisplay || `Duty ${dutyNum} (${a.rejectionCount || 0} Rej)`}
+                                ))}
+                              </TableRow>
+                            </TableHead>
+                            <TableBody>
+                              {["Morning", "Evening", "Night"].map((shift) => {
+                                const conf = {
+                                  Morning: { label: "Morning Shift", time: "08:30 – 14:30", color: "#B45309", bg: "#FEF3C7" },
+                                  Evening: { label: "Evening Shift", time: "14:30 – 20:30", color: "#6D28D9", bg: "#EDE9FE" },
+                                  Night: { label: "Night Shift", time: "20:30 – 08:30", color: "#1E40AF", bg: "#DBEAFE" },
+                                }[shift];
+                                return (
+                                  <TableRow key={shift} sx={{ "&:hover": { bgcolor: "#F8FAFC" } }}>
+                                    <TableCell
                                       sx={{
-                                        fontWeight: 850,
-                                        fontSize: "0.7rem",
-                                        height: 20,
-                                        bgcolor: (a.rejectionCount > 0) ? "#FEE2E2" : (dutyNum > 1 ? "#FEF3C7" : "#E0F2FE"),
-                                        color: (a.rejectionCount > 0) ? "#B91C1C" : (dutyNum > 1 ? "#B45309" : "#0369A1"),
-                                        border: (a.rejectionCount > 0) ? "1px solid #FCA5A5" : (dutyNum > 1 ? "1px solid #FCD34D" : "1px solid #BAE6FD"),
+                                        verticalAlign: "top",
+                                        bgcolor: "#FAFAFA",
+                                        borderRight: "1px solid #E2E8F0",
+                                        position: "sticky",
+                                        left: 0,
+                                        zIndex: 2,
                                       }}
-                                    />
-                                  </TableCell>
-                                  <TableCell>
-                                    <Chip
-                                      size="small"
-                                      variant="outlined"
-                                      label={a.slotType || "Replacement"}
-                                      sx={{
-                                        fontWeight: 750,
-                                        fontSize: 11,
-                                        borderColor: a.slotType === "Surge Coverage" ? "#93C5FD" : "#FDE68A",
-                                        color: a.slotType === "Surge Coverage" ? "#1D4ED8" : "#B45309",
-                                      }}
-                                    />
-                                  </TableCell>
-                                  <TableCell>{a.replacedEmployee}</TableCell>
-                                  <TableCell sx={{ fontWeight: 850, color: "#6D28D9" }}>
-                                    {a.allocatedEmployeeName} ({a.allocatedEmployeeId})
-                                    {a.allocatedDesignation && (
-                                      <Typography variant="caption" display="block" color="#64748B">
-                                        {a.allocatedDesignation}
+                                    >
+                                      <Typography fontWeight={900} fontSize={12.5} color={conf.color}>
+                                        {conf.label}
                                       </Typography>
-                                    )}
+                                      <Typography variant="caption" color="#64748B" display="block">
+                                        {conf.time}
+                                      </Typography>
+                                    </TableCell>
+                                    {displayDates.map((dateStr) => {
+                                      const allocs = (seqResults.allocations || []).filter(
+                                        (a) => a.date === dateStr && a.shift === shift
+                                      );
+                                      const unallocs = (seqResults.unallocatedSlots || []).filter(
+                                        (u) => u.date === dateStr && (u.shift === shift || u.assignedDuty === shift)
+                                      );
+
+                                      return (
+                                        <TableCell
+                                          key={dateStr}
+                                          sx={{
+                                            verticalAlign: "top",
+                                            borderRight: "1px solid #F1F5F9",
+                                            p: 0.8,
+                                            minWidth: 155,
+                                          }}
+                                        >
+                                          <Stack spacing={0.8}>
+                                            {allocs.map((a, aIdx) => (
+                                              <Paper
+                                                key={aIdx}
+                                                elevation={0}
+                                                sx={{
+                                                  p: 0.9,
+                                                  borderRadius: 1.5,
+                                                  bgcolor: "#FAF5FF",
+                                                  border: "1.5px solid #DDD6FE",
+                                                  borderLeft: "3.5px solid #7C3AED",
+                                                }}
+                                              >
+                                                <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 0.2 }}>
+                                                  <Typography fontWeight={900} fontSize={11.5} color="#1E293B" noWrap>
+                                                    {a.allocatedEmployeeName}
+                                                  </Typography>
+                                                  <Chip
+                                                    size="small"
+                                                    label={a.allocatedGroupName || "Pool"}
+                                                    sx={{
+                                                      height: 16,
+                                                      fontSize: "0.6rem",
+                                                      fontWeight: 900,
+                                                      bgcolor: "#EDE9FE",
+                                                      color: "#6D28D9",
+                                                      px: 0.2,
+                                                    }}
+                                                  />
+                                                </Stack>
+                                                <Typography variant="caption" display="block" color="#64748B" fontSize={10}>
+                                                  ID: {a.allocatedEmployeeId} {a.allocatedDesignation ? `· ${a.allocatedDesignation}` : ""}
+                                                </Typography>
+                                                <Box sx={{ mt: 0.5, p: 0.5, bgcolor: "#F5F3FF", borderRadius: 1 }}>
+                                                  <Typography fontSize={10.5} color="#5B21B6" fontWeight={800} noWrap>
+                                                    ⚡ Covers: {a.absenteeName}
+                                                  </Typography>
+                                                  <Typography variant="caption" color="#7C3AED" fontSize={9.5} display="block">
+                                                    ({a.leaveType || a.requirementType || "Absence"})
+                                                  </Typography>
+                                                </Box>
+                                              </Paper>
+                                            ))}
+                                            {unallocs.map((u, uIdx) => (
+                                              <Paper
+                                                key={uIdx}
+                                                elevation={0}
+                                                sx={{
+                                                  p: 0.8,
+                                                  borderRadius: 1.5,
+                                                  bgcolor: "#FEF2F2",
+                                                  border: "1px dashed #FCA5A5",
+                                                }}
+                                              >
+                                                <Typography fontSize={10.5} fontWeight={800} color="#DC2626">
+                                                  ⚠️ Unallocated Slot
+                                                </Typography>
+                                                <Typography variant="caption" display="block" color="#991B1B">
+                                                  For: {u.absenteeName || u.name} ({u.leaveType || "Leave"})
+                                                </Typography>
+                                              </Paper>
+                                            ))}
+                                            {allocs.length === 0 && unallocs.length === 0 && (
+                                              <Typography align="center" color="#CBD5E1" fontSize={11} sx={{ py: 1 }}>
+                                                —
+                                              </Typography>
+                                            )}
+                                          </Stack>
+                                        </TableCell>
+                                      );
+                                    })}
+                                  </TableRow>
+                                );
+                              })}
+                            </TableBody>
+                          </Table>
+                        </TableContainer>
+                      );
+                    })()}
+
+                    {/* VIEW 2: ALL TEAM MEMBERS VIEW (Member × Date Matrix) */}
+                    {simResultView === "members" && (() => {
+                      const simDates = (matrixData.dates || []).filter(
+                        (d) => (!seqStartDate || d >= seqStartDate) && (!seqEndDate || d <= seqEndDate)
+                      );
+                      const displayDates = simDates.length > 0 ? simDates : (matrixData.dates || []);
+
+                      const simulatedEmpIds = new Set(
+                        (seqResults.allocations || []).map((a) => String(a.allocatedEmployeeId).trim())
+                      );
+
+                      const filteredMembers = allTeamMembers.filter((m) => {
+                        if (memberFilterGroup !== "ALL" && m.groupName !== memberFilterGroup) return false;
+                        if (onlySimulatedMembers && !simulatedEmpIds.has(String(m.employeeId).trim())) return false;
+                        if (memberSearchQuery) {
+                          const q = memberSearchQuery.toLowerCase();
+                          const n = (m.name || "").toLowerCase();
+                          const id = (m.employeeId || "").toLowerCase();
+                          return n.includes(q) || id.includes(q);
+                        }
+                        return true;
+                      });
+
+                      return (
+                        <Box sx={{ display: "flex", flexDirection: "column", flexGrow: 1, overflow: "hidden" }}>
+                          {/* Filter bar */}
+                          <Stack direction="row" spacing={1.5} alignItems="center" flexWrap="wrap" sx={{ p: 1.2, bgcolor: "#FAF5FF", borderBottom: "1px solid #EDE9FE" }}>
+                            <TextField
+                              size="small"
+                              placeholder="Search member by name / ID..."
+                              value={memberSearchQuery}
+                              onChange={(e) => setMemberSearchQuery(e.target.value)}
+                              InputProps={{
+                                startAdornment: <Search size={14} color="#7C3AED" style={{ marginRight: 6 }} />,
+                              }}
+                              sx={{ width: 220, bgcolor: "#FFFFFF", "& .MuiInputBase-input": { fontSize: 12, py: 0.6 } }}
+                            />
+                            <FormControl size="small" sx={{ minWidth: 130, bgcolor: "#FFFFFF" }}>
+                              <InputLabel id="dlg-mem-grp-label" sx={{ fontSize: 12 }}>Group</InputLabel>
+                              <Select
+                                labelId="dlg-mem-grp-label"
+                                label="Group"
+                                value={memberFilterGroup}
+                                onChange={(e) => setMemberFilterGroup(e.target.value)}
+                                sx={{ fontSize: 12, height: 32 }}
+                              >
+                                <MenuItem value="ALL">All Groups</MenuItem>
+                                {Array.from(new Set(allTeamMembers.map((m) => m.groupName).filter(Boolean))).map((grp) => (
+                                  <MenuItem key={grp} value={grp}>
+                                    {grp}
+                                  </MenuItem>
+                                ))}
+                              </Select>
+                            </FormControl>
+                            <Button
+                              size="small"
+                              variant={onlySimulatedMembers ? "contained" : "outlined"}
+                              onClick={() => setOnlySimulatedMembers((prev) => !prev)}
+                              startIcon={<Sparkles size={13} />}
+                              sx={{
+                                textTransform: "none",
+                                fontWeight: 800,
+                                fontSize: 11,
+                                height: 32,
+                                borderRadius: 1.8,
+                                bgcolor: onlySimulatedMembers ? "#6D28D9 !important" : "#FFFFFF",
+                                color: onlySimulatedMembers ? "#FFF" : "#6D28D9",
+                                borderColor: "#C4B5FD",
+                              }}
+                            >
+                              Only Simulated Members ({simulatedEmpIds.size})
+                            </Button>
+                            <Typography variant="caption" color="#64748B" fontWeight={700} sx={{ ml: "auto" }}>
+                              Showing <b>{filteredMembers.length}</b> of {allTeamMembers.length} crew members
+                            </Typography>
+                          </Stack>
+
+                          {/* Members Table */}
+                          <TableContainer sx={{ flexGrow: 1, maxHeight: 440, overflow: "auto" }}>
+                            <Table stickyHeader size="small">
+                              <TableHead>
+                                <TableRow sx={{ bgcolor: "#F8FAFC" }}>
+                                  <TableCell sx={{ fontWeight: 900, color: "#334155", width: 180, bgcolor: "#F8FAFC", position: "sticky", left: 0, zIndex: 3 }}>
+                                    Team Member
                                   </TableCell>
-                                  <TableCell>
-                                    <Chip
-                                      size="small"
-                                      label={allocGrp}
-                                      sx={{
-                                        height: 19,
-                                        fontSize: "0.68rem",
-                                        fontWeight: 900,
-                                        bgcolor: grp.badgeBg,
-                                        color: grp.badgeText,
-                                        border: `1px solid ${grp.badgeBorder}`,
-                                        borderRadius: "4px",
-                                      }}
-                                    />
-                                  </TableCell>
-                                  <TableCell>
-                                    <Chip
-                                      size="small"
-                                      label={a.status}
-                                      sx={{
-                                        bgcolor: a.status === "Allocated" ? "#DCFCE7" : "#FEF3C7",
-                                        color: a.status === "Allocated" ? "#166534" : "#B45309",
-                                        fontWeight: 800,
-                                      }}
-                                    />
-                                  </TableCell>
+                                  {displayDates.map((d) => (
+                                    <TableCell key={d} align="center" sx={{ fontWeight: 800, color: "#1E293B", minWidth: 130, bgcolor: "#F8FAFC" }}>
+                                      {dayjs(d).format("DD-MMM")}
+                                      <Typography variant="caption" display="block" color="#64748B">
+                                        {dayjs(d).format("ddd")}
+                                      </Typography>
+                                    </TableCell>
+                                  ))}
                                 </TableRow>
-                              );
-                            })}
-                          </TableBody>
-                        </Table>
-                      ) : (
-                        <Box sx={{ p: 3, textAlign: "center", color: "#64748B" }}>
-                          No slots were allocated. Check if replacement requirements exist or surge strength is enabled.
+                              </TableHead>
+                              <TableBody>
+                                {filteredMembers.map((member) => {
+                                  const hasAnySim = simulatedEmpIds.has(String(member.employeeId).trim());
+                                  return (
+                                    <TableRow
+                                      key={member.employeeId}
+                                      sx={{
+                                        bgcolor: hasAnySim ? "#FAF5FF" : "#FFFFFF",
+                                        "&:hover": { bgcolor: hasAnySim ? "#F3E8FF" : "#F8FAFC" },
+                                      }}
+                                    >
+                                      <TableCell
+                                        sx={{
+                                          position: "sticky",
+                                          left: 0,
+                                          bgcolor: hasAnySim ? "#FAF5FF" : "#FFFFFF",
+                                          zIndex: 2,
+                                          borderRight: "1px solid #E2E8F0",
+                                          p: 0.9,
+                                        }}
+                                      >
+                                        <Stack direction="row" spacing={0.8} alignItems="center">
+                                          <Box
+                                            sx={{
+                                              width: 24,
+                                              height: 24,
+                                              borderRadius: "50%",
+                                              bgcolor: hasAnySim ? "#7C3AED" : "#E2E8F0",
+                                              color: hasAnySim ? "#FFF" : "#475569",
+                                              display: "grid",
+                                              placeItems: "center",
+                                              fontSize: 10,
+                                              fontWeight: 900,
+                                              flexShrink: 0,
+                                            }}
+                                          >
+                                            {member.name ? member.name.charAt(0) : "M"}
+                                          </Box>
+                                          <Box sx={{ minWidth: 0 }}>
+                                            <Typography fontWeight={850} fontSize={11.5} color="#1E293B" noWrap>
+                                              {member.name}
+                                            </Typography>
+                                            <Stack direction="row" spacing={0.5} alignItems="center">
+                                              <Typography variant="caption" color="#64748B" fontSize={9.5}>
+                                                {member.employeeId}
+                                              </Typography>
+                                              <Chip
+                                                size="small"
+                                                label={member.groupName}
+                                                sx={{
+                                                  height: 14,
+                                                  fontSize: "0.55rem",
+                                                  fontWeight: 800,
+                                                  bgcolor: "#EDE9FE",
+                                                  color: "#6D28D9",
+                                                  px: 0.1,
+                                                }}
+                                              />
+                                            </Stack>
+                                          </Box>
+                                        </Stack>
+                                      </TableCell>
+                                      {displayDates.map((dateStr) => {
+                                        const simAlloc = (seqResults.allocations || []).find(
+                                          (a) => String(a.allocatedEmployeeId).trim() === String(member.employeeId).trim() && a.date === dateStr
+                                        );
+                                        if (simAlloc) {
+                                          return (
+                                            <TableCell
+                                              key={dateStr}
+                                              align="center"
+                                              sx={{
+                                                p: 0.5,
+                                                bgcolor: "#F5F3FF",
+                                                borderRight: "1px solid #DDD6FE",
+                                              }}
+                                            >
+                                              <Box
+                                                sx={{
+                                                  p: 0.5,
+                                                  borderRadius: 1.5,
+                                                  bgcolor: "#EDE9FE",
+                                                  border: "1.5px solid #8B5CF6",
+                                                  boxShadow: "0 1px 3px rgba(139, 92, 246, 0.2)",
+                                                }}
+                                              >
+                                                <Chip
+                                                  size="small"
+                                                  label={`⚡ ${simAlloc.shift}`}
+                                                  sx={{
+                                                    height: 17,
+                                                    fontSize: "0.62rem",
+                                                    fontWeight: 900,
+                                                    bgcolor: "#7C3AED",
+                                                    color: "#FFFFFF",
+                                                    mb: 0.2,
+                                                  }}
+                                                />
+                                                <Typography fontSize={9.5} color="#5B21B6" fontWeight={800} display="block" noWrap>
+                                                  For: {simAlloc.absenteeName}
+                                                </Typography>
+                                                <Typography variant="caption" color="#7C3AED" fontSize={8.5} display="block" noWrap>
+                                                  ({simAlloc.leaveType || "Leave"})
+                                                </Typography>
+                                              </Box>
+                                            </TableCell>
+                                          );
+                                        }
+
+                                        const duty = getMemberDutyOnDate(member.employeeId, dateStr);
+                                        if (!duty) {
+                                          return (
+                                            <TableCell key={dateStr} align="center" sx={{ color: "#CBD5E1", fontSize: 11 }}>
+                                              —
+                                            </TableCell>
+                                          );
+                                        }
+
+                                        if (duty.type === "shift") {
+                                          const shiftColors = {
+                                            Morning: { bg: "#FEF3C7", text: "#92400E" },
+                                            Evening: { bg: "#F3E8FF", text: "#6B21A8" },
+                                            Night: { bg: "#DBEAFE", text: "#1E40AF" },
+                                          }[duty.shift] || { bg: "#F1F5F9", text: "#334155" };
+                                          return (
+                                            <TableCell key={dateStr} align="center" sx={{ p: 0.5 }}>
+                                              <Chip
+                                                size="small"
+                                                label={duty.shift}
+                                                sx={{
+                                                  height: 18,
+                                                  fontSize: "0.62rem",
+                                                  fontWeight: 800,
+                                                  bgcolor: shiftColors.bg,
+                                                  color: shiftColors.text,
+                                                }}
+                                              />
+                                            </TableCell>
+                                          );
+                                        }
+
+                                        if (duty.type === "off") {
+                                          return (
+                                            <TableCell key={dateStr} align="center" sx={{ p: 0.5 }}>
+                                              <Chip
+                                                size="small"
+                                                label="OFF"
+                                                sx={{
+                                                  height: 17,
+                                                  fontSize: "0.6rem",
+                                                  fontWeight: 700,
+                                                  bgcolor: "#F1F5F9",
+                                                  color: "#64748B",
+                                                }}
+                                              />
+                                            </TableCell>
+                                          );
+                                        }
+
+                                        if (duty.type === "leave") {
+                                          return (
+                                            <TableCell key={dateStr} align="center" sx={{ p: 0.5 }}>
+                                              <Chip
+                                                size="small"
+                                                label={`Leave (${duty.leaveType})`}
+                                                sx={{
+                                                  height: 17,
+                                                  fontSize: "0.6rem",
+                                                  fontWeight: 800,
+                                                  bgcolor: "#FEE2E2",
+                                                  color: "#DC2626",
+                                                }}
+                                              />
+                                            </TableCell>
+                                          );
+                                        }
+
+                                        return (
+                                          <TableCell key={dateStr} align="center" sx={{ p: 0.5 }}>
+                                            <Chip
+                                              size="small"
+                                              label="General"
+                                              sx={{
+                                                height: 17,
+                                                fontSize: "0.6rem",
+                                                fontWeight: 700,
+                                                bgcolor: "#F0FDFA",
+                                                color: "#0F766E",
+                                              }}
+                                            />
+                                          </TableCell>
+                                        );
+                                      })}
+                                    </TableRow>
+                                  );
+                                })}
+                              </TableBody>
+                            </Table>
+                          </TableContainer>
                         </Box>
-                      )}
-                    </TableContainer>
+                      );
+                    })()}
+
+                    {/* VIEW 3: DETAILED ALLOCATIONS TABLE */}
+                    {simResultView === "table" && (
+                      <TableContainer sx={{ flexGrow: 1, maxHeight: 460 }}>
+                        {seqResults.allocations?.length > 0 ? (
+                          <Table size="small" stickyHeader>
+                            <TableHead>
+                              <TableRow sx={{ bgcolor: "#F1F5F9" }}>
+                                <TableCell sx={{ fontWeight: 900 }}>Date</TableCell>
+                                <TableCell sx={{ fontWeight: 900 }}>Shift</TableCell>
+                                <TableCell sx={{ fontWeight: 900 }}>Duty Level</TableCell>
+                                <TableCell sx={{ fontWeight: 900 }}>Slot Type</TableCell>
+                                <TableCell sx={{ fontWeight: 900 }}>Target / Replaced</TableCell>
+                                <TableCell sx={{ fontWeight: 900 }}>Allocated Person</TableCell>
+                                <TableCell sx={{ fontWeight: 900 }}>Group</TableCell>
+                                <TableCell sx={{ fontWeight: 900 }}>Status</TableCell>
+                              </TableRow>
+                            </TableHead>
+                            <TableBody>
+                              {seqResults.allocations.map((a, idx) => {
+                                const allocGrp = (a.allocatedGroupName && String(a.allocatedGroupName).trim()) || "General";
+                                const grp = getGroupStyle(allocGrp);
+                                const dutyNum = a.dutyNumber || 1;
+
+                                return (
+                                  <TableRow key={idx} hover sx={{ bgcolor: a.status === "Allocated" ? "#FAFCFF" : "#FFFBF0" }}>
+                                    <TableCell sx={{ fontWeight: 800 }}>{a.date}</TableCell>
+                                    <TableCell>
+                                      <Chip
+                                        size="small"
+                                        label={a.shift}
+                                        sx={{
+                                          height: 20,
+                                          fontSize: "0.68rem",
+                                          fontWeight: 800,
+                                          bgcolor:
+                                            a.shift === "Morning"
+                                              ? "#FEF3C7"
+                                              : a.shift === "Evening"
+                                              ? "#EDE9FE"
+                                              : "#DBEAFE",
+                                          color:
+                                            a.shift === "Morning"
+                                              ? "#92400E"
+                                              : a.shift === "Evening"
+                                              ? "#6D28D9"
+                                              : "#1E40AF",
+                                        }}
+                                      />
+                                    </TableCell>
+                                    <TableCell>
+                                      <Chip
+                                        size="small"
+                                        label={a.rejectionCount > 0 ? `Duty #${dutyNum} (${a.rejectionCount} Refusals)` : `Duty #${dutyNum}`}
+                                        sx={{
+                                          fontSize: 10.5,
+                                          fontWeight: 800,
+                                          bgcolor: (a.rejectionCount > 0) ? "#FEE2E2" : (dutyNum > 1 ? "#FEF3C7" : "#F0F9FF"),
+                                          color: (a.rejectionCount > 0) ? "#B91C1C" : (dutyNum > 1 ? "#B45309" : "#0369A1"),
+                                          border: (a.rejectionCount > 0) ? "1px solid #FCA5A5" : (dutyNum > 1 ? "1px solid #FCD34D" : "1px solid #BAE6FD"),
+                                        }}
+                                      />
+                                    </TableCell>
+                                    <TableCell>
+                                      <Chip
+                                        size="small"
+                                        variant="outlined"
+                                        label={a.slotType || "Replacement"}
+                                        sx={{
+                                          fontWeight: 750,
+                                          fontSize: 11,
+                                          borderColor: a.slotType === "Surge Coverage" ? "#93C5FD" : "#FDE68A",
+                                          color: a.slotType === "Surge Coverage" ? "#1D4ED8" : "#B45309",
+                                        }}
+                                      />
+                                    </TableCell>
+                                    <TableCell>{a.replacedEmployee || a.absenteeName}</TableCell>
+                                    <TableCell sx={{ fontWeight: 850, color: "#6D28D9" }}>
+                                      {a.allocatedEmployeeName} ({a.allocatedEmployeeId})
+                                      {a.allocatedDesignation && (
+                                        <Typography variant="caption" display="block" color="#64748B">
+                                          {a.allocatedDesignation}
+                                        </Typography>
+                                      )}
+                                    </TableCell>
+                                    <TableCell>
+                                      <Chip
+                                        size="small"
+                                        label={allocGrp}
+                                        sx={{
+                                          height: 19,
+                                          fontSize: "0.68rem",
+                                          fontWeight: 900,
+                                          bgcolor: grp.badgeBg,
+                                          color: grp.badgeText,
+                                          border: `1px solid ${grp.badgeBorder}`,
+                                          borderRadius: "4px",
+                                        }}
+                                      />
+                                    </TableCell>
+                                    <TableCell>
+                                      <Chip
+                                        size="small"
+                                        label={a.status}
+                                        sx={{
+                                          bgcolor: a.status === "Allocated" ? "#DCFCE7" : "#FEF3C7",
+                                          color: a.status === "Allocated" ? "#166534" : "#B45309",
+                                          fontWeight: 800,
+                                        }}
+                                      />
+                                    </TableCell>
+                                  </TableRow>
+                                );
+                              })}
+                            </TableBody>
+                          </Table>
+                        ) : (
+                          <Box sx={{ p: 3, textAlign: "center", color: "#64748B" }}>
+                            No slots were allocated. Check if replacement requirements exist or surge strength is enabled.
+                          </Box>
+                        )}
+                      </TableContainer>
+                    )}
 
                     {seqResults.unallocatedSlots?.length > 0 && (
                       <Box sx={{ p: 1.5, bgcolor: "#FFFBEB", borderTop: "1px solid #FEF3C7" }}>
@@ -3968,6 +4916,19 @@ export default function SpecialRosterMatrix({
           </Button>
         </DialogActions>
       </Dialog>
+
+      {/* Replacement Duty Swapping Modal */}
+      <ReplacementSwapModal
+        open={swapModalOpen}
+        onClose={() => {
+          setSwapModalOpen(false);
+          setSwapInitialAssignment(null);
+        }}
+        initialAssignment={swapInitialAssignment}
+        onSwapSuccess={() => loadMatrix()}
+        startDate={startDate}
+        endDate={endDate}
+      />
 </Box>
   );
 }

@@ -1162,6 +1162,74 @@ async def fetch_crms_frequency_messages(start_dt: datetime, end_dt: datetime):
     return messages, skipped
 
 
+@router.get("/crms-deviation-matrix")
+async def get_crms_deviation_matrix(
+    start_date: str = Query(...),
+    end_date: str = Query(...),
+    violation_type: str = Query("All"),
+):
+    """Return daily entity-wise CRMS Deviation/Frequency message counts in matrix form."""
+    try:
+        d_start = datetime.strptime(start_date.strip(), "%Y-%m-%d").date()
+        d_end = datetime.strptime(end_date.strip(), "%Y-%m-%d").date()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Dates must use YYYY-MM-DD format") from exc
+    if d_end < d_start:
+        raise HTTPException(status_code=400, detail="end_date cannot be before start_date")
+    if (d_end - d_start).days > 92:
+        raise HTTPException(status_code=400, detail="Maximum 93 days per matrix query")
+
+    start_dt = datetime.combine(d_start, datetime.min.time())
+    end_dt = datetime.combine(d_end, datetime.max.time())
+    messages, skipped = await fetch_crms_frequency_messages(start_dt, end_dt)
+
+    vt_filter = str(violation_type or "All").strip().lower()
+    if vt_filter not in {"", "all"}:
+        messages = [m for m in messages if str(m.get("violation_type") or "").strip().lower() == vt_filter]
+
+    day_list = []
+    cur = d_start
+    while cur <= d_end:
+        day_list.append(cur.isoformat())
+        cur += timedelta(days=1)
+
+    counts_by_day = {d: {} for d in day_list}
+    daily_totals = {d: 0 for d in day_list}
+    entity_totals = {}
+
+    for msg in messages:
+        d_str = str(msg.get("timestamp") or "")[:10]
+        if d_str not in counts_by_day:
+            continue
+        entities_hit = msg.get("issued_to") or ["Unspecified"]
+        daily_totals[d_str] += 1
+        for ent in entities_hit:
+            ent_name = str(ent or "").strip() or "Unspecified"
+            counts_by_day[d_str][ent_name] = counts_by_day[d_str].get(ent_name, 0) + 1
+            entity_totals[ent_name] = entity_totals.get(ent_name, 0) + 1
+
+    entities = sorted(entity_totals.keys(), key=lambda e: (-entity_totals[e], e.casefold()))
+    rows = [
+        {
+            "date": d_str,
+            "counts": {ent: counts_by_day[d_str].get(ent, 0) for ent in entities},
+            "dailyTotal": daily_totals[d_str],
+        }
+        for d_str in day_list
+    ]
+
+    return {
+        "startDate": d_start.isoformat(),
+        "endDate": d_end.isoformat(),
+        "violationType": violation_type,
+        "entities": entities,
+        "rows": rows,
+        "entityTotals": entity_totals,
+        "grandTotal": sum(daily_totals.values()),
+        "skipped": skipped,
+    }
+
+
 def crms_text_list(value):
     if isinstance(value, list):
         items = value

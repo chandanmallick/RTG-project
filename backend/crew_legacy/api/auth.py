@@ -23,7 +23,7 @@ from crew_legacy.admin_logic.two_factor import (
 
 IST = timezone(timedelta(hours=5, minutes=30))
 MAX_FAILED_LOGINS = 5
-LOGIN_WINDOW_SECONDS = 15 * 60
+LOGIN_WINDOW_SECONDS = 5 * 60
 FAILED_LOGIN_ATTEMPTS = {}
 
 PAGE_CATALOG = [
@@ -63,6 +63,7 @@ PAGE_CATALOG = [
     ("user_access", "User Access Control", "/admin/user-access"),
     ("mail_settings", "Mail, Two-Factor & CRMS Settings", "/admin/mail-settings"),
     ("audit_trail", "Portal Audit Trail", "/admin/audit-trail"),
+    ("admin_leave_duty_report", "Crew Reports — Leave & Duty Segregation", "/crew/reports?tab=leave-duty-segregation"),
     ("profile", "My Profile", "/crew/profile"),
 ]
 
@@ -272,8 +273,8 @@ def verify_login_otp(data: OtpVerifyRequest, request: Request):
 
 
 @router.post("/login/resend-otp")
-def resend_login_otp(data: OtpResendRequest):
-    return resend_otp_challenge(data.challenge_id)
+def resend_login_otp(data: OtpResendRequest, request: Request):
+    return resend_otp_challenge(data.challenge_id, request=request)
 
 
 @router.get("/me")

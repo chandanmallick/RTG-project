@@ -53,6 +53,7 @@ const Login = lazy(() => import("./pages/Login"));
 const UserAccessControl = lazy(() => import("./pages/UserAccessControl"));
 const MailSettings = lazy(() => import("./pages/MailSettings"));
 const AuditTrail = lazy(() => import("./pages/AuditTrail"));
+const AdminLeaveDutyReport = lazy(() => import("./pages/AdminLeaveDutyReport"));
 const PastCompOffAdmin = lazy(() => import("./pages/PastCompOffAdmin"));
 const DailyMobileBriefing = lazy(() => import("./pages/DailyMobileBriefing"));
 
@@ -239,6 +240,7 @@ export default function App() {
         <Route path="/admin/user-access" element={protectedPage("user_access", <UserAccessControl />)} />
         <Route path="/admin/mail-settings" element={protectedPage("mail_settings", <MailSettings />)} />
         <Route path="/admin/audit-trail" element={protectedPage("audit_trail", <AuditTrail />)} />
+        <Route path="/admin/leave-duty-report" element={protectedPage("admin_leave_duty_report", <Navigate to="/crew/reports?tab=leave-duty-segregation" replace />)} />
         <Route path="/admin/past-comp-off" element={protectedPage("crew_setup", <PastCompOffAdmin />)} />
         <Route path="/crew/dashboard" element={protectedPage("crew_dashboard", <CrewLegacyShell><CrewDashboard /></CrewLegacyShell>)} />
         <Route path="/crew/dash-test" element={protectedPage("crew_dashboard", <CrewLegacyShell><CrewDashboard /></CrewLegacyShell>)} />

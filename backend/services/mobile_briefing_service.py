@@ -9,7 +9,8 @@ from routes.psp_routes import (
     get_power_position,
     PSP_PEAK_BASELINES,
 )
-from crew_legacy.api.roster_api import get_calendar_view, DEFAULT_INSTRUCTIONS
+from crew_legacy.api.special_events import get_special_roster_matrix
+from crew_legacy.api.roster_api import DEFAULT_INSTRUCTIONS
 
 
 def _format_num(val, decimals=2, fallback="-"):
@@ -23,8 +24,20 @@ def _format_num(val, decimals=2, fallback="-"):
 
 
 def _diff_badge(today_val, comp_val, unit=""):
-    """Render comparison difference in bracket with + or - and percentage."""
+    """Render comparison difference in bracket with + or - and percentage (compact side-by-side)."""
     if today_val is None or comp_val is None:
+        return ""
+    try:
+        t = float(today_val)
+        c = float(comp_val)
+        diff = t - c
+        pct = (diff / c * 100) if c > 0 else 0.0
+        color = "#15803D" if diff >= 0 else "#DC2626"
+        bg = "#DCFCE7" if diff >= 0 else "#FEE2E2"
+        diff_str = f"{diff:+.1f}" if abs(diff) >= 100 else f"{diff:+.2f}"
+        pct_str = f"{pct:+.1f}%"
+        return f'<div style="display:inline-block; font-size:8px; font-weight:800; color:{color}; background:{bg}; padding:1px 3px; border-radius:3px; white-space:nowrap; line-height:1.1; margin-top:1px;">({diff_str}{unit} • {pct_str})</div>'
+    except (ValueError, TypeError):
         return ""
     try:
         t = float(today_val)
@@ -102,15 +115,20 @@ async def build_mobile_briefing_data(date_str: str = None) -> dict:
     date_list = [(target_dt + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(4)]
     shift_timings = get_roster_shift_timings(db)
     
-    # 2. Fetch Crew Duties for the Next 4 Days
+    # 2. Fetch Crew Duties for the Next 4 Days via authoritative special roster matrix
     crew_days_data = []
     try:
-        calendar_data = get_calendar_view(start_date=date_list[0], end_date=date_list[-1])
-        
+        matrix_res = get_special_roster_matrix(
+            startDate=date_list[0],
+            endDate=date_list[-1],
+            user={"employeeId": "50041", "role": "admin"}
+        )
+        grid = matrix_res.get("grid") or {}
+
         for d in date_list:
             dt_obj = datetime.strptime(d, "%Y-%m-%d")
             day_label = dt_obj.strftime("%a, %d %b %Y")
-            
+
             shifts_map = {
                 "Morning": {"sic": [], "engineers": []},
                 "Evening": {"sic": [], "engineers": []},
@@ -118,71 +136,98 @@ async def build_mobile_briefing_data(date_str: str = None) -> dict:
                 "General": {"sic": [], "engineers": []},
             }
             leaves = []
-            
-            for group in calendar_data:
-                group_name = group.get("groupName") or "Group"
-                for emp in group.get("employees") or []:
-                    duties = emp.get("duties") or {}
-                    duty = duties.get(d) or {}
-                    
-                    shift_raw = str(duty.get("shift") or "").strip().capitalize()
-                    is_sic = bool(emp.get("IsSIC") or duty.get("tempSIC"))
-                    acting_sic = bool(duty.get("tempSIC") and not emp.get("IsSIC"))
-                    
-                    emp_name = emp.get("name") or "Unknown"
-                    emp_id = emp.get("employeeId") or ""
-                    designation = emp.get("designation") or ""
-                    
-                    # Check if on leave
-                    leave_type = duty.get("leaveType")
-                    on_leave = bool(leave_type and str(leave_type).upper() not in {"NONE", "NULL", "-", ""})
-                    
-                    # Replacement details
-                    rep_obj = duty.get("replacementEmployee") or {}
-                    rep_name = ""
-                    if isinstance(rep_obj, dict):
-                        rep_name = rep_obj.get("name") or ""
-                    elif isinstance(rep_obj, str):
-                        rep_name = rep_obj.strip()
-                    
-                    rep_required = bool(
-                        duty.get("replacementRequired") or duty.get("vacancyReplacement")
-                    )
-                    has_flashing_r = on_leave and rep_required and not rep_name
 
-                    if on_leave:
-                        leaves.append({
-                            "name": emp_name,
-                            "employeeId": emp_id,
-                            "leave_type": str(leave_type).upper(),
-                            "group": group_name,
-                            "designation": designation,
-                            "is_sic": is_sic,
-                            "replacement_name": rep_name,
-                            "replacement_required": rep_required,
-                            "flashing_r": has_flashing_r,
-                        })
-                    
-                    # Map into shift
-                    if shift_raw in shifts_map:
-                        person_info = {
-                            "name": emp_name,
-                            "employeeId": emp_id,
-                            "designation": designation,
-                            "group": group_name,
-                            "is_sic": is_sic,
-                            "acting_sic": acting_sic,
-                            "on_leave": on_leave,
-                            "leave_type": str(leave_type).upper() if on_leave else None,
-                            "replacement_name": rep_name,
-                            "replacement_required": rep_required,
-                            "flashing_r": has_flashing_r,
-                            "is_replacement_duty": bool(duty.get("replacementDuty")),
-                        }
-                        if is_sic:
-                            shifts_map[shift_raw]["sic"].append(person_info)
-                        else:
-                            shifts_map[shift_raw]["engineers"].append(person_info)
+            day_grid = grid.get(d) or {}
+            day_leaves = day_grid.get("Leave") or []
+
+            # 1. Process all Leaves for this day
+            for l in day_leaves:
+                emp_name = str(l.get("name") or "Staff")
+                emp_id = str(l.get("employeeId") or "")
+                designation = str(l.get("designation") or "")
+                group_name = str(l.get("groupName") or "")
+                leave_type = str(l.get("leaveType") or "LEAVE").upper()
+                is_sic = bool(l.get("isSIC") or l.get("isSicPlaceVacant"))
+
+                # Replacement info
+                rep_obj = l.get("replacement") or l.get("actingSIC")
+                rep_name = ""
+                if isinstance(rep_obj, dict):
+                    rep_name = str(rep_obj.get("name") or "")
+                elif isinstance(rep_obj, str):
+                    rep_name = str(rep_obj).strip()
+
+                rep_required = bool(l.get("replacementRequired") or l.get("replacementMarked"))
+                has_flashing_r = bool(rep_required and not rep_name)
+
+                leave_item = {
+                    "name": emp_name,
+                    "employeeId": emp_id,
+                    "leave_type": leave_type,
+                    "group": group_name,
+                    "designation": designation,
+                    "is_sic": is_sic,
+                    "replacement_name": rep_name,
+                    "replacement_required": rep_required,
+                    "flashing_r": has_flashing_r,
+                }
+                leaves.append(leave_item)
+
+                # If this employee on leave originally had an operational shift duty,
+                # also register them in that shift as on_leave so the shift view shows their struck-through status
+                assigned_shift = str(l.get("assignedDuty") or "").capitalize()
+                if assigned_shift in shifts_map:
+                    leave_person_info = {
+                        "name": emp_name,
+                        "employeeId": emp_id,
+                        "designation": designation,
+                        "group": group_name,
+                        "is_sic": is_sic,
+                        "acting_sic": False,
+                        "on_leave": True,
+                        "leave_type": leave_type,
+                        "replacement_name": rep_name,
+                        "replacement_required": rep_required,
+                        "flashing_r": has_flashing_r,
+                        "is_replacement_duty": False,
+                    }
+                    if is_sic:
+                        shifts_map[assigned_shift]["sic"].append(leave_person_info)
+                    else:
+                        shifts_map[assigned_shift]["engineers"].append(leave_person_info)
+
+            # 2. Process active working staff for each shift (Morning, Evening, Night, General)
+            for s_key in ["Morning", "Evening", "Night", "General"]:
+                staff_list = day_grid.get(s_key) or []
+                for p in staff_list:
+                    if p.get("onLeave"):
+                        continue
+                    p_name = str(p.get("name") or "Staff")
+                    p_id = str(p.get("employeeId") or "")
+                    p_desig = str(p.get("designation") or "")
+                    p_group = str(p.get("groupName") or "")
+                    is_acting_sic = bool(p.get("isActingSIC"))
+                    is_sic = bool(p.get("isSIC"))
+                    is_rep = bool(p.get("replacementDuty") or p.get("additionalManpower"))
+
+                    person_info = {
+                        "name": p_name,
+                        "employeeId": p_id,
+                        "designation": p_desig,
+                        "group": p_group,
+                        "is_sic": bool(is_sic or is_acting_sic),
+                        "acting_sic": is_acting_sic,
+                        "on_leave": False,
+                        "leave_type": None,
+                        "replacement_name": "",
+                        "replacement_required": False,
+                        "flashing_r": False,
+                        "is_replacement_duty": is_rep,
+                    }
+                    if is_acting_sic or is_sic:
+                        shifts_map[s_key]["sic"].append(person_info)
+                    else:
+                        shifts_map[s_key]["engineers"].append(person_info)
 
             crew_days_data.append({
                 "date": d,
@@ -337,13 +382,15 @@ def _format_emp_badge(person: dict) -> str:
     """Format employee name with leave strikethrough, replacement highlight or flashing R warning."""
     name = person.get("name") or "Staff"
     acting_sic = person.get("acting_sic", False)
+    is_sic = person.get("is_sic", False)
     on_leave = person.get("on_leave", False)
+    ltype = person.get("leave_type") or "Leave"
     rep_name = person.get("replacement_name")
     flashing_r = person.get("flashing_r", False)
     is_rep_duty = person.get("is_replacement_duty", False)
 
     if on_leave:
-        crossed_name = f'<s style="color:#94A3B8; text-decoration:line-through;">{name}</s>'
+        crossed_name = f'<s style="color:#94A3B8; text-decoration:line-through;">{name}</s> <span style="font-size:9.5px; color:#DC2626; font-weight:700;">({ltype})</span>'
         if rep_name:
             rep_badge = f'<span style="background:#FEF3C7; color:#92400E; font-size:10px; font-weight:700; padding:1px 5px; border-radius:4px; border:1px solid #FCD34D; margin-left:3px;">[Rep: {rep_name}]</span>'
             return f"{crossed_name} {rep_badge}"
@@ -351,14 +398,16 @@ def _format_emp_badge(person: dict) -> str:
             r_badge = f'<span style="background:#FEE2E2; color:#B91C1C; font-size:10px; font-weight:800; padding:1px 5px; border-radius:4px; border:1px solid #FCA5A5; margin-left:3px;">[⚠ Flashing R / Replacement Needed]</span>'
             return f"{crossed_name} {r_badge}"
         else:
-            return f'{crossed_name} <span style="font-size:10px; color:#DC2626;">(Leave)</span>'
+            return crossed_name
 
     # Normal working staff
     extra = ""
     if acting_sic:
-        extra = ' <span style="font-size:10px; color:#D97706; font-weight:700;">(Acting SIC)</span>'
+        extra = ' <span style="font-size:10px; color:#D97706; font-weight:800;">(Acting SIC)</span>'
     elif is_rep_duty:
-        extra = ' <span style="background:#FEF3C7; color:#92400E; font-size:10px; font-weight:700; padding:1px 4px; border-radius:4px;">[Rep]</span>'
+        extra = ' <span style="background:#FEF3C7; color:#92400E; font-size:10px; font-weight:800; padding:1px 5px; border-radius:4px; border:1px solid #FCD34D; margin-left:3px;">[Rep]</span>'
+    elif is_sic:
+        extra = ' <span style="font-size:10px; color:#0057B7; font-weight:800;">(SIC)</span>'
     return f"{name}{extra}"
 
 
@@ -733,24 +782,26 @@ def generate_mobile_briefing_html(data: dict) -> str:
           <span style="font-size: 13px; font-weight: 800; color: #64748B;">MU</span>
         </div>
 
-        <!-- 3 Comparison Metric Chips -->
-        <div style="display:grid; grid-template-columns: 1fr 1fr 1fr; gap: 5px; font-size: 11px;">
-          <div style="background:#FFFFFF; border:1px solid #E2E8F0; border-radius:9px; padding: 5px; text-align:center;">
-            <div style="color:#64748B; font-size:9px; font-weight:700; text-transform:uppercase;">Yesterday</div>
-            <div style="font-weight:900; font-size:12px; color:#0F172A; margin:1px 0;">{_format_num(yesterday, 1)}</div>
-            {_diff_badge(op_day, yesterday)}
-          </div>
-          <div style="background:#FFFFFF; border:1px solid #E2E8F0; border-radius:9px; padding: 5px; text-align:center;">
-            <div style="color:#64748B; font-size:9px; font-weight:700; text-transform:uppercase;">7-Day Avg</div>
-            <div style="font-weight:900; font-size:12px; color:#0F172A; margin:1px 0;">{_format_num(avg7, 1)}</div>
-            {_diff_badge(op_day, avg7)}
-          </div>
-          <div style="background:#FFFFFF; border:1px solid #E2E8F0; border-radius:9px; padding: 5px; text-align:center;">
-            <div style="color:#64748B; font-size:9px; font-weight:700; text-transform:uppercase;">Last Year</div>
-            <div style="font-weight:900; font-size:12px; color:#0F172A; margin:1px 0;">{_format_num(last_year, 1)}</div>
-            {_diff_badge(op_day, last_year)}
-          </div>
-        </div>
+        <!-- 3 Comparison Metric Chips (Side-by-Side Table for Email Clients) -->
+        <table style="width:100%; border-collapse:separate; border-spacing:4px; table-layout:fixed; margin:4px 0 0 0; padding:0;">
+          <tr>
+            <td style="width:33.33%; background:#FFFFFF; border:1px solid #E2E8F0; border-radius:8px; padding:4px 2px; text-align:center; vertical-align:middle; box-sizing:border-box;">
+              <div style="color:#64748B; font-size:8px; font-weight:700; text-transform:uppercase; line-height:1.1; margin-bottom:1px;">Yesterday</div>
+              <div style="font-weight:900; font-size:12px; color:#0F172A; line-height:1.1; margin-bottom:1px;">{_format_num(yesterday, 1)}</div>
+              {_diff_badge(op_day, yesterday)}
+            </td>
+            <td style="width:33.33%; background:#FFFFFF; border:1px solid #E2E8F0; border-radius:8px; padding:4px 2px; text-align:center; vertical-align:middle; box-sizing:border-box;">
+              <div style="color:#64748B; font-size:8px; font-weight:700; text-transform:uppercase; line-height:1.1; margin-bottom:1px;">7-Day Avg</div>
+              <div style="font-weight:900; font-size:12px; color:#0F172A; line-height:1.1; margin-bottom:1px;">{_format_num(avg7, 1)}</div>
+              {_diff_badge(op_day, avg7)}
+            </td>
+            <td style="width:33.33%; background:#FFFFFF; border:1px solid #E2E8F0; border-radius:8px; padding:4px 2px; text-align:center; vertical-align:middle; box-sizing:border-box;">
+              <div style="color:#64748B; font-size:8px; font-weight:700; text-transform:uppercase; line-height:1.1; margin-bottom:1px;">Last Year</div>
+              <div style="font-weight:900; font-size:12px; color:#0F172A; line-height:1.1; margin-bottom:1px;">{_format_num(last_year, 1)}</div>
+              {_diff_badge(op_day, last_year)}
+            </td>
+          </tr>
+        </table>
       </div>
         """)
 
@@ -811,27 +862,28 @@ def generate_mobile_briefing_html(data: dict) -> str:
           {time_badge}
         </div>
 
-        <!-- 3 Comparison Metric Chips -->
-        <div style="display:grid; grid-template-columns: 1fr 1fr 1fr; gap: 5px; font-size: 11px;">
-          <div style="background:#FFFFFF; border:1px solid #E2E8F0; border-radius:9px; padding: 5px; text-align:center;">
-            <div style="color:#64748B; font-size:9px; font-weight:700; text-transform:uppercase;">Yesterday</div>
-            <div style="font-weight:900; font-size:12px; color:#0F172A; margin:1px 0;">{_format_num(yest_d, 0)}</div>
-            {_diff_badge(op_d, yest_d, unit=" MW")}
-          </div>
-          <div style="background:#FFFFFF; border:1px solid #E2E8F0; border-radius:9px; padding: 5px; text-align:center;">
-            <div style="color:#64748B; font-size:9px; font-weight:700; text-transform:uppercase;">7-Day Avg</div>
-            <div style="font-weight:900; font-size:12px; color:#0F172A; margin:1px 0;">{_format_num(avg7_d, 0)}</div>
-            {_diff_badge(op_d, avg7_d, unit=" MW")}
-          </div>
-          <div style="background:#FFFFFF; border:1px solid #E2E8F0; border-radius:9px; padding: 5px; text-align:center;">
-            <div style="color:#64748B; font-size:9px; font-weight:700; text-transform:uppercase;">Last Year</div>
-            <div style="font-weight:900; font-size:12px; color:#0F172A; margin:1px 0;">{_format_num(ly_d, 0)}</div>
-            {_diff_badge(op_d, ly_d, unit=" MW")}
-          </div>
-        </div>
+        <!-- 3 Comparison Metric Chips (Side-by-Side Table for Email Clients) -->
+        <table style="width:100%; border-collapse:separate; border-spacing:4px; table-layout:fixed; margin:4px 0 0 0; padding:0;">
+          <tr>
+            <td style="width:33.33%; background:#FFFFFF; border:1px solid #E2E8F0; border-radius:8px; padding:4px 2px; text-align:center; vertical-align:middle; box-sizing:border-box;">
+              <div style="color:#64748B; font-size:8px; font-weight:700; text-transform:uppercase; line-height:1.1; margin-bottom:1px;">Yesterday</div>
+              <div style="font-weight:900; font-size:12px; color:#0F172A; line-height:1.1; margin-bottom:1px;">{_format_num(yest_d, 0)}</div>
+              {_diff_badge(op_d, yest_d, unit=" MW")}
+            </td>
+            <td style="width:33.33%; background:#FFFFFF; border:1px solid #E2E8F0; border-radius:8px; padding:4px 2px; text-align:center; vertical-align:middle; box-sizing:border-box;">
+              <div style="color:#64748B; font-size:8px; font-weight:700; text-transform:uppercase; line-height:1.1; margin-bottom:1px;">7-Day Avg</div>
+              <div style="font-weight:900; font-size:12px; color:#0F172A; line-height:1.1; margin-bottom:1px;">{_format_num(avg7_d, 0)}</div>
+              {_diff_badge(op_d, avg7_d, unit=" MW")}
+            </td>
+            <td style="width:33.33%; background:#FFFFFF; border:1px solid #E2E8F0; border-radius:8px; padding:4px 2px; text-align:center; vertical-align:middle; box-sizing:border-box;">
+              <div style="color:#64748B; font-size:8px; font-weight:700; text-transform:uppercase; line-height:1.1; margin-bottom:1px;">Last Year</div>
+              <div style="font-weight:900; font-size:12px; color:#0F172A; line-height:1.1; margin-bottom:1px;">{_format_num(ly_d, 0)}</div>
+              {_diff_badge(op_d, ly_d, unit=" MW")}
+            </td>
+          </tr>
+        </table>
       </div>
-            """)
-
+        """)
         html_parts.append("</div>")
 
     # ─────────────────────────────────────────────────────────────

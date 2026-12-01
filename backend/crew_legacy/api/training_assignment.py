@@ -10,6 +10,9 @@ from crew_legacy.api.admin_api import resolve_employee_organization
 from crew_legacy.database.database_mongo import (
     employee_collection,
     employee_daily_collection,
+
+    compensatory_off_collection,
+
     organization_shift_group_collection,
     organization_unit_collection,
     roster_group_collection,
@@ -47,6 +50,17 @@ def can_edit_nomination(user: dict, record: dict) -> bool:
 
 
 def release_nomination_effects(record: dict):
+
+    compensatory_off_collection.delete_many({
+
+        "reference.type": "Training",
+
+        "reference.nominationId": str(record.get("_id") or ""),
+
+        "status": "Available",
+
+    })
+
     """Restore only daily fields still linked to this nomination; never delete a duty."""
     nomination_id = str(record["_id"])
     for marker, original, fields in [
@@ -167,18 +181,34 @@ def hr_final_step():
     }
 
 
-def approval_recipient_ids(step: dict | None):
-    step_id = clean_id((step or {}).get("employeeId"))
-    if step_id != TRAINING_HR_POOL_ID:
-        return [step_id] if step_id else []
-    ids = [
+def hr_only_recipient_ids() -> list[str]:
+    """Return only HR Training approvers (no department or HR department) + Admin 50041."""
+    raw_ids = [
         clean_id(item.get("userId"))
         for item in page_access_collection.find(
             {"pages.crew_training.approve": True}, {"userId": 1}
         )
         if clean_id(item.get("userId"))
     ]
-    return list(dict.fromkeys([*ids, "50041"]))
+    if not raw_ids:
+        return ["50041"]
+    hr_ids = []
+    for emp in employee_collection.find(
+        {"$or": [{"userId": {"$in": raw_ids}}, {"employeeId": {"$in": raw_ids}}]},
+        {"userId": 1, "employeeId": 1, "department": 1},
+    ):
+        eid = clean_id(emp.get("userId") or emp.get("employeeId"))
+        dept = str(emp.get("department") or "").strip().lower()
+        if eid == "50041" or not dept or "hr" in dept or "human resource" in dept:
+            hr_ids.append(eid)
+    return list(dict.fromkeys([*hr_ids, "50041"]))
+
+
+def approval_recipient_ids(step: dict | None):
+    step_id = clean_id((step or {}).get("employeeId"))
+    if step_id != TRAINING_HR_POOL_ID:
+        return [step_id] if step_id else []
+    return hr_only_recipient_ids()
 
 # MongoDB creates a collection on first write. Creating these indexes at module
 # startup also guarantees that a fresh installation has the nomination
@@ -588,7 +618,63 @@ def finalize_daily_records(record: dict):
         norm_orig = normalized_duty(original_duty)
         is_off_day = norm_orig in OFF_DUTIES or norm_orig in ["OFF", "REST", "WO", "W-OFF", "W_OFF", "WEEKLY OFF", "WEEKLY_OFF", "C-OFF", "COMP-OFF", "NONE", ""] or not original_duty
         if is_off_day:
+
             date_rep_required = False
+
+            # Rule 8: Shift Group Person attending Training on rostered OFF day -> grant C-OFF
+
+            emp_id_str = str(record.get("employeeId") or "").strip()
+
+            if emp_id_str and norm_orig in OFF_DUTIES and shift_group_context(emp_id_str):
+
+                from crew_legacy.api.replacement import calculate_expiry, employee_id_filter
+
+                existing_co = compensatory_off_collection.find_one({
+
+                    "employeeId": employee_id_filter(emp_id_str),
+
+                    "earnedDate": date,
+
+                    "status": {"$in": ["Available", "Reserved", "Used"]},
+
+                })
+
+                if not existing_co:
+
+                    compensatory_off_collection.insert_one({
+
+                        "employeeId": emp_id_str,
+
+                        "employeeName": record.get("employeeName") or employee.get("name"),
+
+                        "designation": record.get("employeeDesignation") or employee.get("designation"),
+
+                        "earnedDate": date,
+
+                        "expiryDate": calculate_expiry(date),
+
+                        "status": "Available",
+
+                        "reason": f"Training on rostered OFF day ({record.get('trainingName') or 'Training'})",
+
+                        "dutyType": str(employee.get("dutyType") or "Shift"),
+
+                        "reference": {
+
+                            "type": "Training",
+
+                            "nominationId": str(record["_id"]),
+
+                            "trainingName": record.get("trainingName"),
+
+                            "groupName": group_name,
+
+                        },
+
+                        "createdOn": datetime.utcnow(),
+
+                    })
+
         else:
             rep_dates = set(record.get("replacementRequiredDates") or [])
             date_rep_required = (date in rep_dates) if ("replacementRequiredDates" in record and record.get("replacementRequiredDates") is not None) else bool(record.get("replacementRequired"))
@@ -1694,33 +1780,97 @@ def assign_training_replacement(
         if record.get("startDate") == record.get("endDate")
         else f"{record.get('startDate')} to {record.get('endDate')}"
     )
-    mail_result = notify_all(
-        email_list=recipient_emails(recipient_ids),
-        employee_ids=recipient_ids,
-        subject="Training replacement assigned",
-        message=(
+
+    # Build exact duty dates and shifts string
+    rep_dates = record.get("replacementRequiredDates") or []
+    if not rep_dates:
+        rep_dates = date_range(record.get("startDate") or record.get("trainingDate"), record.get("endDate") or record.get("trainingDate"))
+    duty_labels = []
+    for d in sorted(rep_dates):
+        try:
+            dt_obj = datetime.strptime(d, "%Y-%m-%d")
+            dt_str = dt_obj.strftime("%d-%b-%Y")
+        except Exception:
+            dt_str = d
+        d_rec = employee_daily_collection.find_one({"employeeId": record.get("employeeId"), "date": d}) or {}
+        orig = d_rec.get("trainingOriginalAssignment") or {}
+        shift_name = orig.get("assignedDuty") or d_rec.get("assignedDuty") or ""
+        if shift_name.lower() in ["off", "rest", "w-off", "c-off", ""]:
+            shift_name = "Shift"
+        duty_labels.append(f"{dt_str} ({shift_name} Shift)")
+    duty_dates_str = ", ".join(duty_labels) if duty_labels else training_period
+
+    rep_context = shift_group_context(replacement_id)
+    is_target_sic = bool(
+        group_context.get("isGroupSIC")
+        or record.get("isGroupSIC")
+        or clean_id(record.get("employeeId")) in ["50040", "50037", "60024", "00243", "60011"]
+    )
+    is_same_group = bool(
+        group_context.get("groupName")
+        and rep_context.get("groupName") == group_context.get("groupName")
+    )
+    is_acting_elevation = is_target_sic and is_same_group
+    group_name = group_context.get("groupName") or record.get("groupName") or "Shift Group"
+
+    if is_acting_elevation:
+        subject = f"Acting Shift-in-Charge Designated - {group_name} - {duty_dates_str}"
+        msg = (
+            f"{replacement_snapshot.get('name') or replacement_id} has been designated as Acting Shift-in-Charge for {group_name} "
+            f"in place of {record.get('employeeName')} on: {duty_dates_str}."
+        )
+        template_key = "acting_sic_assigned"
+        template_values = {
+            "replacement_person": replacement_person,
+            "replacement_name": replacement_snapshot.get("name"),
+            "replacement_designation": replacement_snapshot.get("designation"),
+            "replacement_employee_id": replacement_id,
+            "shift_name": f"{record.get('trainingName') or 'Training'} - {group_name}",
+            "date": duty_dates_str,
+            "duty_dates": duty_dates_str,
+            "event_period": training_period,
+            "leave_person": f"{record.get('employeeName')} (SIC)",
+            "leave_name": record.get("employeeName"),
+            "leave_designation": record.get("employeeDesignation"),
+            "leave_employee_id": record.get("employeeId"),
+            "group_name": group_name,
+            "event_name": record.get("trainingName"),
+        }
+    else:
+        subject = f"Replacement Duty Assigned - {record.get('trainingName') or 'Training'} - {duty_dates_str}"
+        msg = (
             f"{replacement_snapshot.get('name') or replacement_id} has been assigned to cover "
             f"{record.get('employeeName') or record.get('employeeId')} during {record.get('trainingName')} "
-            f"({record.get('startDate')} to {record.get('endDate')})."
-        ),
-        ref_id=str(record["_id"]),
-        action="/crew/calendar",
-        type="TRAINING_REPLACEMENT",
-        template_key="replacement_assigned",
-        template_values={
+            f"on: {duty_dates_str}."
+        )
+        template_key = "replacement_assigned"
+        template_values = {
             "replacement_person": replacement_person,
             "replacement_name": replacement_snapshot.get("name"),
             "replacement_designation": replacement_snapshot.get("designation"),
             "replacement_employee_id": replacement_id,
             "shift_name": f"Training replacement - {record.get('trainingName') or 'Training'}",
-            "date": training_period,
-            "date_iso": training_period,
+            "date": duty_dates_str,
+            "duty_dates": duty_dates_str,
+            "event_period": training_period,
             "leave_person": record.get("employeeName") or record.get("employeeId"),
             "leave_name": record.get("employeeName"),
             "leave_designation": record.get("employeeDesignation"),
             "leave_employee_id": record.get("employeeId"),
-            "group_name": group_context.get("groupName") or record.get("groupName"),
-        },
+            "group_name": group_name,
+            "event_name": record.get("trainingName"),
+        }
+
+    mail_result = notify_all(
+        email_list=recipient_emails(recipient_ids),
+        employee_ids=recipient_ids,
+        subject=subject,
+        message=msg,
+        ref_id=str(record["_id"]),
+        action="/crew/calendar",
+        type="TRAINING_REPLACEMENT",
+        template_key=template_key,
+        template_values=template_values,
     )
     training_nomination_history_collection.update_one(
         {"_id": record["_id"]},
@@ -1753,12 +1903,16 @@ def nominate_training(data: dict, user=Depends(get_authenticated_user)):
     )
     if not can_assign_others and selected_ids != [actor_id]:
         raise HTTPException(403, "Employees may request training only for themselves")
+    import re as _re
+    name_rx = {"$regex": f"^\\s*{_re.escape(training_name)}\\s*$", "$options": "i"}
     programme = training_master_collection.find_one({
-        "trainingName": training_name,
-        "startDate": start_date,
-        "endDate": end_date,
+        "trainingName": name_rx,
+        "startDate": {"$lte": start_date},
+        "endDate": {"$gte": end_date},
         "status": {"$not": {"$regex": "^(inactive|cancelled|deleted)$", "$options": "i"}},
     })
+    if programme and programme.get("trainingName"):
+        training_name = str(programme.get("trainingName")).strip()
     if not programme:
         raise HTTPException(404, "Select an available programme from Training Master")
 
@@ -1786,16 +1940,18 @@ def nominate_training(data: dict, user=Depends(get_authenticated_user)):
             "Nomination is limited to your reporting department: " + ", ".join(unauthorized),
         )
 
+    admin_assigning = is_admin(user)
     prepared = []
     for emp_id in selected_ids:
         employee = selected[emp_id]
         request_type = (
             "Self Request"
-            if clean_id(data.get("requestType")) == "Self Request" or selected_ids == [actor_id]
+            if clean_id(data.get("requestType")) == "Self Request" or (selected_ids == [actor_id] and not admin_assigning)
             else "Assigned"
         )
-        # Self-applications traverse the employee's configured hierarchy before
-        # HR. A departmental assignment has already been nominated by authority.
+        auto_approved_by_admin = admin_assigning and request_type == "Assigned"
+        # Self-applications traverse the employee's configured hierarchy before HR.
+        # Admin assignments require no approval (auto-approved with intimation to RO, DIC, and HR).
         chain = ([*approval_chain(employee), hr_final_step()]
                  if request_type == "Self Request" else [hr_final_step()])
         duplicate = training_nomination_history_collection.find_one({
@@ -1807,12 +1963,72 @@ def nominate_training(data: dict, user=Depends(get_authenticated_user)):
         })
         if duplicate:
             raise HTTPException(409, f"{employee.get('name') or emp_id} is already nominated for this training")
-        prepared.append((employee, chain, request_type))
+        prepared.append((employee, chain, request_type, auto_approved_by_admin))
 
     now = datetime.utcnow()
-    for employee, chain, request_type in prepared:
+    admin_approved_count = 0
+    for employee, chain, request_type, auto_approved_by_admin in prepared:
         snapshot = employee_snapshot(employee)
         group_context = shift_group_context(snapshot["employeeId"])
+        if auto_approved_by_admin:
+            admin_approved_count += 1
+            approved_chain = [
+                {**step, "status": "Approved", "actedAt": now, "actedBy": actor_id, "comment": "Assigned by Admin (no approval required)"}
+                for step in chain
+            ]
+            doc = {
+                "trainingName": training_name,
+                "trainingLocation": training_location,
+                "trainingDate": start_date,
+                "startDate": start_date,
+                "endDate": end_date,
+                "employeeId": snapshot["employeeId"],
+                "employeeName": snapshot["name"],
+                "employeeDesignation": snapshot["designation"],
+                "employeeType": "Shift" if group_context else "Non-shift",
+                "groupName": group_context.get("groupName"),
+                "isShiftEmployee": bool(group_context),
+                "isGroupSIC": bool(group_context.get("isGroupSIC")),
+                "replacementRequired": False,
+                "replacementEmployee": None,
+                "actingSICEmployee": None,
+                "workflowKind": "Training",
+                "requestType": request_type,
+                "adjacentOff": {"before": False, "after": False},
+                "replacementDecisionHistory": [],
+                "status": "Approved",
+                "approvalChain": approved_chain,
+                "currentApprovalIndex": len(approved_chain),
+                "currentApproverId": None,
+                "approvedOn": now,
+                "approvedBy": actor_id,
+                "nominatedBy": employee_snapshot(user),
+                "createdOn": now,
+                "updatedOn": now,
+            }
+            result = training_nomination_history_collection.insert_one(doc)
+            doc["_id"] = result.inserted_id
+            finalize_daily_records(doc)
+            ro_and_dic_ids = [clean_id(step.get("employeeId")) for step in approval_chain(employee) if clean_id(step.get("employeeId"))]
+            intimation_ids = list(dict.fromkeys([
+                *ro_and_dic_ids,
+                *hr_only_recipient_ids(),
+                snapshot["employeeId"],
+            ]))
+            notify_all(
+                email_list=recipient_emails(intimation_ids),
+                employee_ids=intimation_ids,
+                subject="Training assigned by Admin (Intimation)",
+                message=(
+                    f"{snapshot['name'] or snapshot['employeeId']} has been assigned to "
+                    f"{training_name} ({start_date} to {end_date}) by Admin. No approval is required."
+                ),
+                ref_id=str(result.inserted_id),
+                action="/crew/training?section=mytraining",
+                type="TRAINING",
+            )
+            continue
+
         current_index = 0
         result = training_nomination_history_collection.insert_one({
             "trainingName": training_name,
@@ -1881,7 +2097,9 @@ def nominate_training(data: dict, user=Depends(get_authenticated_user)):
             action="/crew/training?section=pending",
             type="TRAINING",
         )
-    return {"message": f"{len(prepared)} training nomination(s) sent to HR for final approval"}
+    if admin_approved_count == len(prepared):
+        return {"message": f"{admin_approved_count} training assignment(s) approved immediately; intimation sent to Reporting Officer, DIC & HR."}
+    return {"message": f"{len(prepared)} training nomination(s) submitted for approval"}
 
 
 @router.post("/approve")

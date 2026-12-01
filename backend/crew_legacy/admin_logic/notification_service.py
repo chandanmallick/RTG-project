@@ -26,10 +26,39 @@ DEFAULT_REPLACEMENT_BODY = (
     "A replacement duty has been assigned.\n\n"
     "Replacement employee: {replacement_person}\n"
     "Duty: {shift_name}\n"
-    "Date / period: {date}\n"
+    "Duty Date(s): {date}\n"
     "In place of: {leave_person}\n"
     "Group: {group_name}\n\n"
     "Please check the duty calendar for details.\n"
+    "To convey any difficulty to perform duty, it may be conveyed via \"COMPASS\" Portal login. Crew Management Dashboard: {dashboard_url}"
+)
+DEFAULT_ACTING_SIC_SUBJECT = "Acting Shift-in-Charge Designated - {group_name} - {date}"
+DEFAULT_ACTING_SIC_BODY = (
+    "You have been designated as Acting Shift-in-Charge (Acting SIC).\n\n"
+    "Acting SIC: {replacement_person}\n"
+    "Group: {group_name}\n"
+    "Duty Date(s): {date}\n"
+    "In place of: {leave_person}\n"
+    "Shift / Purpose: {shift_name}\n\n"
+    "Please check the duty calendar for details.\n"
+    "To convey any difficulty to perform duty, it may be conveyed via \"COMPASS\" Portal login. Crew Management Dashboard: {dashboard_url}"
+)
+DEFAULT_REPLACEMENT_SWAPPED_SUBJECT = "Replacement Duty Swapped - {shift_name} on {date}"
+DEFAULT_REPLACEMENT_SWAPPED_BODY = (
+    "Dear Sir/Madam,\n\n"
+    "Your replacement duty assignment has been swapped with another replacement duty.\n\n"
+    "New Assignment Details:\n"
+    "• Employee: {replacement_person}\n"
+    "• New Duty Date(s): {date}\n"
+    "• Shift: {shift_name}\n"
+    "• In place of: {leave_person}\n"
+    "• Group: {group_name}\n\n"
+    "Previous Assignment:\n"
+    "• Previous Date / Shift: {old_date} ({old_shift_name})\n"
+    "• In place of: {old_leave_person}\n\n"
+    "Swapped with: {swapped_with_person}\n"
+    "Reason / Remarks: {reason}\n\n"
+    "Please check the COMPASS duty calendar for details.\n"
     "To convey any difficulty to perform duty, it may be conveyed via \"COMPASS\" Portal login. Crew Management Dashboard: {dashboard_url}"
 )
 
@@ -78,6 +107,12 @@ WORKFLOW_MAIL_DEFAULTS = {
         "subjectTemplate": DEFAULT_REPLACEMENT_SUBJECT,
         "bodyTemplate": DEFAULT_REPLACEMENT_BODY,
     },
+    "acting_sic_assigned": {
+        "label": "Acting Shift-in-Charge designated",
+        "enabled": True,
+        "subjectTemplate": DEFAULT_ACTING_SIC_SUBJECT,
+        "bodyTemplate": DEFAULT_ACTING_SIC_BODY,
+    },
     "replacement_revoked": {
         "label": "Replacement duty revoked / cancelled",
         "enabled": True,
@@ -93,6 +128,12 @@ WORKFLOW_MAIL_DEFAULTS = {
             "Reason: {reason}\n\n"
             "You are not required to perform this replacement duty. Please check the COMPASS Portal Duty Calendar for the updated schedule: {dashboard_url}"
         ),
+    },
+    "replacement_swapped": {
+        "label": "Replacement duty swapped",
+        "enabled": True,
+        "subjectTemplate": DEFAULT_REPLACEMENT_SWAPPED_SUBJECT,
+        "bodyTemplate": DEFAULT_REPLACEMENT_SWAPPED_BODY,
     },
     "leave_applied": {
         "label": "Leave application submitted to SIC",
@@ -327,8 +368,14 @@ def send_email(to_list, subject, body, *, html=False, sender=None, enabled=None,
     recipients = _clean_recipients(to_list)
     recipient_keys = {value.lower() for value in recipients}
     cc_recipients = [value for value in _clean_recipients(cc_list) if value.lower() not in recipient_keys]
+    mail_cfg = None
     if enabled is None:
-        enabled = os.getenv("CREW_EMAIL_ENABLED", "0").strip().lower() in TRUTHY
+        env_enabled = os.getenv("CREW_EMAIL_ENABLED")
+        if env_enabled is not None and env_enabled.strip() != "":
+            enabled = env_enabled.strip().lower() in TRUTHY
+        else:
+            mail_cfg = replacement_mail_settings()
+            enabled = bool(mail_cfg.get("enabled"))
     if not enabled:
         return {"status": "disabled", "recipientCount": len(recipients)}
     if not recipients:
@@ -340,6 +387,9 @@ def send_email(to_list, subject, body, *, html=False, sender=None, enabled=None,
     client_id = _runtime_env_value("CREW_GRAPH_CLIENT_ID")
     client_secret = _runtime_env_value("CREW_GRAPH_CLIENT_SECRET")
     sender_address = str(sender or os.getenv("CREW_GRAPH_SENDER", "")).strip()
+    if not sender_address:
+        mail_cfg = mail_cfg if mail_cfg is not None else replacement_mail_settings()
+        sender_address = str(mail_cfg.get("sender") or "").strip()
     if not sender_address:
         return {"status": "failed", "recipientCount": len(recipients), "error": "Sender mailbox is not configured"}
 
@@ -432,7 +482,7 @@ def send_email(to_list, subject, body, *, html=False, sender=None, enabled=None,
                         timeout=60,
                     )
                     if retry_resp.status_code == 202:
-                        return {"status": "sent", "recipientCount": len(recipients), "ccRecipientCount": len(cc_recipients)}
+                        return {"status": "sent", "recipientCount": len(recipients), "ccRecipientCount": len(cc_recipients), "subject": subject, "body": body, "sentAt": datetime.utcnow().isoformat()}
                 except Exception:
                     pass
 
@@ -451,7 +501,7 @@ def send_email(to_list, subject, body, *, html=False, sender=None, enabled=None,
                 "recipientCount": len(recipients),
                 "error": f"Microsoft Graph returned HTTP {message_response.status_code}{detail}",
             }
-        return {"status": "sent", "recipientCount": len(recipients), "ccRecipientCount": len(cc_recipients)}
+        return {"status": "sent", "recipientCount": len(recipients), "ccRecipientCount": len(cc_recipients), "subject": subject, "body": body, "sentAt": datetime.utcnow().isoformat()}
     except requests.RequestException as exc:
         logger.error(f"Microsoft Graph sendMail RequestException: {exc}", exc_info=True)
         status_code = getattr(getattr(exc, "response", None), "status_code", None)
@@ -480,7 +530,11 @@ class _TemplateValues(dict):
 
 def send_replacement_duty_email(to_list, values):
     settings = replacement_mail_settings()
-    template = workflow_mail_templates()["replacement_assigned"]
+    templates = workflow_mail_templates()
+    if (values or {}).get("is_acting_elevation") or (values or {}).get("isActingSIC"):
+        template = templates.get("acting_sic_assigned") or WORKFLOW_MAIL_DEFAULTS["acting_sic_assigned"]
+    else:
+        template = templates.get("replacement_assigned") or WORKFLOW_MAIL_DEFAULTS["replacement_assigned"]
     rendered_dict = dict(values or {})
     if not rendered_dict.get("dashboard_url"):
         base_url = os.getenv("CREW_FRONTEND_URL", "http://localhost:5173").rstrip("/")
@@ -503,6 +557,76 @@ def send_replacement_duty_email(to_list, values):
     )
 
 
+def _resolve_previous_duty_mail(rendered_dict: dict, rendered_values: dict) -> tuple[str, str, str]:
+    """Resolve the previous duty email subject, body, and timestamp for trailing reply threading."""
+    prev_subject = str(rendered_dict.get("previous_subject") or "").strip()
+    prev_body = str(rendered_dict.get("previous_body") or "").strip()
+    prev_sent_at = str(rendered_dict.get("previous_sent_at") or "").strip()
+
+    if not prev_subject or not prev_body:
+        emp_id = str(rendered_dict.get("employee_id") or rendered_dict.get("replacement_employee_id") or "").strip()
+        if not emp_id:
+            import re as _re
+            m = _re.search(r"Employee ID\s+([A-Za-z0-9_-]+)", str(rendered_dict.get("replacement_person") or ""))
+            if m:
+                emp_id = m.group(1).strip()
+        raw_date = str(rendered_dict.get("raw_date") or "").strip()
+        if not raw_date:
+            date_text = str(rendered_dict.get("date") or "").split(",")[0].strip()
+            for fmt in ("%Y-%m-%d", "%d-%b-%Y"):
+                try:
+                    raw_date = datetime.strptime(date_text, fmt).strftime("%Y-%m-%d")
+                    break
+                except Exception:
+                    continue
+
+        if emp_id and raw_date:
+            try:
+                notif_doc = duty_notification_collection.find_one(
+                    {"employeeId": emp_id, "date": raw_date},
+                    sort=[("createdAt", -1)],
+                )
+                if notif_doc:
+                    md = notif_doc.get("mailDelivery") or {}
+                    if not prev_subject and md.get("subject"):
+                        prev_subject = str(md["subject"]).strip()
+                    if not prev_body and md.get("body"):
+                        prev_body = str(md["body"]).strip()
+                    if not prev_sent_at and (md.get("sentAt") or md.get("attemptedAt") or notif_doc.get("createdAt")):
+                        ts = md.get("sentAt") or md.get("attemptedAt") or notif_doc.get("createdAt")
+                        prev_sent_at = ts.strftime("%d-%b-%Y %H:%M UTC") if isinstance(ts, datetime) else str(ts)
+            except Exception:
+                pass
+
+    # Fallback: reconstruct the original assignment email from the template if not stored
+    if not prev_subject or not prev_body:
+        templates = workflow_mail_templates()
+        is_acting = bool(rendered_dict.get("is_acting_sic") or rendered_dict.get("isActingSIC") or rendered_dict.get("is_acting_elevation"))
+        orig_tpl = (
+            templates.get("acting_sic_assigned") or WORKFLOW_MAIL_DEFAULTS["acting_sic_assigned"]
+            if is_acting
+            else templates.get("replacement_assigned") or WORKFLOW_MAIL_DEFAULTS["replacement_assigned"]
+        )
+        if not prev_subject:
+            try:
+                prev_subject = str(orig_tpl["subjectTemplate"]).format_map(rendered_values)
+            except Exception:
+                prev_subject = f"Replacement Duty Assigned - {rendered_values.get('shift_name', 'Shift')} - {rendered_values.get('date', '')}"
+        if not prev_body:
+            try:
+                prev_body = str(orig_tpl["bodyTemplate"]).format_map(rendered_values)
+            except Exception:
+                prev_body = (
+                    f"Replacement employee: {rendered_values.get('replacement_person', '')}\n"
+                    f"Duty: {rendered_values.get('shift_name', '')}\n"
+                    f"Date: {rendered_values.get('date', '')}\n"
+                    f"In place of: {rendered_values.get('leave_person', '')}\n"
+                    f"Group: {rendered_values.get('group_name', '')}"
+                )
+
+    return prev_subject, prev_body, prev_sent_at
+
+
 def send_replacement_revoked_email(to_list, values):
     settings = replacement_mail_settings()
     template = workflow_mail_templates().get("replacement_revoked") or WORKFLOW_MAIL_DEFAULTS["replacement_revoked"]
@@ -512,6 +636,57 @@ def send_replacement_revoked_email(to_list, values):
         rendered_dict["dashboard_url"] = f"{base_url}/crew/dashboard"
     if not rendered_dict.get("reason"):
         rendered_dict["reason"] = "Duty revoked / roster reallocated by Administrator"
+    rendered_values = _TemplateValues({key: str(value or "") for key, value in rendered_dict.items()})
+    try:
+        base_subject = str(template["subjectTemplate"]).format_map(rendered_values)
+        body = str(template["bodyTemplate"]).format_map(rendered_values)
+    except (KeyError, ValueError):
+        return {"status": "failed", "recipientCount": len(_clean_recipients(to_list)), "error": "Mail template is invalid"}
+
+    # Thread cancellation email as a reply to the previous duty notification with trailing quote
+    prev_subject, prev_body, prev_sent_at = _resolve_previous_duty_mail(rendered_dict, rendered_values)
+    if prev_subject:
+        clean_prev = prev_subject[3:].strip() if prev_subject.lower().startswith("re:") else prev_subject
+        subject = f"Re: {clean_prev}"
+    else:
+        subject = base_subject
+
+    if prev_body:
+        sent_line = f"Sent: {prev_sent_at}\n" if prev_sent_at else ""
+        trailing = (
+            "\n\n"
+            "------------------------------------------------------------\n"
+            "Previous Duty Assignment (Trailing Record)\n"
+            f"From: COMPASS Portal ({settings.get('sender') or 'alerts_erldc'})\n"
+            f"{sent_line}"
+            f"Subject: {prev_subject}\n\n"
+            f"{prev_body}\n"
+            "------------------------------------------------------------"
+        )
+        body = f"{body.rstrip()}{trailing}"
+
+    res = send_email(
+        to_list,
+        subject,
+        body,
+        sender=settings.get("sender"),
+        enabled=bool(settings.get("enabled")) and bool(template.get("enabled", True)),
+    )
+    if isinstance(res, dict):
+        res["threadedReply"] = True
+        res["previousSubject"] = prev_subject
+    return res
+
+
+def send_replacement_swapped_email(to_list, values):
+    settings = replacement_mail_settings()
+    template = workflow_mail_templates().get("replacement_swapped") or WORKFLOW_MAIL_DEFAULTS["replacement_swapped"]
+    rendered_dict = dict(values or {})
+    if not rendered_dict.get("dashboard_url"):
+        base_url = os.getenv("CREW_FRONTEND_URL", "http://10.3.230.60:3001").rstrip("/")
+        rendered_dict["dashboard_url"] = f"{base_url}/crew/dashboard"
+    if not rendered_dict.get("reason"):
+        rendered_dict["reason"] = "Operational duty swap between replacement employees"
     rendered_values = _TemplateValues({key: str(value or "") for key, value in rendered_dict.items()})
     try:
         subject = str(template["subjectTemplate"]).format_map(rendered_values)

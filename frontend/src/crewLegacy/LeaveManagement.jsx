@@ -37,6 +37,7 @@ import api from "./api";
 import DutyReassignmentPanel from "../components/crew/DutyReassignmentPanel";
 import groupLeaveApplications from "../components/crew/groupLeaveApplications";
 import LeaveTracking from "../components/crew/LeaveTracking";
+import { HalfDutyDeclarationWidget } from "../components/crew/DutyNotifications";
 import LeaveBlockedPeriods from "../components/crew/LeaveBlockedPeriods";
 import WorkflowHeader from "../components/crew/WorkflowHeader";
 import UrgencyChip, { computeUrgencyTag } from "../components/crew/UrgencyChip";
@@ -241,6 +242,21 @@ export default function LeaveManagement({ embeddedApproval = false, embeddedAppl
         ]);
         setRole(roleResult.data || {});
         setLeaves(leaveResult.data || []);
+        return;
+      }
+      if (embeddedApplication) {
+        const [employeeResult, typeResult, roleResult] = await Promise.all([
+          api.get("/leave/employees"),
+          api.get("/leave/leave-types"),
+          api.get("/leave/my-role"),
+        ]);
+        const people = employeeResult.data || [];
+        const currentId = initialEmployeeId || new URLSearchParams(window.location.search).get("employeeId") || roleResult.data?.employeeId;
+        setEmployees(people);
+        setLeaveTypes(typeResult.data || []);
+        setRole(roleResult.data || {});
+        const requestedEmployee = people.find((item) => employeeIdOf(item) === currentId);
+        setSelectedEmployee((current) => current || requestedEmployee || (initialEmployeeId ? null : people[0]) || null);
         return;
       }
       const [employeeResult, typeResult, roleResult, leaveResult] = await Promise.all([
@@ -1773,7 +1789,10 @@ export default function LeaveManagement({ embeddedApproval = false, embeddedAppl
             showOtherDays
             render={(value, openCalendar) => <TextField fullWidth label="Continuous date range" value={value || ""} onClick={openCalendar} helperText={role.isAdmin ? "Administrators may enter earlier dates" : "Past dates are not allowed"} InputProps={{ readOnly: true }} />}
           />
-          <Button variant="contained" onClick={fetchDuty} disabled={working} startIcon={<RefreshCw size={16} />} sx={{ minHeight: 48, px: 3 }}>Load duty</Button>
+          <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
+            <Button variant="contained" onClick={fetchDuty} disabled={working} startIcon={<RefreshCw size={16} />} sx={{ minHeight: 48, px: 3 }}>Load duty</Button>
+            <HalfDutyDeclarationWidget alwaysShow />
+          </Stack>
         </Box>
       </Paper>
 

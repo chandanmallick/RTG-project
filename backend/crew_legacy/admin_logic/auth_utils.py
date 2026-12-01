@@ -74,13 +74,18 @@ def get_authenticated_user(request: Request):
     if authorization.lower().startswith("bearer "):
         try:
             payload = decode_access_token(authorization.split(" ", 1)[1].strip())
-            employee_id = str(payload.get("employeeId") or "").strip()
-            if employee_id:
-                employee = _employee_payload(employee_id)
-                employee["role"] = payload.get("role") or employee.get("role") or "user"
-                return employee
-        except Exception:
-            pass
+        except Exception as exc:
+            raise HTTPException(status_code=401, detail="Invalid or expired session") from exc
+        employee_id = str(payload.get("employeeId") or payload.get("sub") or payload.get("userId") or "").strip()
+        if not employee_id:
+            raise HTTPException(status_code=401, detail="Invalid session token")
+        employee = _employee_payload(employee_id)
+        role = str(payload.get("role") or employee.get("role") or "user").strip()
+        employee["role"] = role
+        if role.lower() == "admin" or employee_id in ["50041", "admin"]:
+            employee["isAdmin"] = True
+            employee["isDeptIC"] = True
+        return employee
     return get_current_user(request)
 
 
@@ -112,29 +117,27 @@ def get_current_user(request: Request):
         try:
             token = authorization.split(" ", 1)[1].strip()
             token_payload = decode_access_token(token)
-            token_emp_id = str(token_payload.get("employeeId") or "").strip()
-            if token_emp_id:
-                user_payload = _employee_payload(token_emp_id)
-                role = str(token_payload.get("role") or user_payload.get("role") or "user").strip()
-                user_payload["role"] = role
-                if role.lower() == "admin" or token_emp_id in ["50041", "admin"]:
-                    user_payload["isAdmin"] = True
-                    user_payload["isDeptIC"] = True
-                return user_payload
-        except Exception:
-            pass
+        except Exception as exc:
+            raise HTTPException(status_code=401, detail="Invalid or expired session") from exc
+        token_emp_id = str(token_payload.get("employeeId") or token_payload.get("sub") or token_payload.get("userId") or "").strip()
+        if not token_emp_id:
+            raise HTTPException(status_code=401, detail="Invalid session token")
+        user_payload = _employee_payload(token_emp_id)
+        role = str(token_payload.get("role") or user_payload.get("role") or "user").strip()
+        user_payload["role"] = role
+        if role.lower() == "admin" or token_emp_id in ["50041", "admin"]:
+            user_payload["isAdmin"] = True
+            user_payload["isDeptIC"] = True
+        return user_payload
 
-    # 2. Explicit acting employee header or query parameter
+    # 2. Explicit acting employee header or query parameter (only when no Bearer token is present)
     employee_id = (
         request.headers.get("x-crew-employee-id")
         or request.query_params.get("acting_employee_id")
         or os.getenv("CREW_DEFAULT_EMPLOYEE_ID")
     )
     if not employee_id:
-        employee = employee_collection.find_one({"userId": {"$exists": True, "$nin": [None, ""]}})
-        employee_id = str((employee or {}).get("userId") or "").strip()
-    if not employee_id:
-        raise HTTPException(409, "Select an acting Crew employee before using this feature")
+        raise HTTPException(status_code=401, detail="Authentication required")
     payload = _employee_payload(employee_id.strip())
     emp_role = str(payload.get("role") or "user").strip()
     if emp_role.lower() == "admin" or employee_id in ["50041", "admin"]:

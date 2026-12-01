@@ -10,10 +10,16 @@ import { Award, Briefcase, CalendarCheck2, Medal, RefreshCw, Repeat2, X } from "
 import EmployeeMultiSelect from "../../components/crew/EmployeeMultiSelect";
 import CrewActivityComparison from "../../components/crew/CrewActivityComparison";
 import AppShell from "../../components/layout/AppShell";
+import { storedPermissions } from "../../auth/pageAccess";
 import api from "../../crewLegacy/api";
+import { HalfDutyDeclarationModal } from "../../components/crew/DutyNotifications";
 
 const TrainingReports = lazy(() => import("../../crewLegacy/TrainingHolidayMaster"));
 const ReplacementRosterPanel = lazy(() => import("../../components/crew/ReplacementRosterPanel"));
+
+const PastCompOffAdmin = lazy(() => import("../PastCompOffAdmin"));
+const AdminLeaveDutyReport = lazy(() => import("../AdminLeaveDutyReport"));
+const adminReportTab = { label: "Leave & Duty Segregation", color: "#9F1239", tint: "#FFE4E6" };
 const reportTabs = {
   detail: { label: "Detailed activity report", color: "#0057B7", tint: "#EAF3FC" },
   matrix: { label: "Consolidated activity matrix", color: "#0F766E", tint: "#E5F4F0" },
@@ -21,6 +27,9 @@ const reportTabs = {
   "training-history": { label: "Training nomination history", color: "#7C3AED", tint: "#F3EBFF" },
   "training-matrix": { label: "Training nomination matrix", color: "#5B21B6", tint: "#EEE8FF" },
   "replacement-pool": { label: "Replacement pool record", color: "#0284C7", tint: "#E0F2FE" },
+
+  coff: { label: "C-OFF reports & upload", color: "#9A6700", tint: "#FFF4CC" },
+
 };
 const activityTone = kind => TILE[{Leave:"leave",Training:"training",Sports:"sports","C-OFF":"coff","Replacement duty":"replacement"}[kind]] || {tint:"#F1F5F9",color:"#475569"};
 
@@ -86,13 +95,36 @@ export default function CrewActivityReport() {
   const [crmsShiftDetails, setCrmsShiftDetails] = useState(null);
   const [crmsOnly, setCrmsOnly] = useState(false);
   const [trainingDetails, setTrainingDetails] = useState(null);
-  const [compOffDetails, setCompOffDetails] = useState(null);
+  const [compOffDetails, setCompOffDetails] = useState(null);
+  const [halfDutyByDate, setHalfDutyByDate] = useState({});
+  const [halfDutyModalItem, setHalfDutyModalItem] = useState(null);
+  const loadHalfDutyEligible = () => {
+    api.get("/replacement/half-duty-eligible")
+      .then((res) => {
+        const map = {};
+        (Array.isArray(res.data) ? res.data : []).forEach((it) => { if (it?.date) map[it.date] = it; });
+        setHalfDutyByDate(map);
+      })
+      .catch(() => {});
+  };
+  useEffect(() => { loadHalfDutyEligible(); }, []);
   const [searchParams, setSearchParams] = useSearchParams();
-  const reportMode = Object.hasOwn(reportTabs, searchParams.get("tab")) ? searchParams.get("tab") : "detail";
+  const perms = storedPermissions();
+  const canViewLeaveDutySegregation = Boolean(
+    String(localStorage.getItem("crewRole") || "").toLowerCase() === "admin"
+    || String(localStorage.getItem("crewEmployeeId") || localStorage.getItem("employeeId") || "") === "50041"
+    || perms?.admin_leave_duty_report?.view
+  );
+  const visibleReportTabs = useMemo(
+    () => (canViewLeaveDutySegregation ? { ...reportTabs, "leave-duty-segregation": adminReportTab } : reportTabs),
+    [canViewLeaveDutySegregation],
+  );
+  const reportMode = Object.hasOwn(visibleReportTabs, searchParams.get("tab")) ? searchParams.get("tab") : "detail";
   const setReportMode = value => setSearchParams(previous => { const next = new URLSearchParams(previous); next.set("tab", value); return next; }, { replace: true });
   const isTrainingReport = reportMode.startsWith("training-");
   const [trainingRefresh, setTrainingRefresh] = useState(0);
-  const reportTone = reportTabs[reportMode] || reportTabs.detail;
+  const [leaveDutyRefresh, setLeaveDutyRefresh] = useState(0);
+  const reportTone = visibleReportTabs[reportMode] || visibleReportTabs.detail;
   const [report, setReport] = useState({ summary: {}, rows: [], employees: [], canViewAll: false });
   const [matrix, setMatrix] = useState({ dutyCategories: [], shiftDutyCategories: [], leaveCategories: [], otherCategories: [], departments: [], subDepartments: [], departmentSubDepartments: {}, subDepartmentGroups: {}, groupNames: [], rows: [] });
   const [crms, setCrms] = useState({ summary: {}, rows: [], details: [], rosterEntries: [], statuses: [], deskRoles: [] });
@@ -128,7 +160,15 @@ export default function CrewActivityReport() {
     }
   };
 
-  useEffect(() => { if (reportMode === "detail") load(); }, [reportMode]);
+  const isAdminUser = Boolean(report.isAdmin || matrix.isAdmin || String(localStorage.getItem("crewRole") || "").toLowerCase() === "admin");
+
+  useEffect(() => {
+
+    if (reportMode === "detail") load();
+
+    if (reportMode === "coff" && !isAdminUser && !(matrix.rows || []).length) loadMatrix();
+
+  }, [reportMode, isAdminUser]);
   const loadMatrix = async () => {
     setLoading(true);
     setError("");
@@ -309,16 +349,16 @@ export default function CrewActivityReport() {
     <Box sx={{ p: { xs: 1.75, md: 2.1 }, borderRadius: 3, color: "#fff", bgcolor: "#0057B7", backgroundImage: `linear-gradient(105deg,#08103A 0%,${reportTone.color} 80%) !important`, boxShadow: "0 12px 28px rgba(0,87,183,.18)" }}>
       <Stack sx={{ justifyContent: "space-between", alignItems: { md: "center" } }} direction={{ xs: "column", md: "row" }} spacing={2}  >
         <Box><Typography sx={{ fontWeight: 950, fontSize: 22 }}>Crew Activity Report</Typography><Typography sx={{ opacity: .9, fontSize: 12, fontWeight: 700 }}>Detailed history and consolidated duty, replacement, training and leave reporting.</Typography></Box>
-        <Button variant="outlined" startIcon={<RefreshCw size={16} />} onClick={isTrainingReport ? () => setTrainingRefresh(value => value + 1) : reportMode === "matrix" ? loadMatrix : reportMode === "crms" ? () => loadCrms(true) : load} sx={{ color: "#fff", borderColor: "rgba(255,255,255,.72)", textTransform: "none", fontWeight: 900 }}>{reportMode === "crms" && !(crms.rows || []).length ? "Load report" : "Refresh"}</Button>
+        <Button variant="outlined" startIcon={<RefreshCw size={16} />} onClick={isTrainingReport ? () => setTrainingRefresh(value => value + 1) : reportMode === "leave-duty-segregation" ? () => setLeaveDutyRefresh(value => value + 1) : reportMode === "matrix" ? loadMatrix : reportMode === "crms" ? () => loadCrms(true) : load} sx={{ color: "#fff", borderColor: "rgba(255,255,255,.72)", textTransform: "none", fontWeight: 900 }}>{reportMode === "crms" && !(crms.rows || []).length ? "Load report" : "Refresh"}</Button>
       </Stack>
     </Box>
 
     <Paper elevation={0} sx={{ borderRadius: 3, overflow: "hidden" }}>
       <Tabs value={reportMode} onChange={(_, value) => {
         setReportMode(value);
-        if (value === "matrix" && !(matrix.rows || []).length) loadMatrix();
+        if ((value === "matrix" || (value === "coff" && !isAdminUser)) && !(matrix.rows || []).length) loadMatrix();
       }} variant="scrollable" scrollButtons="auto" sx={{ px: 1.25, borderBottom: "1px solid #E2E8F0", "& .MuiTabs-indicator": { background: reportTone.color } }}>
-        {Object.entries(reportTabs).map(([value, tone]) => <Tab key={value} value={value} label={tone.label} sx={{ textTransform: "none", fontWeight: 900, "&&": { color: `${tone.color} !important` }, "&&.Mui-selected": { color: `${tone.color} !important`, background: `${tone.tint} !important`, boxShadow: `inset 0 -3px 0 ${tone.color}` } }} />)}
+        {Object.entries(visibleReportTabs).map(([value, tone]) => <Tab key={value} value={value} label={tone.label} sx={{ textTransform: "none", fontWeight: 900, "&&": { color: `${tone.color} !important` }, "&&.Mui-selected": { color: `${tone.color} !important`, background: `${tone.tint} !important`, boxShadow: `inset 0 -3px 0 ${tone.color}` } }} />)}
       </Tabs>
     </Paper>
 
@@ -326,10 +366,90 @@ export default function CrewActivityReport() {
       <Suspense fallback={<Box sx={{ p: 4, textAlign: "center" }}><CircularProgress /></Box>}>
         <TrainingReports embeddedReport reportView={reportMode === "training-history" ? "history" : "matrix"} reportRefresh={trainingRefresh} />
       </Suspense>
-    ) : reportMode === "replacement-pool" ? (
+    ) : reportMode === "leave-duty-segregation" ? (
       <Suspense fallback={<Box sx={{ minHeight: 320, display: "grid", placeItems: "center" }}><CircularProgress /></Box>}>
-        <ReplacementRosterPanel />
+        <AdminLeaveDutyReport embedded refreshTrigger={leaveDutyRefresh} />
       </Suspense>
+    ) : reportMode === "replacement-pool" ? (
+
+      <Suspense fallback={<Box sx={{ minHeight: 320, display: "grid", placeItems: "center" }}><CircularProgress /></Box>}>
+
+        <ReplacementRosterPanel />
+
+      </Suspense>
+
+    ) : reportMode === "coff" ? (
+
+      isAdminUser ? (
+
+        <Suspense fallback={<Box sx={{ minHeight: 320, display: "grid", placeItems: "center" }}><CircularProgress /></Box>}>
+
+          <PastCompOffAdmin embedded />
+
+        </Suspense>
+
+      ) : (
+
+        <Paper elevation={0} sx={{ borderRadius: 3, overflow: "hidden" }}>
+
+          <Stack direction={{ xs: "column", sm: "row" }} justifyContent="space-between" alignItems={{ sm: "center" }} sx={{ px: 2, py: 1.5, borderBottom: "1px solid #E2E8F0" }} spacing={1}>
+
+            <Box>
+
+              <Typography sx={{ fontWeight: 950 }}>C-OFF Balance & Credit Report</Typography>
+
+              <Typography sx={{ fontSize: 12, color: "#64748B" }}>Usable and non-expired C-OFF credits across visible employees. Bulk upload & manual credit are Admin-only.</Typography>
+
+            </Box>
+
+            <Button size="small" variant="outlined" onClick={loadMatrix} startIcon={<RefreshCw size={14} />} sx={{ textTransform: "none", fontWeight: 850 }}>Refresh</Button>
+
+          </Stack>
+
+          {loading ? <Box sx={{ minHeight: 240, display: "grid", placeItems: "center" }}><CircularProgress /></Box> : (
+
+            <Box sx={{ overflowX: "auto" }}>
+
+              <Table size="small">
+
+                <TableHead><TableRow sx={{ background: "#F8FAFC" }}><TableCell sx={{ fontWeight: 900 }}>Employee</TableCell><TableCell sx={{ fontWeight: 900 }}>Group</TableCell><TableCell align="right" sx={{ fontWeight: 900 }}>Usable C-OFF</TableCell><TableCell align="right" sx={{ fontWeight: 900 }}>Non-expired</TableCell><TableCell align="right" sx={{ fontWeight: 900 }}>All credits</TableCell><TableCell align="right" sx={{ fontWeight: 900 }}>Details</TableCell></TableRow></TableHead>
+
+                <TableBody>
+
+                  {(matrix.rows || []).map((row) => (
+
+                    <TableRow key={row.employeeId} hover>
+
+                      <TableCell><Typography sx={{ fontWeight: 850, fontSize: 13 }}>{row.employeeName || row.employeeId}</Typography><Typography variant="caption" color="text.secondary">{row.employeeId}</Typography></TableCell>
+
+                      <TableCell>{(row.periodGroupNames || []).join(", ") || row.groupName || "—"}</TableCell>
+
+                      <TableCell align="right" sx={{ fontWeight: 900, color: "#15803D" }}>{row.compOffUsable || 0}</TableCell>
+
+                      <TableCell align="right" sx={{ fontWeight: 850, color: "#9A6700" }}>{row.compOffNonExpired || 0}</TableCell>
+
+                      <TableCell align="right">{(row.compOffCredits || []).length}</TableCell>
+
+                      <TableCell align="right"><Button size="small" variant="text" onClick={() => setCompOffDetails(row)} sx={{ textTransform: "none", fontWeight: 850 }}>View credits</Button></TableCell>
+
+                    </TableRow>
+
+                  ))}
+
+                  {!(matrix.rows || []).length && <TableRow><TableCell colSpan={6} align="center" sx={{ py: 4, color: "#64748B" }}>No C-OFF records available.</TableCell></TableRow>}
+
+                </TableBody>
+
+              </Table>
+
+            </Box>
+
+          )}
+
+        </Paper>
+
+      )
+
     ) : <>
     <Paper elevation={0} sx={{ p: 2, borderRadius: 3 }}>
       <Stack direction="row" spacing={1}  useFlexGap sx={{ ...({ flexWrap: "wrap", gap: 1.5, "& .MuiTextField-root": { minWidth: 130 } }), alignItems: "center" }}>
@@ -448,7 +568,26 @@ export default function CrewActivityReport() {
             <TableCell><Stack spacing={.1}><Typography sx={{ fontSize: 13, fontWeight: 750 }}>{row.employeeName || row.employeeId || "—"}</Typography>{row.employeeId && <Typography variant="caption">{row.employeeId}</Typography>}</Stack></TableCell>
             <TableCell sx={{ fontWeight: 800 }}>{row.title || "—"}</TableCell>
             <TableCell><Chip size="small" label={row.status || "—"} variant="outlined" /></TableCell>
-            <TableCell>{row.detail || "—"}{row.groupName && <Typography sx={{ display: "block" }} variant="caption" >{row.groupName}</Typography>}</TableCell>
+            <TableCell>
+              {row.detail || "—"}
+              {row.groupName && <Typography sx={{ display: "block" }} variant="caption" >{row.groupName}</Typography>}
+              {row.kind === "Replacement duty" && String(row.employeeId || "").trim() === String(currentEmployeeId || "").trim() && halfDutyByDate[String(row.date || "").slice(0, 10)] && (
+                <Box sx={{ mt: 0.5 }}>
+                  {halfDutyByDate[String(row.date || "").slice(0, 10)].halfDutyDeclared ? (
+                    <Chip size="small" label="Half-Duty Declared ✓" color="success" sx={{ height: 20, fontSize: 10, fontWeight: 850 }} />
+                  ) : (
+                    <Button
+                      size="small"
+                      variant="outlined"
+                      onClick={() => setHalfDutyModalItem(halfDutyByDate[String(row.date || "").slice(0, 10)])}
+                      sx={{ py: 0.1, px: 0.9, fontSize: 10.5, fontWeight: 900, textTransform: "none", color: "#9A6700", borderColor: "#F59E0B", background: "#FFFBEB" }}
+                    >
+                      Declare Half-Duty (C-OFF)
+                    </Button>
+                  )}
+                </Box>
+              )}
+            </TableCell>
           </TableRow>)}
         </TableBody></Table>
       </Box>}
@@ -618,5 +757,11 @@ export default function CrewActivityReport() {
       </DialogContent>
     </Dialog>
     </>}
-  </AppShell>;
+    <HalfDutyDeclarationModal
+      open={Boolean(halfDutyModalItem)}
+      onClose={() => setHalfDutyModalItem(null)}
+      item={halfDutyModalItem}
+      onDeclared={async () => { loadHalfDutyEligible(); await load(); }}
+    />
+  </AppShell>;
 }

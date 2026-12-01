@@ -2,6 +2,8 @@
 
 import os
 import time
+from collections import deque
+from datetime import datetime
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -44,6 +46,9 @@ urllib3.disable_warnings(
     urllib3.exceptions.InsecureRequestWarning
 )
 
+API_HIT_LOG = deque(maxlen=300)
+SERVER_STARTED_AT = datetime.now()
+
 app = FastAPI(
     title=os.getenv(
         "APP_BACKEND_TITLE",
@@ -57,7 +62,7 @@ app.mount("/uploads", StaticFiles(directory=str(uploads_directory)), name="crew-
 
 cors_origins_raw = os.getenv(
     "CORS_ALLOW_ORIGINS",
-    "*"
+    "http://localhost:3001,http://127.0.0.1:3001,http://10.3.230.60:3001,http://localhost:5173,http://127.0.0.1:5173"
 )
 
 cors_origins = [
@@ -68,10 +73,10 @@ cors_origins = [
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=cors_origins or ["*"],
+    allow_origins=cors_origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Crew-Employee-ID", "Accept"],
 )
 
 
@@ -88,6 +93,11 @@ async def log_requests(request: Request, call_next):
             request_body = None
 
     response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+    response.headers.setdefault("X-XSS-Protection", "1; mode=block")
 
     if request.method.upper() in {"POST", "PUT", "PATCH", "DELETE"} and response.status_code < 400:
         try:
@@ -111,6 +121,27 @@ async def log_requests(request: Request, call_next):
     duration_ms = (
         time.perf_counter() - start_time
     ) * 1000
+
+    if not request.url.path.endswith("/audit-trail/api-hits"):
+        emp_hdr = request.headers.get("x-crew-employee-id") or ""
+        if not emp_hdr:
+            auth_hdr = request.headers.get("authorization") or ""
+            if auth_hdr.lower().startswith("bearer "):
+                try:
+                    from crew_legacy.admin_logic.auth_utils import decode_access_token
+                    emp_hdr = str(decode_access_token(auth_hdr.split(" ", 1)[1].strip()).get("employeeId") or "")
+                except Exception:
+                    emp_hdr = ""
+        API_HIT_LOG.append({
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "method": request.method,
+            "path": request.url.path,
+            "query": request.url.query or "",
+            "status": response.status_code,
+            "durationMs": round(duration_ms, 1),
+            "clientIp": request.client.host if request.client else "",
+            "employeeId": emp_hdr,
+        })
 
     print(
         (
@@ -201,6 +232,13 @@ async def startup_event():
 
     if RUN_SCHEDULER:
         print("Scheduler enabled: starting background jobs", flush=True)
+        try:
+            from crew_legacy.services.google_sheet_sync_service import sync_active_months_job
+            scheduler.add_job(sync_active_months_job, "interval", hours=1, id="google_sheet_hourly_sync", replace_existing=True)
+            from crew_legacy.services.google_sheet_sync_service import pull_external_inputs_job
+            scheduler.add_job(pull_external_inputs_job, "interval", minutes=2, id="google_sheet_input_poll", replace_existing=True)
+        except Exception as exc:
+            print(f"Failed to register Google Sheet hourly sync: {exc}", flush=True)
         scheduler.start()
     else:
         print("Scheduler disabled: RUN_SCHEDULER=false", flush=True)

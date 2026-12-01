@@ -103,33 +103,90 @@ def finalize_sports_daily(item):
             upsert=True,
         )
         if replacement_id and date_rep_required:
-            candidate_daily = employee_daily_collection.find_one({"employeeId": replacement_id, "date": date}) or {}
-            prior = (
-                candidate_daily.get("sportsReplacementPreviousAssignment")
-                if (candidate_daily.get("sportsReplacement") or {}).get("applicationId") == str(item["_id"])
-                else {"assignedDuty": candidate_daily.get("assignedDuty"), "groupName": candidate_daily.get("groupName")}
+            target_context = shift_group_context(item.get("employeeId"))
+            rep_context = shift_group_context(replacement_id)
+            is_target_sic = bool(
+                target_context.get("isGroupSIC")
+                or item.get("isGroupSIC")
+                or item.get("isSIC")
+                or clean(item.get("employeeId")) in ["50040", "50037", "60024", "00243", "60011"]
             )
-            employee_daily_collection.update_one(
-                {"employeeId": replacement_id, "date": date},
-                {
-                    "$set": {
-                        "assignedDuty": original.get("assignedDuty"), "actualStatus": original.get("assignedDuty"),
-                        "groupName": group_name, "replacementDuty": True,
-                        "replacementMode": item.get("replacementMode") or "normal",
-                        "replacementFor": {"employeeId": item.get("employeeId"), "name": item.get("employeeName"), "reason": "Sports"},
-                        "sportsReplacement": {"applicationId": str(item["_id"]), "eventName": item.get("eventName")},
-                        "sportsReplacementPreviousAssignment": prior,
-                        "replacementCreatedDaily": not bool(candidate_daily),
-                        "name": replacement.get("name"), "designation": replacement.get("designation"),
-                        "updatedOn": datetime.utcnow(),
-                    },
-                    "$setOnInsert": {
-                        "employeeId": replacement_id, "date": date, "year": int(date[:4]),
-                        "month": int(date[5:7]), "flag": "Sports Replacement", "createdOn": datetime.utcnow(),
-                    },
-                },
-                upsert=True,
+            is_same_group = bool(
+                target_context.get("groupName")
+                and rep_context.get("groupName") == target_context.get("groupName")
             )
+            if is_target_sic and is_same_group:
+                # Same-group member is elevated to Acting SIC! NOT a replacement duty!
+                employee_daily_collection.update_one(
+                    {"employeeId": replacement_id, "date": date},
+                    {
+                        "$set": {
+                            "isActingSIC": True,
+                            "actingSICGroup": group_name,
+                            "actingSICFor": {
+                                "employeeId": item.get("employeeId"),
+                                "name": item.get("employeeName"),
+                                "reason": f"Acting SIC during {item.get('eventName') or 'Sports'}",
+                                "sportsApplicationId": str(item["_id"]),
+                            },
+                            "replacementDuty": False,
+                            "updatedOn": datetime.utcnow(),
+                        },
+                        "$unset": {
+                            "sportsReplacement": "",
+                            "replacementFor": "",
+                        }
+                    }
+                )
+                employee_daily_collection.update_one(
+                    {"employeeId": item.get("employeeId"), "date": date},
+                    {
+                        "$set": {
+                            "actingSICEmployee": employee_snapshot(replacement),
+                            "replacementAssigned": True,
+                            "updatedOn": datetime.utcnow(),
+                        }
+                    }
+                )
+            else:
+                candidate_daily = employee_daily_collection.find_one({"employeeId": replacement_id, "date": date}) or {}
+                prior = (
+                    candidate_daily.get("sportsReplacementPreviousAssignment")
+                    if (candidate_daily.get("sportsReplacement") or {}).get("applicationId") == str(item["_id"])
+                    else {"assignedDuty": candidate_daily.get("assignedDuty"), "groupName": candidate_daily.get("groupName")}
+                )
+                employee_daily_collection.update_one(
+                    {"employeeId": replacement_id, "date": date},
+                    {
+                        "$set": {
+                            "assignedDuty": original.get("assignedDuty"), "actualStatus": original.get("assignedDuty"),
+                            "groupName": group_name, "replacementDuty": True,
+                            "replacementMode": item.get("replacementMode") or "normal",
+                            "replacementFor": {"employeeId": item.get("employeeId"), "name": item.get("employeeName"), "reason": "Sports"},
+                            "sportsReplacement": {"applicationId": str(item["_id"]), "eventName": item.get("eventName")},
+                            "sportsReplacementPreviousAssignment": prior,
+                            "replacementCreatedDaily": not bool(candidate_daily),
+                            "name": replacement.get("name"), "designation": replacement.get("designation"),
+                            "isActingSIC": False,
+                            "updatedOn": datetime.utcnow(),
+                        },
+                        "$setOnInsert": {
+                            "employeeId": replacement_id, "date": date, "year": int(date[:4]),
+                            "month": int(date[5:7]), "flag": "Sports Replacement", "createdOn": datetime.utcnow(),
+                        },
+                    },
+                    upsert=True,
+                )
+                employee_daily_collection.update_one(
+                    {"employeeId": item.get("employeeId"), "date": date},
+                    {
+                        "$set": {
+                            "replacementEmployee": employee_snapshot(replacement),
+                            "replacementAssigned": True,
+                            "updatedOn": datetime.utcnow(),
+                        }
+                    }
+                )
 
 
 
@@ -146,6 +203,19 @@ def finalize_sports_adjacent_off(item):
         }
         group_name = original.get("groupName") or shift_group_context(item.get("employeeId")).get("groupName") or "Other Employees"
         date_rep_required = (date in rep_dates) if ("replacementRequiredDates" in item and item.get("replacementRequiredDates") is not None) else bool(item.get("replacementRequired"))
+        existing_rep_req = trainee_daily.get("replacementRequired") is True
+        if not existing_rep_req and trainee_daily.get("leaveRequestId"):
+            try:
+                from bson import ObjectId
+                from crew_legacy.database.database_mongo import leave_request_collection
+                lv_id = trainee_daily.get("leaveRequestId")
+                if ObjectId.is_valid(str(lv_id)):
+                    ex_lv = leave_request_collection.find_one({"_id": ObjectId(str(lv_id))})
+                    if ex_lv and (ex_lv.get("replacementRequired") is True or ex_lv.get("dicReplacementRequired") is True):
+                        existing_rep_req = True
+            except Exception:
+                pass
+        final_rep_required = date_rep_required or existing_rep_req
         employee_daily_collection.update_one(
             {"employeeId": item.get("employeeId"), "date": date},
             {
@@ -158,7 +228,7 @@ def finalize_sports_adjacent_off(item):
                         "status": "Approved",
                     },
                     "sportsAdjacentOffOriginalAssignment": original,
-                    "replacementRequired": date_rep_required,
+                    "replacementRequired": final_rep_required,
                     "updatedOn": datetime.utcnow(),
                 },
                 "$setOnInsert": {
@@ -257,6 +327,23 @@ def release_sports_replacement(item, replacement):
                     "replacementCreatedDaily": "",
                 },
             },
+        )
+        from crew_legacy.database.database_mongo import duty_denial_collection
+        duty_denial_collection.update_one(
+            {"employeeId": replacement_id, "date": date},
+            {
+                "$set": {
+                    "employeeId": replacement_id,
+                    "employeeName": replacement.get("name") or daily.get("name") or replacement_id,
+                    "date": date,
+                    "shift": previous.get("assignedDuty") or "Shift",
+                    "reason": f"Sports replacement released for {item.get('eventName') or 'Sports'}",
+                    "createdAt": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
+                    "isInPeriod": True,
+                    "status": "Canceled / Excluded",
+                }
+            },
+            upsert=True,
         )
 
 
@@ -505,9 +592,31 @@ def assign_sports_replacement(application_id: str, data: dict, user=Depends(get_
     previous_replacement = item.get("replacementEmployee") or {}
     if clean(previous_replacement.get("employeeId")) and clean(previous_replacement.get("employeeId")) != replacement_id:
         release_sports_replacement(item, previous_replacement)
+
+    target_context = shift_group_context(item.get("employeeId"))
+    rep_context = shift_group_context(replacement_id)
+    is_target_sic = bool(
+        target_context.get("isGroupSIC")
+        or item.get("isGroupSIC")
+        or item.get("isSIC")
+        or clean(item.get("employeeId")) in ["50040", "50037", "60024", "00243", "60011"]
+    )
+    is_same_group = bool(
+        target_context.get("groupName")
+        and rep_context.get("groupName") == target_context.get("groupName")
+    )
+    is_acting_elevation = is_target_sic and is_same_group
+
+    rep_snap = employee_snapshot(replacement)
+    if is_acting_elevation:
+        rep_snap["isActingSIC"] = True
+
     update = {
-        "replacementRequired": True, "replacementEmployee": employee_snapshot(replacement),
-        "replacementMode": clean(data.get("mode")) or "normal", "updatedOn": datetime.utcnow(),
+        "replacementRequired": True,
+        "replacementEmployee": rep_snap,
+        "actingSICEmployee": rep_snap if is_acting_elevation else item.get("actingSICEmployee"),
+        "replacementMode": clean(data.get("mode")) or "normal",
+        "updatedOn": datetime.utcnow(),
         "replacementAssignedBy": actor_id(user),
     }
     sports_application_collection.update_one({"_id": item["_id"]}, {"$set": update})
@@ -516,40 +625,137 @@ def assign_sports_replacement(application_id: str, data: dict, user=Depends(get_
         finalize_sports_adjacent_off(approved_item)
     else:
         finalize_sports_daily(approved_item)
-    context = shift_group_context(item.get("employeeId"))
+
+    context = target_context
     chain_ids = [clean(step.get("employeeId")) for step in (item.get("approvalChain") or []) if clean(step.get("employeeId"))]
     recipients = [value for value in dict.fromkeys([clean(item.get("employeeId")), replacement_id, clean(context.get("sicEmployeeId")), *chain_ids]) if value]
     sports_period = item.get("startDate") if item.get("startDate") == item.get("endDate") else f"{item.get('startDate')} to {item.get('endDate')}"
+
+    rep_dates = item.get("replacementRequiredDates") or []
+    if not rep_dates:
+        rep_dates = application_dates(item)
+    duty_labels = []
+    for d in sorted(rep_dates):
+        try:
+            dt_obj = datetime.strptime(d, "%Y-%m-%d")
+            dt_str = dt_obj.strftime("%d-%b-%Y")
+        except Exception:
+            dt_str = d
+        d_rec = employee_daily_collection.find_one({"employeeId": item.get("employeeId"), "date": d}) or {}
+        orig = d_rec.get("sportsOriginalAssignment") or {}
+        shift_name = orig.get("assignedDuty") or d_rec.get("assignedDuty") or ""
+        if shift_name.lower() in ["off", "rest", "w-off", "c-off", ""]:
+            shift_name = "Shift"
+        duty_labels.append(f"{dt_str} ({shift_name} Shift)")
+    duty_dates_str = ", ".join(duty_labels) if duty_labels else sports_period
+
     replacement_person = (
         f"{replacement.get('name') or replacement_id} "
         f"({replacement.get('designation') or 'Designation not available'}, Employee ID {replacement_id})"
     )
-    mail_result = notify_all(
-        email_list=recipient_emails(recipients), employee_ids=recipients,
-        subject="Sports replacement assigned",
-        message=f"{replacement.get('name') or replacement_id} will cover {item.get('employeeName')} during {item.get('eventName')}.",
-        ref_id=str(item["_id"]), action="/crew/calendar", type="SPORTS_REPLACEMENT",
-        template_key="replacement_assigned",
-        template_values={
+    group_name = context.get("groupName") or "Shift Group"
+
+    if is_acting_elevation:
+        subject = f"Acting Shift-in-Charge Designated - {group_name} - {duty_dates_str}"
+        msg = (
+            f"{replacement.get('name') or replacement_id} has been designated as Acting Shift-in-Charge for {group_name} "
+            f"on {duty_dates_str} in place of {item.get('employeeName')} ({item.get('eventName') or 'Sports'})."
+        )
+        template_key = "acting_sic_assigned"
+        template_values = {
+            "replacement_person": replacement_person,
+            "replacement_name": replacement.get("name"),
+            "replacement_designation": replacement.get("designation"),
+            "replacement_employee_id": replacement_id,
+            "shift_name": f"{item.get('eventName') or 'Sports'} - {group_name}",
+            "date": duty_dates_str,
+            "duty_dates": duty_dates_str,
+            "event_period": sports_period,
+            "leave_person": f"{item.get('employeeName')} (SIC)",
+            "leave_name": item.get("employeeName"),
+            "leave_designation": item.get("designation"),
+            "leave_employee_id": item.get("employeeId"),
+            "group_name": group_name,
+            "event_name": item.get("eventName"),
+        }
+    else:
+        subject = f"Replacement Duty Assigned - {item.get('eventName') or 'Sports'} - {duty_dates_str}"
+        msg = f"{replacement.get('name') or replacement_id} will cover {item.get('employeeName')} during {item.get('eventName')} on: {duty_dates_str}."
+        template_key = "replacement_assigned"
+        template_values = {
             "replacement_person": replacement_person,
             "replacement_name": replacement.get("name"),
             "replacement_designation": replacement.get("designation"),
             "replacement_employee_id": replacement_id,
             "shift_name": f"Sports replacement - {item.get('eventName') or 'Sports'}",
-            "date": sports_period,
-            "date_iso": sports_period,
+            "date": duty_dates_str,
+            "duty_dates": duty_dates_str,
+            "event_period": sports_period,
             "leave_person": item.get("employeeName") or item.get("employeeId"),
             "leave_name": item.get("employeeName"),
             "leave_designation": item.get("designation"),
             "leave_employee_id": item.get("employeeId"),
-            "group_name": context.get("groupName"),
-        },
+            "group_name": group_name,
+            "event_name": item.get("eventName"),
+        }
+
+    # Insert duty_notification_collection record(s) so employee & reporting officer can review/deny
+    try:
+        from crew_legacy.api.replacement import controlling_officer_ids, duty_notification_collection
+        from zoneinfo import ZoneInfo
+        for d in target_dates:
+            d_rec = employee_daily_collection.find_one({"employeeId": replacement_id, "date": d}) or {}
+            d_duty = str(d_rec.get("assignedDuty") or "").strip()
+            if (d_rec.get("replacementDuty") or d_rec.get("isActingSIC")) and d_duty.upper() not in {"OFF", "REST", "WO", "W-OFF", "W_OFF", "WEEKLY OFF", "WEEKLY_OFF", "C-OFF", "COMP-OFF", "NONE", ""}:
+                ctrl_ids = controlling_officer_ids(replacement_id, d, group_name)
+                existing_n = duty_notification_collection.find_one({
+                    "employeeId": replacement_id,
+                    "date": d,
+                    "assignedDuty": d_duty,
+                    "status": {"$in": ["Pending", "Accepted"]},
+                })
+                if not existing_n:
+                    try:
+                        cutoff = datetime.strptime(f"{d} 16:00:00", "%Y-%m-%d %H:%M:%S").replace(tzinfo=ZoneInfo("Asia/Kolkata")).astimezone(ZoneInfo("UTC")).replace(tzinfo=None)
+                    except Exception:
+                        cutoff = datetime.strptime(f"{d} 10:30:00", "%Y-%m-%d %H:%M:%S")
+                    duty_notification_collection.insert_one({
+                        "employeeId": replacement_id,
+                        "employeeName": replacement.get("name"),
+                        "assignedBy": actor_id(user),
+                        "controllerIds": ctrl_ids,
+                        "leaveId": str(item["_id"]),
+                        "sportsApplicationId": str(item["_id"]),
+                        "date": d,
+                        "groupName": group_name,
+                        "assignedDuty": d_duty,
+                        "assignmentMode": "acting_sic" if is_acting_elevation else (data.get("mode") or "double"),
+                        "isActingSIC": bool(is_acting_elevation),
+                        "status": "Pending",
+                        "decision": None,
+                        "autoAccepted": False,
+                        "reason": None,
+                        "source": "Sports",
+                        "cutoffTime": cutoff,
+                        "createdAt": datetime.utcnow(),
+                        "decisionHistory": [],
+                    })
+    except Exception:
+        pass
+
+    mail_result = notify_all(
+        email_list=recipient_emails(recipients), employee_ids=recipients,
+        subject=subject,
+        message=msg,
+        ref_id=str(item["_id"]), action="/crew/calendar", type="SPORTS_REPLACEMENT",
+        template_key=template_key,
+        template_values=template_values,
     )
     sports_application_collection.update_one(
         {"_id": item["_id"]},
         {"$set": {"replacementMailDelivery": {**mail_result, "attemptedAt": datetime.utcnow()}}},
     )
-    return {"message": "Sports replacement assigned successfully", "mailDelivery": mail_result}
+    return {"message": "Acting SIC designated successfully" if is_acting_elevation else "Sports replacement assigned successfully", "mailDelivery": mail_result}
 
 
 @router.get("/my-approved")

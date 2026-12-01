@@ -24,9 +24,17 @@ const server = http.createServer((req, res) => {
   // Proxy API requests
   if (req.url.startsWith('/api')) {
     const targetUrl = new URL(req.url, BACKEND_URL);
+    const rawIp = String(req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
+    const fwdHeaders = { ...req.headers };
+    if (rawIp) {
+      fwdHeaders['x-real-ip'] = fwdHeaders['x-real-ip'] || rawIp;
+      fwdHeaders['x-forwarded-for'] = fwdHeaders['x-forwarded-for']
+        ? `${fwdHeaders['x-forwarded-for']}, ${rawIp}`
+        : rawIp;
+    }
     const proxyReq = http.request(targetUrl, {
       method: req.method,
-      headers: req.headers,
+      headers: fwdHeaders,
     }, (proxyRes) => {
       res.writeHead(proxyRes.statusCode, proxyRes.headers);
       proxyRes.pipe(res);
@@ -72,6 +80,11 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, {
       'Content-Type': contentType,
       'Cache-Control': cacheControl,
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'SAMEORIGIN',
+      'Referrer-Policy': 'strict-origin-when-cross-origin',
+      'Permissions-Policy': 'geolocation=(), microphone=(), camera=()',
+      'X-XSS-Protection': '1; mode=block',
       ...(isAppShell
         ? {
             Pragma: 'no-cache',

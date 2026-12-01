@@ -17,6 +17,8 @@ import TrainingHolidayMaster from "../../crewLegacy/TrainingHolidayMaster";
 import SportsManagement from "./SportsManagement";
 import SpecialRosterMatrix from "../../components/crew/SpecialRosterMatrix";
 import api from "../../crewLegacy/api";
+import { HalfDutyDeclarationModal } from "../../components/crew/DutyNotifications";
+
 
 const iso = (date) => {
   const y = date.getFullYear();
@@ -191,7 +193,7 @@ function EventCalendar({ dates, month, events, loading, onAddHoliday, onOpenTrai
   </Paper>;
 }
 
-const EmployeeRow = memo(({ person, groupName, active, dates, selectedColumn, onSelectRow, onSelectDuty, onTrainingDrop, applicationMode = false, applicationKeys = new Set(), readOnly = false }) => {
+const EmployeeRow = memo(({ person, groupName, active, dates, selectedColumn, onSelectRow, onSelectDuty, onTrainingDrop, applicationMode = false, applicationKeys = new Set(), readOnly = false, currentEmployeeId = "", halfDutyByDate = {}, onOpenHalfDuty = null }) => {
   return (
     <TableRow hover={!readOnly} onClick={() => !readOnly && onSelectRow(person.employeeId)} sx={{ cursor: readOnly ? "default" : "pointer", background: active ? "#F0FDFA" : person.IsSIC ? "#F8FFFC" : "#FFF" }}>
       <TableCell sx={{ position: "sticky", left: 0, zIndex: 2, minWidth: 210, py: .65, background: active ? "#D1FAE5" : person.IsSIC ? "#ECFDF5" : "#FFF", borderRight: "1px solid #E2E8F0" }}>
@@ -259,7 +261,60 @@ const EmployeeRow = memo(({ person, groupName, active, dates, selectedColumn, on
                   <Box sx={replacementLabelSx}>
                     <Box sx={{ width: 15, height: 15, borderRadius: .6, display: "grid", placeItems: "center", background: "#2563EB", color: "#FFF", fontSize: 8.5, flex: "0 0 auto" }}>R</Box>
                     <Box>{duty.replacementEmployee.name}</Box>
+
                   </Box>
+
+                  {String(duty.replacementEmployee.employeeId || "").trim() === String(currentEmployeeId || "").trim() && halfDutyByDate[date] && (
+
+                    <Box
+
+                      onClick={(event) => {
+
+                        event.stopPropagation();
+
+                        if (!halfDutyByDate[date].halfDutyDeclared && onOpenHalfDuty) {
+
+                          onOpenHalfDuty(halfDutyByDate[date]);
+
+                        }
+
+                      }}
+
+                      sx={{
+
+                        px: 0.55,
+
+                        py: 0.15,
+
+                        borderRadius: 0.8,
+
+                        bgcolor: halfDutyByDate[date].halfDutyDeclared ? "#DCFCE7" : "#FEF3C7",
+
+                        border: "1px solid",
+
+                        borderColor: halfDutyByDate[date].halfDutyDeclared ? "#86EFAC" : "#F59E0B",
+
+                        color: halfDutyByDate[date].halfDutyDeclared ? "#166534" : "#92400E",
+
+                        fontSize: 8.5,
+
+                        fontWeight: 900,
+
+                        lineHeight: 1.15,
+
+                        textAlign: "center",
+
+                        cursor: halfDutyByDate[date].halfDutyDeclared ? "default" : "pointer",
+
+                      }}
+
+                    >
+
+                      {halfDutyByDate[date].halfDutyDeclared ? "Half-Duty Declared ✓" : "Declare Half-Duty (C-OFF)"}
+
+                    </Box>
+
+                  )}
                   {(duty.replacementEmployee.isActingSIC || duty.actingSIC?.name || person.IsSIC) && (
                     <Box sx={{ px: 0.5, py: 0.15, borderRadius: 0.8, bgcolor: "#FEF3C7", border: "1px solid #FCD34D", color: "#92400E", fontSize: 8.5, fontWeight: 900, lineHeight: 1.1, textAlign: "center" }}>
                       Acting SIC: {duty.actingSIC?.name || duty.replacementEmployee.name}
@@ -303,6 +358,35 @@ export default function CrewCalendar({ publicView = false, applicationOnly = fal
     return "duty";
   });
   const [eventMonth, setEventMonth] = useState(today.slice(0, 7));
+
+  const currentEmployeeId = String(user?.employeeId || user?.userId || localStorage.getItem("crewEmployeeId") || localStorage.getItem("employeeId") || "").trim();
+
+  const [halfDutyByDate, setHalfDutyByDate] = useState({});
+
+  const [halfDutyModalItem, setHalfDutyModalItem] = useState(null);
+  const [syncingSheet, setSyncingSheet] = useState(false);
+
+  const loadHalfDutyEligible = () => {
+
+    if (publicView || !currentEmployeeId) return;
+
+    api.get("/replacement/half-duty-eligible")
+
+      .then((res) => {
+
+        const map = {};
+
+        (Array.isArray(res.data) ? res.data : []).forEach((it) => { if (it?.date) map[it.date] = it; });
+
+        setHalfDutyByDate(map);
+
+      })
+
+      .catch(() => {});
+
+  };
+
+  useEffect(() => { loadHalfDutyEligible(); }, [publicView, currentEmployeeId]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [selectedRow, setSelectedRow] = useState("");
@@ -854,6 +938,29 @@ export default function CrewCalendar({ publicView = false, applicationOnly = fal
             {calendarView === "matrix_alternate" && (
               <Button
                 size="small"
+                disabled={syncingSheet}
+                startIcon={<RefreshCw size={15} />}
+                onClick={async () => {
+                  setSyncingSheet(true);
+                  try {
+                    const res = await api.post("/google-sheet/sync-active-months");
+                    const cur = res.data?.currentMonth?.cellsUpdated ?? 0;
+                    const nxt = res.data?.nextMonth?.cellsUpdated ?? 0;
+                    alert(`Google Sheet synced! Current month: ${cur} cells, Next month: ${nxt} cells.`);
+                  } catch (e) {
+                    alert(e?.response?.data?.detail || "Google Sheet sync failed");
+                  } finally {
+                    setSyncingSheet(false);
+                  }
+                }}
+                sx={{ minHeight: 30, color: "#FFF", border: "1px solid rgba(255,255,255,.55)", borderRadius: 2, textTransform: "none", fontWeight: 850, mr: 0.5 }}
+              >
+                {syncingSheet ? "Syncing Sheet..." : "Sync Google Sheet"}
+              </Button>
+            )}
+            {calendarView === "matrix_alternate" && (
+              <Button
+                size="small"
                 startIcon={<Download size={15} />}
                 onClick={async () => {
                   try {
@@ -997,7 +1104,7 @@ export default function CrewCalendar({ publicView = false, applicationOnly = fal
                           onTrainingDrop={setTrainingApprovalPopup}
                           applicationMode={applicationMode}
                           applicationKeys={applicationKeys}
-                          readOnly={publicView}
+                          readOnly={publicView} currentEmployeeId={currentEmployeeId} halfDutyByDate={halfDutyByDate} onOpenHalfDuty={setHalfDutyModalItem}
                         />
                       ))
                     ])}
@@ -1501,6 +1608,12 @@ export default function CrewCalendar({ publicView = false, applicationOnly = fal
           />
         </DialogContent>
       </Dialog>
+      <HalfDutyDeclarationModal
+        open={Boolean(halfDutyModalItem)}
+        onClose={() => setHalfDutyModalItem(null)}
+        item={halfDutyModalItem}
+        onDeclared={async () => { loadHalfDutyEligible(); await load(); }}
+      />
     </CalendarPageShell>
   );
 }

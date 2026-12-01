@@ -352,16 +352,20 @@ def replacement_analytics(
 def top_replacements():
 
     from datetime import datetime, timedelta
+    from crew_legacy.services.replacement_roster_service import get_active_shift_group_member_ids
 
     last_60 = (datetime.utcnow() - timedelta(days=60)).strftime("%Y-%m-%d")
+    excluded_group_ids = list(get_active_shift_group_member_ids())
+
+    match_stage = {
+        "replacementDuty": True,
+        "date": {"$gte": last_60},
+    }
+    if excluded_group_ids:
+        match_stage["employeeId"] = {"$nin": excluded_group_ids}
 
     pipeline = [
-        {
-            "$match": {
-                "replacementDuty": True,
-                "date": {"$gte": last_60}
-            }
-        },
+        {"$match": match_stage},
         {
             "$group": {
                 "_id": "$employeeId",
@@ -377,9 +381,9 @@ def top_replacements():
     result = []
 
     for d in data:
-        emp = employee_collection.find_one({"userId": d["_id"]})
+        emp = employee_collection.find_one({"$or": [{"userId": d["_id"]}, {"employeeId": d["_id"]}]}) or {}
         result.append({
-            "name": emp.get("name"),
+            "name": emp.get("name") or d["_id"],
             "value": d["count"],
             "image": emp.get("profilePhoto")
         })

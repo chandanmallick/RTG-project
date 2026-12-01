@@ -510,11 +510,15 @@ def reject_replacement_assignment(leave_id: str, comment: str, user: dict) -> Di
     Rejects an assigned replacement. Only permitted for HOD/Reporting Officer/Intermediary.
     Increments employee rejection count, releases the replacement duty, and logs audit.
     """
-    leave = leave_request_collection.find_one({"_id": ObjectId(leave_id)})
+    leave = (
+        leave_request_collection.find_one({"_id": ObjectId(leave_id)})
+        or sports_application_collection.find_one({"_id": ObjectId(leave_id)})
+        or training_nomination_history_collection.find_one({"_id": ObjectId(leave_id)})
+    )
     if not leave:
         raise HTTPException(404, "Leave record not found")
 
-    replacement = leave.get("replacement") or {}
+    replacement = leave.get("replacement") or leave.get("replacementEmployee") or leave.get("actingSICEmployee") or {}
     replacement_id = clean_id(replacement.get("employeeId"))
     if not replacement_id:
         raise HTTPException(400, "No replacement is currently assigned to this leave")
@@ -525,14 +529,21 @@ def reject_replacement_assignment(leave_id: str, comment: str, user: dict) -> Di
 
     actor_id = clean_id(user.get("employeeId") or user.get("userId"))
     actor_name = clean_id(user.get("name") or actor_id)
-    leave_date = leave.get("date")
+    leave_date = leave.get("date") or leave.get("startDate") or (leave.get("replacementRequiredDates") or [""])[0]
     duty_type = leave.get("assignedDuty") or leave.get("leaveType") or "Shift"
 
     now_utc = datetime.utcnow()
 
-    # Release replacement assignment using standard logic
-    from crew_legacy.api.replacement import release_replacement_assignment as do_release
-    do_release(leave, reason=comment, acted_by=actor_id, actor_role=role_title)
+    # Release replacement assignment using appropriate logic
+    if sports_application_collection.find_one({"_id": leave["_id"]}):
+        from crew_legacy.api.replacement import delete_replacement_assignment
+        delete_replacement_assignment(leave_id, payload={"reason": comment}, user=user)
+    elif training_nomination_history_collection.find_one({"_id": leave["_id"]}):
+        from crew_legacy.api.replacement import delete_replacement_assignment
+        delete_replacement_assignment(leave_id, payload={"reason": comment}, user=user)
+    else:
+        from crew_legacy.api.replacement import release_replacement_assignment as do_release
+        do_release(leave, reason=comment, acted_by=actor_id, actor_role=role_title)
 
     # Increment rejection counter in config
     replacement_roster_config_collection.update_one(

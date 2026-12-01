@@ -45,3 +45,26 @@ def list_audit_trail(
         if employee_id:
             actors.append({"employeeId": employee_id, "name": item.get("name") or employee_id})
     return {"items": items, "sections": sections, "actors": actors}
+
+
+@router.get("/api-hits")
+def list_recent_api_hits(
+    limit: int = Query(default=200, ge=1, le=300),
+    user=Depends(get_authenticated_user),
+):
+    require_page_view(user, "audit_trail")
+    import os
+    import main as app_main
+    hits = list(reversed(list(getattr(app_main, "API_HIT_LOG", []))))[:limit]
+    started_at = getattr(app_main, "SERVER_STARTED_AT", datetime.now())
+    return {
+        "server": {
+            "backendPid": os.getpid(),
+            "backendPort": 8001,
+            "frontendPort": 3001,
+            "startedAt": started_at.strftime("%Y-%m-%d %H:%M:%S"),
+            "uptimeSeconds": int((datetime.now() - started_at).total_seconds()),
+            "mode": "Unified Entry (Port 3001 Frontend + /api Proxy -> Port 8001 FastAPI Backend)",
+        },
+        "hits": hits,
+    }

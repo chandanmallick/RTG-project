@@ -31,6 +31,7 @@ api.interceptors.request.use((config) => {
     ) || (
       method === "POST" && (
         requestUrl.includes("/replacement/roster/") ||
+        requestUrl.includes("/replacement/swap") ||
         requestUrl.includes("/special-events/")
       )
     ) || (

@@ -130,8 +130,8 @@ export default function TopNavbar() {
     if (!profileOpen) return;
     let active = true;
     const id = user?.employeeId || localStorage.getItem("crewEmployeeId");
-    if (id) crewApi.get(`/profile/${id}`).then(({ data }) => { if (active) setDrawerProfile(data || {}); }).catch(() => {});
-    crewApi.get("/operations/summary").then(({ data }) => { if (active) setDrawerCanDelegate(Boolean(data.actions?.delegate?.enabled)); }).catch(() => {});
+    if (id) crewApi.get(`/profile/${id}`).then(({ data }) => { if (active) setDrawerProfile(data || {}); }).catch(() => { });
+    crewApi.get("/operations/summary").then(({ data }) => { if (active) setDrawerCanDelegate(Boolean(data.actions?.delegate?.enabled)); }).catch(() => { });
     return () => { active = false; };
   }, [profileOpen, user?.employeeId]);
   useEffect(() => { setProfileOpen(false); }, [location.pathname]);
@@ -168,14 +168,14 @@ export default function TopNavbar() {
 
   // Determine active states for high-level main menu buttons
   const isHomepageActive = location.pathname === "/" || location.pathname === "/rtg-dashboard";
-  
-  const isMISActive = 
-    location.pathname === "/psp-dashboard" || 
+
+  const isMISActive =
+    location.pathname === "/psp-dashboard" ||
     location.pathname === "/rtg-dashboard" ||
     location.pathname === "/mis/nldc-plots" ||
     location.pathname === "/mis/schedule-data" ||
     location.pathname === "/psp-report-checking";
-    
+
   const isAnalyticsActive =
     location.pathname === "/frequency-report" ||
     location.pathname === "/analytics/data-validation" ||
@@ -188,7 +188,7 @@ export default function TopNavbar() {
   const isReportPreparationActive = location.pathname.startsWith("/report-preparation/") || location.pathname.startsWith("/reports/");
   const isCrewActive = location.pathname.startsWith("/crew/") && location.pathname !== "/crew/user-context";
   const isOldLogbookActive = location.pathname === "/old-logbook";
-  
+
   const isAdminActive =
     location.pathname === "/database-sync" ||
     location.pathname === "/psp-admin" ||
@@ -996,12 +996,12 @@ export default function TopNavbar() {
 
       <Drawer anchor="left" open={profileOpen} onClose={() => setProfileOpen(false)} slotProps={{ backdrop: { sx: { backdropFilter: "blur(6px)", backgroundColor: "rgba(20,40,40,.28)" } }, paper: { sx: { width: { xs: "min(340px,90vw)", sm: 360 }, boxSizing: "border-box", p: 3, background: "linear-gradient(160deg,#BDE7E3,#EAF4DE 60%,#DFEFB8) !important", borderRadius: "0 28px 28px 0" } } }}>
         <Stack direction="row" justifyContent="space-between" alignItems="center"><Typography sx={{ fontSize: 22, fontWeight: 900 }}>My Profile</Typography><Button aria-label="Close profile panel" onClick={() => setProfileOpen(false)} sx={{ minWidth: 40 }}>Close</Button></Stack>
-        <Avatar src={drawerProfile.profilePhoto || user?.profilePhoto} sx={{ width: 156, height: 156, mx: "auto", mt: 5, mb: 2, border: "6px solid white", bgcolor: "#178B7A", fontSize: 52 }}>{(drawerProfile.name || user?.name || "User").slice(0,1)}</Avatar>
+        <Avatar src={drawerProfile.profilePhoto || user?.profilePhoto} sx={{ width: 156, height: 156, mx: "auto", mt: 5, mb: 2, border: "6px solid white", bgcolor: "#178B7A", fontSize: 52 }}>{(drawerProfile.name || user?.name || "User").slice(0, 1)}</Avatar>
         <Typography sx={{ textAlign: "center", fontSize: 25, fontWeight: 900 }}>{drawerProfile.name || user?.name || "Crew member"}</Typography>
         <Typography sx={{ textAlign: "center", mt: 1, color: "#456A64" }}>{drawerProfile.designation || user?.designation || "Crew member"}</Typography>
         <Typography sx={{ textAlign: "center", mt: 1, color: "#456A64" }}>ID {user?.employeeId || drawerProfile.employeeId}</Typography>
         <Stack spacing={1.5} sx={{ mt: 4 }}><Button variant="contained" onClick={() => { setProfileOpen(false); handleNavigate("/crew/profile"); }} sx={{ py: 1.6, borderRadius: 3, textTransform: "none", bgcolor: "#178B7A" }}>View full profile</Button>{drawerCanDelegate && <Button variant="outlined" onClick={() => { setProfileOpen(false); handleNavigate("/crew/leave?section=delegation"); }} sx={{ py: 1.6, borderRadius: 3, textTransform: "none" }}>Delegation of power</Button>}</Stack>
-        <Box component="svg" viewBox="0 0 260 110" aria-hidden="true" sx={{ mt: "auto", pt: 5, width: "100%" }}><path d="M0 65Q60 0 130 50T260 30V110H0Z" fill="#8FCBB5"/><path d="M0 80Q90 30 160 75T260 50V110H0Z" fill="#BCD973"/><path d="M0 100Q100 55 260 95V110H0Z" fill="#7BA65D"/></Box>
+        <Box component="svg" viewBox="0 0 260 110" aria-hidden="true" sx={{ mt: "auto", pt: 5, width: "100%" }}><path d="M0 65Q60 0 130 50T260 30V110H0Z" fill="#8FCBB5" /><path d="M0 80Q90 30 160 75T260 50V110H0Z" fill="#BCD973" /><path d="M0 100Q100 55 260 95V110H0Z" fill="#7BA65D" /></Box>
       </Drawer>
     </Box>
   );

@@ -5,6 +5,7 @@ import AppShell from "../components/layout/AppShell";
 import CalendarInput from "../components/ui/CalendarInput";
 import API from "../services/api";
 import ViolationMessageHistory from "./ViolationMessageHistory";
+import CrmsDeviationMatrix from "../components/CrmsDeviationMatrix";
 
 const OUTAGE_TYPES = [
   { id: "shutdown", label: "Shutdown" },
@@ -282,9 +283,12 @@ export default function OldLogbook() {
           <button type="button" onClick={() => setActiveSubtab("violations")} style={{ ...styles.subtab, ...(activeSubtab === "violations" ? styles.subtabActive : {}) }}>
             Violation Message History
           </button>
+          <button type="button" onClick={() => setActiveSubtab("crms-deviation")} style={{ ...styles.subtab, ...(activeSubtab === "crms-deviation" ? styles.subtabActive : {}) }}>
+            New Logbook Deviation Matrix
+          </button>
         </div>
 
-        {activeSubtab === "violations" ? <ViolationMessageHistory /> : <>
+        {activeSubtab === "violations" ? <ViolationMessageHistory /> : activeSubtab === "crms-deviation" ? <CrmsDeviationMatrix /> : <>
         <div style={styles.metrics}>
           {totals.map((item) => (
             <MetricCard key={item.id} label={item.label} value={item.count.toLocaleString("en-IN")} subtext={`${item.returned.toLocaleString("en-IN")} rows on page ${item.page}`} />

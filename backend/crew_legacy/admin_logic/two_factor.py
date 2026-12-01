@@ -195,14 +195,119 @@ def _otp_matches(otp, salt_value, digest_value):
         return False
 
 
-def _send_otp(employee, otp):
+def _resolve_lan_host_and_user(client_ip: str) -> tuple[str, str]:
+    """Best-effort LAN PC hostname and NetBIOS Windows username lookup with strict <1s timeout."""
+    if not client_ip or client_ip in {"127.0.0.1", "::1", "localhost"}:
+        if client_ip in {"127.0.0.1", "::1", "localhost"}:
+            import socket as _sock
+            return _sock.gethostname(), os.environ.get("USERNAME") or ""
+        return "", ""
+
+    import socket as _sock
+    import subprocess as _sp
+    import concurrent.futures as _cf
+    import re as _re
+
+    pc_name = ""
+    win_user = ""
+
+    def _dns_lookup():
+        try:
+            host, _, _ = _sock.gethostbyaddr(client_ip)
+            return host
+        except Exception:
+            return ""
+
+    def _nbt_lookup():
+        if os.name != "nt":
+            return "", ""
+        try:
+            out = _sp.check_output(
+                ["nbtstat", "-A", client_ip],
+                stderr=_sp.DEVNULL,
+                timeout=0.8,
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+            )
+            host_m = ""
+            user_m = ""
+            for line in out.splitlines():
+                m = _re.match(r"^\s*([^\s<]+)\s+<([0-9A-Fa-f]{2})>\s+UNIQUE", line)
+                if m:
+                    name_val, code = m.group(1).strip(), m.group(2).upper()
+                    if code == "00" and not host_m:
+                        host_m = name_val
+                    elif code == "03" and name_val.upper() != host_m.upper():
+                        user_m = name_val
+            return host_m, user_m
+        except Exception:
+            return "", ""
+
+    pool = _cf.ThreadPoolExecutor(max_workers=2)
+    try:
+        f_dns = pool.submit(_dns_lookup)
+        f_nbt = pool.submit(_nbt_lookup)
+        try:
+            pc_name = f_dns.result(timeout=0.8) or ""
+        except Exception:
+            pc_name = ""
+        try:
+            nbt_host, win_user = f_nbt.result(timeout=0.8)
+            if not pc_name and nbt_host:
+                pc_name = nbt_host
+        except Exception:
+            pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    return pc_name, win_user
+
+
+def _extract_client_context(request) -> dict:
+    if not request:
+        return {"ip": "Unknown", "pcName": "", "windowsUser": "", "device": ""}
+    xff = str(request.headers.get("x-forwarded-for") or "").strip()
+    xri = str(request.headers.get("x-real-ip") or "").strip()
+    client_ip = (xff.split(",")[0].strip() if xff else "") or xri or (request.client.host if request.client else "") or "Unknown"
+    if client_ip.startswith("::ffff:"):
+        client_ip = client_ip[7:]
+
+    pc_name, win_user = _resolve_lan_host_and_user(client_ip)
+    ua = str(request.headers.get("user-agent") or "").strip()
+    os_label = "Windows" if "Windows" in ua else ("macOS" if "Mac OS" in ua else ("Linux" if "Linux" in ua else "Unknown OS"))
+    browser_label = "Edge" if "Edg/" in ua else ("Chrome" if "Chrome/" in ua else ("Firefox" if "Firefox/" in ua else ("Safari" if "Safari/" in ua else "Browser")))
+    device_str = f"{os_label} ({browser_label})" if ua else ""
+
+    return {
+        "ip": client_ip,
+        "pcName": pc_name,
+        "windowsUser": win_user,
+        "device": device_str,
+    }
+
+
+def _send_otp(employee, otp, client_ctx=None):
     email = employee_email(employee)
     settings = replacement_mail_settings()
+    ctx = client_ctx or {}
+    ist_now = (datetime.utcnow() + timedelta(hours=5, minutes=30)).strftime("%d-%b-%Y %H:%M:%S IST")
+    ip_str = ctx.get("ip") or "Unknown"
+    pc_str = ctx.get("pcName") or "Not resolved"
+    win_str = ctx.get("windowsUser") or "Not exposed by browser"
+    dev_str = ctx.get("device") or "Web Browser"
+
     result = send_email(
         [email],
         "COMPASS sign-in verification code",
         (
             f"Your COMPASS verification code is {otp}.\n\n"
+            "Sign-in Request Details:\n"
+            f"- IP Address: {ip_str}\n"
+            f"- Login PC / Hostname: {pc_str}\n"
+            f"- Windows User: {win_str}\n"
+            f"- Device / Browser: {dev_str}\n"
+            f"- Time: {ist_now}\n\n"
             f"It expires in {OTP_EXPIRY_MINUTES} minutes. "
             "Do not share this code with anyone. If you did not attempt to sign in, contact the administrator."
         ),
@@ -239,6 +344,7 @@ def create_otp_challenge(employee, request):
     })
     if recent_count >= 5:
         raise HTTPException(429, "Too many verification codes requested. Try again later.")
+    client_ctx = _extract_client_context(request)
     salt, digest = _hash_otp(otp)
     challenge_id = secrets.token_urlsafe(32)
     document = {
@@ -253,14 +359,16 @@ def create_otp_challenge(employee, request):
         "lastSentAt": now,
         "expiresAt": now + timedelta(minutes=OTP_EXPIRY_MINUTES),
         "consumedAt": None,
-        "ip": request.client.host if request.client else None,
+        "ip": client_ctx.get("ip"),
+        "pcName": client_ctx.get("pcName"),
+        "windowsUser": client_ctx.get("windowsUser"),
         "userAgentHash": hashlib.sha256(
             str(request.headers.get("user-agent") or "").encode()
         ).hexdigest(),
     }
     login_otp_challenge_collection.insert_one(document)
     try:
-        _send_otp(employee, otp)
+        _send_otp(employee, otp, client_ctx=client_ctx)
     except Exception:
         login_otp_challenge_collection.delete_one({"_id": challenge_id})
         raise
@@ -273,7 +381,7 @@ def create_otp_challenge(employee, request):
     }
 
 
-def resend_otp_challenge(challenge_id):
+def resend_otp_challenge(challenge_id, request=None):
     challenge = login_otp_challenge_collection.find_one({"_id": str(challenge_id or "")})
     now = datetime.utcnow()
     if not challenge or challenge.get("consumedAt") or challenge.get("expiresAt", now) <= now:
@@ -287,7 +395,12 @@ def resend_otp_challenge(challenge_id):
     employee = employee_collection.find_one({"userId": challenge.get("userId")}) or {}
     otp = _new_otp()
     salt, digest = _hash_otp(otp)
-    _send_otp(employee, otp)
+    client_ctx = _extract_client_context(request) if request else {
+        "ip": challenge.get("ip") or "Unknown",
+        "pcName": challenge.get("pcName") or "",
+        "windowsUser": challenge.get("windowsUser") or "",
+    }
+    _send_otp(employee, otp, client_ctx=client_ctx)
     login_otp_challenge_collection.update_one(
         {"_id": challenge["_id"], "consumedAt": None},
         {

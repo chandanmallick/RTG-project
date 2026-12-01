@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 
 from crew_legacy.api.admin_api import router as admin_router
+from crew_legacy.api.admin_leave_duty_report import router as admin_leave_duty_report_router
 from crew_legacy.api.auth import router as auth_router
 from crew_legacy.api.dashboard import dashboard_router
 from crew_legacy.api.leave_api import router as leave_router
@@ -22,6 +23,7 @@ from crew_legacy.api.google_sheet_api import router as google_sheet_router
 
 router = APIRouter(prefix="/api/crew")
 router.include_router(admin_router, prefix="/admin")
+router.include_router(admin_leave_duty_report_router, prefix="/admin")
 router.include_router(auth_router, prefix="/auth")
 router.include_router(dashboard_router)
 router.include_router(leave_router, prefix="/leave")

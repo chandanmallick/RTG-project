@@ -1,6 +1,6 @@
 import { useState } from "react";
 import dayjs from "dayjs";
-import { Alert, Box, Button, Checkbox, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, MenuItem, Stack, TextField, Typography } from "@mui/material";
+import { Alert, Box, Button, Checkbox, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, IconButton, MenuItem, Stack, TextField, Tooltip, Typography } from "@mui/material";
 import { CalendarRange } from "lucide-react";
 import api from "../../crewLegacy/api";
 import UrgencyChip, { computeUrgencyTag } from "./UrgencyChip";
@@ -84,7 +84,7 @@ export default function LeavePeriodEditor({ leave, groupRows, demo = false, onUp
     await executeSave();
   };
 
-  return <><Button size="small" startIcon={<CalendarRange size={14} />} onClick={start}>Edit leave period</Button>
+  return <><Tooltip title="Edit leave period" arrow><IconButton size="small" color="primary" aria-label="Edit leave period" onClick={start} sx={{ p: 0.45 }}><CalendarRange size={15} /></IconButton></Tooltip>
     <Dialog open={open} onClose={() => !busy && setOpen(false)} fullWidth maxWidth="md" slotProps={{ paper: { sx: { borderRadius: 5 } } }}>
       <DialogTitle sx={{ bgcolor: "#F0EDFF", p: 3 }}>Edit leave period<Typography variant="body2" color="text.secondary">{leave.name} · Approval has not started</Typography></DialogTitle>
       <DialogContent sx={{ pt: "24px !important" }}><Stack spacing={2}>
