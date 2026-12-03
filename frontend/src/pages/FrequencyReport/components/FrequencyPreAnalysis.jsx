@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ReactECharts from "echarts-for-react";
-import { Alert, Box, Button, Chip, CircularProgress, Dialog, DialogContent, DialogTitle, IconButton, Paper, Stack, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, TextField, Typography } from "@mui/material";
-import { Download, Expand, FileSpreadsheet, MousePointer2, Plus, Trash2, X } from "lucide-react";
+import { Alert, Box, Button, Chip, CircularProgress, Collapse, Dialog, DialogContent, DialogTitle, IconButton, Paper, Stack, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, TextField, Typography } from "@mui/material";
+import { ChevronDown, ChevronUp, Download, Expand, FileSpreadsheet, MousePointer2, Plus, Trash2, X } from "lucide-react";
 import CalendarInput from "../../../components/ui/CalendarInput";
 import GradientButton from "../../../components/ui/GradientButton";
 import API from "../../../services/api";
-import LongPeriodAnalysis from "./LongPeriodAnalysis";
+import LongPeriodPlotsView from "./LongPeriodPlotsView";
 import { HIGH_HZ, LOW_HZ, createSelectionId, validCurveFrequency, istMillis, nearestPoint, summarizeInterval, calculateFrequencyStats, formatIstDateTime } from "./frequencyIntervals";
 
 const istToday = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
@@ -29,7 +29,10 @@ export default function FrequencyPreAnalysis({ busy, onAnalyze, onViewResult, on
   const [expanded, setExpanded] = useState(false);
   const [selecting, setSelecting] = useState(false);
   const [runningId, setRunningId] = useState(null);
+  const [eventPlotData, setEventPlotData] = useState(null);
+  const [eventPlotError, setEventPlotError] = useState("");
   const [downloadingExcel, setDownloadingExcel] = useState(false);
+  const [statsOpen, setStatsOpen] = useState(true);
   const cache = useRef(new Map());
   const request = useRef(null);
   const chartRef = useRef(null);
@@ -307,6 +310,24 @@ export default function FrequencyPreAnalysis({ busy, onAnalyze, onViewResult, on
   };
   const statusLabel = event => ({ existing: "✓ Data Available", partial: "Partially Available", new: "Data Not Available", checking: "Checking DB…", error: "DB check failed" }[event.db_status] || "Checking DB…");
   const processLabel = event => event.db_status === "existing" ? "Process Existing Data" : event.db_status === "partial" ? "Process / Complete Data" : "Process / Upload Data";
+  const analyzeSelectedEvent = async (event) => {
+    setRunningId(event.id);
+    setEventPlotError("");
+    try {
+      const res = await API.runLongPeriodPlot({
+        start_date: event.start_time.slice(0, 10),
+        end_date: event.end_time.slice(0, 10),
+        start_time: event.start_time.slice(11, 16),
+        end_time: event.end_time.slice(11, 16),
+      });
+      setEventPlotData(res);
+    } catch (err) {
+      setEventPlotError(err?.response?.data?.detail || err.message || "Failed to plot selected event period.");
+    } finally {
+      setRunningId(null);
+    }
+  };
+
   const renderChart = (modal = false) => <ReactECharts ref={modal ? expandedChartRef : chartRef} option={option} onChartReady={bindSelection} style={{ width: "100%", height: modal ? "calc(100vh - 260px)" : 360 }} />;
   const selectionControls = <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap alignItems="center">
     <TextField select size="small" label="Select frequency category" value={frequencyKind} onChange={event=>setFrequencyKind(event.target.value)} slotProps={{select:{native:true}}} disabled={locked}><option value="low">Low frequency</option><option value="high">High frequency</option></TextField>
@@ -361,192 +382,219 @@ export default function FrequencyPreAnalysis({ busy, onAnalyze, onViewResult, on
         <Paper
           elevation={0}
           sx={{
-            my: 2,
-            p: 2,
-            borderRadius: 2.5,
+            my: 1.5,
+            p: 1.25,
+            borderRadius: 2,
             border: "1px solid #CBD5E1",
-            background: "linear-gradient(180deg, #F8FAFC 0%, #FFFFFF 100%)",
-            boxShadow: "0 4px 16px rgba(15, 23, 42, 0.04)",
+            bgcolor: "#FFFFFF",
           }}
         >
-          <Stack direction={{ xs: "column", sm: "row" }} justifyContent="space-between" alignItems={{ sm: "center" }} spacing={1} sx={{ mb: 1.5 }}>
-            <Box>
-              <Typography sx={{ fontSize: 16, fontWeight: 900, color: "#0F2F4F", display: "flex", alignItems: "center", gap: 1 }}>
-                <span>Frequency Statistics</span>
-                <Chip size="small" label={`${stats.validSamples.toLocaleString()} valid samples`} sx={{ bgcolor: "#E0F2FE", color: "#0369A1", fontWeight: 700, fontSize: 11 }} />
+          <Stack
+            direction="row"
+            justifyContent="space-between"
+            alignItems="center"
+            flexWrap="wrap"
+            gap={1}
+          >
+            <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap" useFlexGap>
+              <Typography sx={{ fontSize: 13.5, fontWeight: 900, color: "#0F2F4F", mr: 0.5 }}>
+                Frequency Statistics
               </Typography>
-              <Typography sx={{ color: "#64748B", fontSize: 11.5 }}>
-                IEGC operating band breakdown and extreme values for {data.start_date} to {data.end_date} (IST)
-              </Typography>
-            </Box>
-            <Button
-              size="small"
-              variant="outlined"
-              disabled={loading || locked || downloadingExcel}
-              onClick={handleDownloadExcel}
-              startIcon={downloadingExcel ? <CircularProgress size={13} color="inherit" /> : <FileSpreadsheet size={15} />}
-              sx={{
-                color: "#047857",
-                borderColor: "#059669",
-                fontWeight: 800,
-                textTransform: "none",
-                "&:hover": { borderColor: "#047857", bgcolor: "rgba(5, 150, 105, 0.08)" }
-              }}
-            >
-              {downloadingExcel ? "Downloading Excel…" : "Download Excel"}
-            </Button>
+              <Chip size="small" label={`${stats.validSamples.toLocaleString()} pts`} sx={{ height: 22, fontSize: 11, fontWeight: 700, bgcolor: "#E0F2FE", color: "#0369A1" }} />
+              <Chip size="small" label={`Max: ${stats.maxFrequency.toFixed(3)} Hz`} title={formatIstDateTime(stats.maxTimestamp)} sx={{ height: 22, fontSize: 11, fontWeight: 800, bgcolor: "#FFFBEB", color: "#C2410C", border: "1px solid #FED7AA" }} />
+              <Chip size="small" label={`Min: ${stats.minFrequency.toFixed(3)} Hz`} title={formatIstDateTime(stats.minTimestamp)} sx={{ height: 22, fontSize: 11, fontWeight: 800, bgcolor: "#FEF2F2", color: "#DC2626", border: "1px solid #FECACA" }} />
+              <Chip size="small" label={`IEGC: ${stats.rows[0].percent.toFixed(2)}%`} sx={{ height: 22, fontSize: 11, fontWeight: 800, bgcolor: "#ECFDF5", color: "#047857", border: "1px solid #A7F3D0" }} />
+              <Chip size="small" label={`Avg: ${stats.averageFrequency.toFixed(3)} Hz`} sx={{ height: 22, fontSize: 11, fontWeight: 800, bgcolor: "#F0F9FF", color: "#0284C7", border: "1px solid #BAE6FD" }} />
+            </Stack>
+            <Stack direction="row" spacing={0.75} alignItems="center">
+              <Button
+                size="small"
+                variant="outlined"
+                disabled={loading || locked || downloadingExcel}
+                onClick={handleDownloadExcel}
+                startIcon={downloadingExcel ? <CircularProgress size={12} color="inherit" /> : <FileSpreadsheet size={14} />}
+                sx={{
+                  py: 0.25,
+                  fontSize: 11.5,
+                  color: "#047857",
+                  borderColor: "#059669",
+                  fontWeight: 800,
+                  textTransform: "none",
+                }}
+              >
+                {downloadingExcel ? "Downloading…" : "Excel"}
+              </Button>
+              <Button
+                size="small"
+                onClick={() => setStatsOpen((v) => !v)}
+                endIcon={statsOpen ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+                sx={{ py: 0.25, fontSize: 11.5, fontWeight: 800, textTransform: "none", color: "#334155" }}
+              >
+                {statsOpen ? "Collapse" : "Expand"}
+              </Button>
+            </Stack>
           </Stack>
 
-          <Box sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", sm: "1fr 1fr", lg: "repeat(4, 1fr)" }, gap: 1.5, mb: 2 }}>
-            <Paper elevation={0} sx={{ p: 1.5, borderRadius: 2, border: "1px solid #FED7AA", bgcolor: "#FFFBEB" }}>
-              <Typography sx={{ fontSize: 11, fontWeight: 800, color: "#9A3412", textTransform: "uppercase", letterSpacing: 0.5 }}>
-                Maximum Frequency
-              </Typography>
-              <Typography sx={{ fontSize: 22, fontWeight: 950, color: "#C2410C", my: 0.2 }}>
-                {stats.maxFrequency.toFixed(3)} <span style={{ fontSize: 13, fontWeight: 600 }}>Hz</span>
-              </Typography>
-              <Typography sx={{ fontSize: 11, color: "#78350F", fontWeight: 600 }}>
-                {formatIstDateTime(stats.maxTimestamp)}
-              </Typography>
-            </Paper>
+          <Collapse in={statsOpen}>
+            {(() => {
+              const orderedRows = stats.rows.length >= 5
+                ? [stats.rows[3], stats.rows[2], stats.rows[1], stats.rows[0], ...stats.rows.slice(4)]
+                : stats.rows;
+              const lowPct = Number(stats.rows[1].percent.toFixed(2));
+              const normalPct = Number(stats.rows[0].percent.toFixed(2));
+              const highPct = Number(stats.rows[4].percent.toFixed(2));
+              return (
+                <Box sx={{ mt: 1.25, display: "grid", gridTemplateColumns: { xs: "1fr", md: "1fr 220px" }, gap: 1.5, alignItems: "stretch" }}>
+                  <Stack spacing={1} sx={{ minWidth: 0 }}>
+                    <TableContainer sx={{ border: "1px solid #E2E8F0", borderRadius: 1.5, overflowX: "auto" }}>
+                      <Table size="small" sx={{ "& td, & th": { py: 0.45, px: 0.9, fontSize: 11, whiteSpace: "nowrap" } }}>
+                        <TableHead>
+                          <TableRow sx={{ bgcolor: "#F1F5F9" }}>
+                            <TableCell sx={{ fontWeight: 850, color: "#0F2F4F", position: "sticky", left: 0, bgcolor: "#F1F5F9", zIndex: 2 }}>
+                              Metric
+                            </TableCell>
+                            {orderedRows.map((row) => (
+                              <TableCell key={row.id} align="center" sx={{ fontWeight: 850, color: "#0F2F4F", bgcolor: row.id === stats.rows[0].id ? "#ECFDF5" : undefined }}>
+                                <Box sx={{ display: "inline-flex", alignItems: "center", gap: 0.5 }}>
+                                  <Box sx={{ width: 7, height: 7, borderRadius: "50%", bgcolor: row.color, flexShrink: 0 }} />
+                                  <span>{row.label.replace("Frequency ", "")}</span>
+                                </Box>
+                              </TableCell>
+                            ))}
+                          </TableRow>
+                        </TableHead>
+                        <TableBody>
+                          <TableRow>
+                            <TableCell sx={{ fontWeight: 800, color: "#334155", position: "sticky", left: 0, bgcolor: "#FFFFFF", zIndex: 1 }}>Category</TableCell>
+                            {orderedRows.map((row) => (
+                              <TableCell key={row.id} align="center" sx={{ bgcolor: row.id === stats.rows[0].id ? "#F0FDF4" : undefined }}>
+                                <Chip size="small" label={row.category.replace("Frequency ", "").replace("Normal ", "")} sx={{ fontSize: 10, fontWeight: 700, bgcolor: row.bg, color: row.color, height: 18 }} />
+                              </TableCell>
+                            ))}
+                          </TableRow>
+                          <TableRow sx={{ bgcolor: "#FAFCFF" }}>
+                            <TableCell sx={{ fontWeight: 800, color: "#334155", position: "sticky", left: 0, bgcolor: "#FAFCFF", zIndex: 1 }}>Time (min)</TableCell>
+                            {orderedRows.map((row) => (
+                              <TableCell key={row.id} align="center" sx={{ fontWeight: 800, color: "#0F172A", bgcolor: row.id === stats.rows[0].id ? "#F0FDF4" : undefined }}>
+                                {row.minutes.toFixed(1)}
+                              </TableCell>
+                            ))}
+                          </TableRow>
+                          <TableRow>
+                            <TableCell sx={{ fontWeight: 800, color: "#334155", position: "sticky", left: 0, bgcolor: "#FFFFFF", zIndex: 1 }}>% of Time</TableCell>
+                            {orderedRows.map((row) => (
+                              <TableCell key={row.id} align="center" sx={{ fontWeight: 900, color: row.color, bgcolor: row.id === stats.rows[0].id ? "#F0FDF4" : undefined }}>
+                                {row.percent.toFixed(2)}%
+                              </TableCell>
+                            ))}
+                          </TableRow>
+                          <TableRow sx={{ bgcolor: "#FAFCFF" }}>
+                            <TableCell sx={{ fontWeight: 800, color: "#334155", position: "sticky", left: 0, bgcolor: "#FAFCFF", zIndex: 1 }}>Samples</TableCell>
+                            {orderedRows.map((row) => (
+                              <TableCell key={row.id} align="center" sx={{ color: "#64748B", fontWeight: 600, bgcolor: row.id === stats.rows[0].id ? "#F0FDF4" : undefined }}>
+                                {row.count.toLocaleString()}
+                              </TableCell>
+                            ))}
+                          </TableRow>
+                        </TableBody>
+                      </Table>
+                    </TableContainer>
 
-            <Paper elevation={0} sx={{ p: 1.5, borderRadius: 2, border: "1px solid #FECACA", bgcolor: "#FEF2F2" }}>
-              <Typography sx={{ fontSize: 11, fontWeight: 800, color: "#991B1B", textTransform: "uppercase", letterSpacing: 0.5 }}>
-                Minimum Frequency
-              </Typography>
-              <Typography sx={{ fontSize: 22, fontWeight: 950, color: "#DC2626", my: 0.2 }}>
-                {stats.minFrequency.toFixed(3)} <span style={{ fontSize: 13, fontWeight: 600 }}>Hz</span>
-              </Typography>
-              <Typography sx={{ fontSize: 11, color: "#7F1D1D", fontWeight: 600 }}>
-                {formatIstDateTime(stats.minTimestamp)}
-              </Typography>
-            </Paper>
-
-            <Paper elevation={0} sx={{ p: 1.5, borderRadius: 2, border: "1px solid #A7F3D0", bgcolor: "#ECFDF5" }}>
-              <Typography sx={{ fontSize: 11, fontWeight: 800, color: "#065F46", textTransform: "uppercase", letterSpacing: 0.5 }}>
-                IEGC Band (49.90–50.05 Hz)
-              </Typography>
-              <Typography sx={{ fontSize: 22, fontWeight: 950, color: "#047857", my: 0.2 }}>
-                {stats.rows[0].percent.toFixed(2)} <span style={{ fontSize: 13, fontWeight: 600 }}>%</span>
-              </Typography>
-              <Typography sx={{ fontSize: 11, color: "#064E3B", fontWeight: 600 }}>
-                {stats.rows[0].minutes.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} min ({stats.rows[0].count.toLocaleString()} samples)
-              </Typography>
-            </Paper>
-
-            <Paper elevation={0} sx={{ p: 1.5, borderRadius: 2, border: "1px solid #BAE6FD", bgcolor: "#F0F9FF" }}>
-              <Typography sx={{ fontSize: 11, fontWeight: 800, color: "#0369A1", textTransform: "uppercase", letterSpacing: 0.5 }}>
-                Average Frequency
-              </Typography>
-              <Typography sx={{ fontSize: 22, fontWeight: 950, color: "#0284C7", my: 0.2 }}>
-                {stats.averageFrequency.toFixed(3)} <span style={{ fontSize: 13, fontWeight: 600 }}>Hz</span>
-              </Typography>
-              <Typography sx={{ fontSize: 11, color: "#0C4A6E", fontWeight: 600 }}>
-                Covered: {stats.totalMinutes.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} min ({(stats.totalMinutes / 60).toFixed(1)} hrs)
-              </Typography>
-            </Paper>
-          </Box>
-
-          <TableContainer sx={{ border: "1px solid #E2E8F0", borderRadius: 2, overflow: "hidden" }}>
-            <Table size="small">
-              <TableHead>
-                <TableRow sx={{ bgcolor: "#F1F5F9" }}>
-                  <TableCell sx={{ fontWeight: 850, color: "#0F2F4F", fontSize: 12 }}>Frequency Band / Condition</TableCell>
-                  <TableCell sx={{ fontWeight: 850, color: "#0F2F4F", fontSize: 12 }}>Category</TableCell>
-                  <TableCell align="right" sx={{ fontWeight: 850, color: "#0F2F4F", fontSize: 12 }}>Time (Minutes)</TableCell>
-                  <TableCell align="right" sx={{ fontWeight: 850, color: "#0F2F4F", fontSize: 12 }}>% of Time</TableCell>
-                  <TableCell sx={{ fontWeight: 850, color: "#0F2F4F", fontSize: 12, width: 140 }}>Distribution</TableCell>
-                  <TableCell align="right" sx={{ fontWeight: 850, color: "#0F2F4F", fontSize: 12 }}>Samples (30s)</TableCell>
-                </TableRow>
-              </TableHead>
-              <TableBody>
-                {stats.rows.map((row) => (
-                  <TableRow
-                    key={row.id}
-                    sx={{
-                      "&:nth-of-type(even)": { bgcolor: "#FAFCFF" },
-                      "&:hover": { bgcolor: "#F1F7F5" },
-                    }}
-                  >
-                    <TableCell sx={{ fontWeight: 800, color: "#1E293B", fontSize: 12 }}>
-                      <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
-                        <Box sx={{ width: 8, height: 8, borderRadius: "50%", bgcolor: row.color, flexShrink: 0 }} />
-                        <span>{row.label}</span>
-                      </Box>
-                    </TableCell>
-                    <TableCell sx={{ fontSize: 12 }}>
-                      <Chip
-                        size="small"
-                        label={row.category}
-                        sx={{
-                          fontSize: 11,
-                          fontWeight: 700,
-                          bgcolor: row.bg,
-                          color: row.color,
-                          height: 22,
+                    <Box sx={{ border: "1px solid #E2E8F0", borderRadius: 1.5, px: 1, py: 0.5, bgcolor: "#F8FAFC" }}>
+                      <ReactECharts
+                        style={{ width: "100%", height: 52 }}
+                        option={{
+                          animation: false,
+                          tooltip: { trigger: "axis", axisPointer: { type: "shadow" }, formatter: (items) => items.map((i) => `${i.marker} ${i.seriesName}: <b>${i.value}%</b>`).join("<br/>") },
+                          grid: { left: 4, right: 4, top: 6, bottom: 18 },
+                          xAxis: { type: "value", min: 0, max: 100, show: false },
+                          yAxis: { type: "category", data: ["100% Time"], show: false },
+                          legend: { bottom: 0, itemWidth: 10, itemHeight: 8, textStyle: { fontSize: 10, fontWeight: 700 } },
+                          series: [
+                            { name: `< 49.90 Hz (${lowPct}%)`, type: "bar", stack: "total", barWidth: 16, data: [lowPct], itemStyle: { color: "#DC2626", borderRadius: [4, 0, 0, 4] } },
+                            { name: `49.90–50.05 Hz (${normalPct}%)`, type: "bar", stack: "total", barWidth: 16, data: [normalPct], itemStyle: { color: "#059669" } },
+                            { name: `> 50.05 Hz (${highPct}%)`, type: "bar", stack: "total", barWidth: 16, data: [highPct], itemStyle: { color: "#D97706", borderRadius: [0, 4, 4, 0] } },
+                          ],
                         }}
                       />
-                    </TableCell>
-                    <TableCell align="right" sx={{ fontWeight: 800, fontSize: 12, color: "#0F172A" }}>
-                      {row.minutes.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} min
-                    </TableCell>
-                    <TableCell align="right" sx={{ fontWeight: 900, fontSize: 12, color: row.color }}>
-                      {row.percent.toFixed(2)}%
-                    </TableCell>
-                    <TableCell sx={{ py: 1 }}>
-                      <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
-                        <Box sx={{ flex: 1, height: 6, bgcolor: "#E2E8F0", borderRadius: 3, overflow: "hidden" }}>
-                          <Box
-                            sx={{
-                              width: `${Math.min(100, Math.max(0, row.percent))}%`,
-                              height: "100%",
-                              bgcolor: row.color,
-                              borderRadius: 3,
-                            }}
-                          />
-                        </Box>
-                      </Box>
-                    </TableCell>
-                    <TableCell align="right" sx={{ fontSize: 12, color: "#64748B", fontWeight: 600 }}>
-                      {row.count.toLocaleString()}
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </TableContainer>
+                    </Box>
+                  </Stack>
+
+                  <Box sx={{ border: "1px solid #E2E8F0", borderRadius: 1.5, p: 0.75, bgcolor: "#F8FAFC", display: "flex", alignItems: "center" }}>
+                    <ReactECharts
+                      style={{ width: "100%", height: 195 }}
+                      option={{
+                        animation: false,
+                        tooltip: { trigger: "item", formatter: "{b}: {c} min ({d}%)" },
+                        legend: { bottom: 0, itemWidth: 10, itemHeight: 8, textStyle: { fontSize: 10, fontWeight: 700 } },
+                        series: [{
+                          type: "pie",
+                          radius: ["44%", "70%"],
+                          center: ["50%", "42%"],
+                          label: { show: true, position: "center", formatter: `${stats.rows[0].percent.toFixed(1)}%\nIEGC`, fontSize: 11, fontWeight: 900, color: "#047857", lineHeight: 14 },
+                          data: [
+                            { name: "< 49.90 Hz", value: Number(stats.rows[1].minutes.toFixed(1)), itemStyle: { color: "#DC2626" } },
+                            { name: "49.90–50.05", value: Number(stats.rows[0].minutes.toFixed(1)), itemStyle: { color: "#059669" } },
+                            { name: "> 50.05 Hz", value: Number(stats.rows[4].minutes.toFixed(1)), itemStyle: { color: "#D97706" } },
+                          ],
+                        }],
+                      }}
+                    />
+                  </Box>
+                </Box>
+              );
+            })()}
+          </Collapse>
         </Paper>
       )}
       {selectionControls}
       {!!events.length && <>
         <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mt: 2, mb: 1 }} flexWrap="wrap" gap={1}>
           <Typography sx={{ fontWeight: 850, color: "#0F2F4F" }}>{events.length} selected event{events.length === 1 ? "" : "s"}</Typography>
-          <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap><Button size="small" variant="contained" disabled={locked || !visibleEvents.length || visibleEvents.some(event => !verified(event))} onClick={processSelected}>Process Selected Events</Button><Button size="small" disabled={locked || !visibleEvents.length || visibleEvents.some(event => !verified(event) || (event.db_status !== "existing" && !event.analysis_token && !automaticSource?.session_token))} onClick={() => consolidated(events.filter(event=>event.event_type===frequencyKind))}>Consolidated Report</Button><Button size="small" disabled={locked} onClick={() => { setEvents([]); setFinalized(false); setEditingId(null); setCandidate({ start_time: "", end_time: "" }); drag.current?.cancel(); }}>Clear all</Button><Button size="small" variant="outlined" disabled={locked || Boolean(editingId) || events.some(event => !verified(event))} onClick={() => { setFinalized(!finalized); toggleSelection(false); }}>{finalized ? "Edit periods" : "Finalize periods"}</Button></Stack>
+          <Button size="small" disabled={locked} onClick={() => { setEvents([]); setEventPlotData(null); setEditingId(null); setCandidate({ start_time: "", end_time: "" }); drag.current?.cancel(); }}>Clear all</Button>
         </Stack>
-        <TableContainer><Table size="small"><TableHead><TableRow>{["Event", "Start (IST)", "End (IST)", "Duration", "Min Hz", "DB Status", "Action"].map(label => <TableCell key={label} sx={{ bgcolor: "#F1F7F5", fontWeight: 850, whiteSpace: "nowrap" }}>{label}</TableCell>)}</TableRow></TableHead><TableBody>
-          {visibleEvents.map((event, index) => <TableRow key={event.id}><TableCell>Event {index + 1}{event.missing_readings > 0 && <Typography sx={{ fontSize: 10, color: "#B45309" }}>{event.missing_readings} invalid/missing samples</Typography>}</TableCell><TableCell sx={{ whiteSpace: "nowrap" }}>{displayTime(event.start_time)}</TableCell><TableCell sx={{ whiteSpace: "nowrap" }}>{displayTime(event.end_time)}</TableCell><TableCell sx={{ whiteSpace: "nowrap" }}>{duration(event.duration_seconds)}</TableCell><TableCell>{event.min_frequency.toFixed(3)}</TableCell><TableCell><Typography sx={{ fontSize: 12, color: event.db_status === "existing" ? "success.main" : "text.secondary" }}>{statusLabel(event)}</Typography>{event.db_match?.matches.map(match => <Typography key={match.event_id} sx={{ fontSize: 10 }}>{match.name || match.event_id}: {displayTime(match.coverage_start)} – {displayTime(match.coverage_end)}</Typography>)}</TableCell><TableCell><Button size="small" disabled={locked || !verified(event)} onClick={() => process(event)}>{processLabel(event)}</Button><Button size="small" disabled={finalized || locked} onClick={() => { setEditingId(event.id); setCandidate({ start_time: event.start_time, end_time: event.end_time }); }}>Edit</Button><IconButton size="small" aria-label={`Remove Event ${index + 1}`} disabled={finalized || locked} onClick={() => { setEvents(current => current.filter(item => item.id !== event.id)); if (editingId === event.id) { setEditingId(null); setCandidate({ start_time: "", end_time: "" }); } }}><Trash2 size={15} /></IconButton></TableCell></TableRow>)}
-        </TableBody></Table></TableContainer>
-        <LongPeriodAnalysis key={`${data.start_date}:${data.end_date}`} automatic preparationOnly preparationDates={{start:data.start_date,end:data.end_date}} onSourceReady={setAutomaticSource} onBusyChange={setPreparing} disabled={busy || runningId !== null} />
-        <Stack direction="row" spacing={1} sx={{my:1}}><Button variant="contained" disabled={locked || !visibleEvents.length || visibleEvents.some(event => !verified(event) || (!event.stored_event_id && !event.analysis_token && !automaticSource?.session_token))} onClick={() => saveEvents(visibleEvents)}>Save selected events to database</Button><Typography sx={{fontSize:12,color:'#64748B'}}>Each period is saved separately for later verification and report downloads.</Typography></Stack>
+        <TableContainer>
+          <Table size="small">
+            <TableHead>
+              <TableRow>
+                {["Event", "Start (IST)", "End (IST)", "Duration", frequencyKind === "high" ? "Max Hz" : "Min Hz", "Action"].map(label => (
+                  <TableCell key={label} sx={{ bgcolor: "#F1F7F5", fontWeight: 850, whiteSpace: "nowrap" }}>{label}</TableCell>
+                ))}
+              </TableRow>
+            </TableHead>
+            <TableBody>
+              {visibleEvents.map((event, index) => (
+                <TableRow key={event.id}>
+                  <TableCell>Event {index + 1}</TableCell>
+                  <TableCell sx={{ whiteSpace: "nowrap" }}>{displayTime(event.start_time)}</TableCell>
+                  <TableCell sx={{ whiteSpace: "nowrap" }}>{displayTime(event.end_time)}</TableCell>
+                  <TableCell sx={{ whiteSpace: "nowrap" }}>{duration(event.duration_seconds)}</TableCell>
+                  <TableCell>{(frequencyKind === "high" ? (event.max_frequency ?? event.min_frequency) : event.min_frequency).toFixed(3)}</TableCell>
+                  <TableCell>
+                    <Stack direction="row" spacing={0.5} alignItems="center">
+                      <Button
+                        size="small"
+                        variant="contained"
+                        disabled={locked}
+                        onClick={() => analyzeSelectedEvent(event)}
+                        sx={{ bgcolor: "#03624C", "&:hover": { bgcolor: "#024D3C" }, textTransform: "none", fontWeight: 800 }}
+                      >
+                        {runningId === event.id ? "Loading..." : "Plot Period"}
+                      </Button>
+                      <Button size="small" disabled={locked} onClick={() => { setEditingId(event.id); setCandidate({ start_time: event.start_time, end_time: event.end_time }); }}>Edit</Button>
+                      <IconButton size="small" aria-label={`Remove Event ${index + 1}`} disabled={locked} onClick={() => { setEvents(current => current.filter(item => item.id !== event.id)); if (editingId === event.id) { setEditingId(null); setCandidate({ start_time: "", end_time: "" }); } }}>
+                        <Trash2 size={15} />
+                      </IconButton>
+                    </Stack>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </TableContainer>
       </>}
-      {finalized && <Box sx={{ mt: 2, borderTop: "1px solid #DCE9E5", pt: 1.5 }}>
-        <Typography sx={{ fontWeight: 850, color: "#0F2F4F", mb: 1 }}>Event files & analysis</Typography>
-        <Typography sx={{ color: "#64748B", fontSize: 12, mb: 1 }}>Use the shared blanket workbook or fetched sources above, or attach a separate event workbook. Save the selected events to reopen reports later.</Typography>
-        {visibleEvents.map((event, index) => <Stack key={event.id} direction={{ xs: "column", md: "row" }} spacing={1} alignItems={{ md: "center" }} sx={{ py: 1, borderBottom: "1px solid #EDF2F7" }}>
-          <Typography sx={{ minWidth: 200, fontSize: 12, fontWeight: 800 }}>Event {index + 1} · {event.start_time.slice(11)}–{event.end_time.slice(11)}</Typography>
-          <TextField select size="small" label="Analysis type" value={event.event_type} onChange={e => updateEvent(event.id, { event_type: e.target.value, result: null, status: event.file_id ? "Ready" : "Selected" })} slotProps={{ select: { native: true } }} disabled={locked} sx={{ minWidth: 135 }}><option value="low">Low frequency</option><option value="high">High frequency</option></TextField>
-          {verified(event) && event.db_status !== "existing" && <Button component="label" size="small" variant="outlined" disabled={locked}>{event.file ? "Replace file" : "Upload file"}<input hidden type="file" accept=".xlsx,.xlsm" disabled={locked} onChange={e => { const file = e.target.files?.[0]; e.target.value = ""; upload(event, file); }} /></Button>}
-          <Typography sx={{ flex: 1, fontSize: 12, overflowWrap: "anywhere" }}>{event.stored_event_name || event.file?.name || automaticSource?.filename || "No data prepared"}</Typography>
-          <Chip size="small" label={event.status} color={event.status === "Complete" ? "success" : "default"} />
-          <Button size="small" variant="contained" disabled={locked || !verified(event) || (!event.file_id && !automaticSource?.session_token && event.db_status !== "existing")} onClick={() => process(event)}>{automaticSource?.session_token && event.db_status !== 'existing' ? 'Process fetched / blanket data' : processLabel(event)}</Button>
-          <Button size="small" variant="outlined" disabled={locked || !verified(event) || (event.db_status !== "existing" && !event.analysis_token && !automaticSource?.session_token)} onClick={() => consolidated([event])}>Threshold Analysis</Button>
-          {event.stored_event_id && <Button size="small" disabled={locked} onClick={() => analyze(event)}>View saved report</Button>}
-          {event.db_status === "partial" && <Box sx={{ maxWidth: 320 }}><Typography sx={{ fontSize: 11 }}>Missing: {event.db_match.missing.map(range => `${displayTime(range.start_time)} – ${displayTime(range.end_time)}`).join("; ")}. Gap-only completion is unavailable in the current upload flow; use a workbook covering this period.</Typography><Button size="small" disabled={locked} onClick={() => consolidated([{ ...event, analysis_token: null }])}>Process Available Data</Button></Box>}
-          {event.result && <Button size="small" disabled={locked} onClick={() => onViewResult(event)}>View result</Button>}
-          {event.analysis_error && <Typography color="warning.main" sx={{ fontSize: 11 }}>Consolidation unavailable: {event.analysis_error}</Typography>}
-          {event.error && <Typography color="error" sx={{ fontSize: 12 }}>{event.error}</Typography>}
-        </Stack>)}
-      </Box>}
+      {eventPlotError && <Alert severity="error" sx={{ mt: 1.5 }}>{eventPlotError}</Alert>}
+      <LongPeriodPlotsView data={eventPlotData} defaultEventType={frequencyKind} />
       <Dialog fullScreen open={expanded} onClose={() => setExpanded(false)}>
         <DialogTitle sx={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <Box>Frequency overview<Typography sx={{ color: "#64748B", fontSize: 12 }}>{data.start_date} to {data.end_date} · IST · LOW &lt; 49.90 Hz · HIGH &gt; 50.05 Hz</Typography></Box>

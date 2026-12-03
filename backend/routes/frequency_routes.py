@@ -1047,6 +1047,7 @@ async def update_plant_mapping(payload = Body(...)):
         set_doc = {
             "wbes_name":          row.get("wbes_name", ""),
             "mis_name":           row.get("mis_name", ""),
+            "curve_actual":       row.get("curve_actual", ""),
             "wbes_acronym":       row.get("wbes_acronym", ""),
             "scada_key":          normalize_scada_key_value(row.get("scada_key", "")),
             "scada_header":       row.get("scada_header", ""),
@@ -3563,6 +3564,60 @@ def generate_plot_base64(row_data: dict, start_time: datetime, end_time: datetim
     return img_b64
 
 
+@router.get("/curve-headers")
+async def get_all_curve_headers(date_str: str = None):
+    """Return all non-empty column headers from the Curve file 30SEC sheet for Plant Mapping."""
+    from datetime import date as dt_date, timedelta
+    from routes.psp_routes import (
+        get_psp_config_with_curve_defaults,
+        curve_file_name_for_date,
+        path_exists_with_timeout,
+    )
+    from openpyxl.utils import get_column_letter
+    try:
+        if not date_str:
+            date_str = (dt_date.today() - timedelta(days=1)).strftime("%Y-%m-%d")
+        dt_date.fromisoformat(date_str)
+        config = get_psp_config_with_curve_defaults()
+        curve_dir = str(config.get("curve_file_dir") or "").strip()
+        if not curve_dir:
+            return {"success": False, "headers": [], "message": "Curve file directory is not configured."}
+        file_name = curve_file_name_for_date(date_str)
+        file_path = os.path.join(curve_dir, file_name)
+        exists, path_error = path_exists_with_timeout(file_path)
+        if not exists:
+            return {"success": False, "headers": [], "message": f"Curve file not found: {file_name}"}
+        from python_calamine import load_workbook as load_calamine_workbook
+        wb = load_calamine_workbook(file_path)
+        sheet_name = "Raw" if "Raw" in wb.sheet_names else (config.get("curve_sheet_name") or "30SEC")
+        rows = wb.get_sheet_by_name(sheet_name).to_python()
+        wb.close()
+        headers = []
+        seen = set()
+        if sheet_name == "Raw" and rows:
+            for col_idx, cell_val in enumerate(rows[0]):
+                val = str(cell_val or "").strip()
+                if val and val.lower() != "gen date" and val not in seen:
+                    seen.add(val)
+                    headers.append({"column": get_column_letter(col_idx + 1), "header": val})
+        else:
+            max_cols = max((len(rows[r]) for r in (4, 5, 3, 2) if r < len(rows)), default=0)
+            for col_idx in range(max_cols):
+                val = ""
+                for row_idx in (5, 4, 3, 2):
+                    if row_idx < len(rows) and col_idx < len(rows[row_idx]):
+                        candidate = str(rows[row_idx][col_idx] or "").strip()
+                        if candidate and not candidate.isdigit() and candidate.upper() != "X":
+                            val = candidate
+                            break
+                if val and val not in seen:
+                    seen.add(val)
+                    headers.append({"column": get_column_letter(col_idx + 1), "header": val})
+        return {"success": True, "file": file_name, "sheet": sheet_name, "headers": headers}
+    except Exception as exc:
+        return {"success": False, "headers": [], "message": str(exc)}
+
+
 @router.get("/export-mapping")
 async def export_mapping():
     db = MongoService()
@@ -3573,7 +3628,7 @@ async def export_mapping():
     ws.title = "Mappings"
     
     headers = [
-        "plant_id", "plant_name", "STAGE_ID", "STAGE_NAME", "wbes_name", "mis_name",
+        "plant_id", "plant_name", "STAGE_ID", "STAGE_NAME", "wbes_name", "mis_name", "curve_actual",
         "wbes_acronym", "crms_utility_name", "scada_key", "scada_header", "scada_schedule_key",
         "scada_schedule_header", "scada_dc_key", "scada_dc_header",
         "schedule_source", "dc_source", "actual_source",

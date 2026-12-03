@@ -7,12 +7,14 @@ const time = value => value ? value.slice(11, 19) : "—";
 const head = { bgcolor: "#203B63", color: "white", fontWeight: 800, whiteSpace: "nowrap" };
 const dateCell = { position: "sticky", left: 0, width: 120, minWidth: 120, bgcolor: "white", zIndex: 2, whiteSpace: "nowrap" };
 const entityCell = { position: "sticky", left: 120, minWidth: 180, bgcolor: "white", zIndex: 2, borderRight: "1px solid #CBD5E1" };
-const baseMetrics = ["Period (IST)", "Min Hz", "At", "Duration (min)", "Freq min", "OD/UI min", "OD/UI %", "Avg OD/UI MW", "Max OD/UI MW", "Messages"];
+const getBaseMetrics = (isHigh) => ["Period (IST)", isHigh ? "Max Hz" : "Min Hz", "At", "Duration (min)", "Freq min", "OD/UI min", "OD/UI %", "Avg OD/UI MW", "Max OD/UI MW", "Messages"];
 const baseValues = (row, level) => row ? [row.selected_ranges?.map(([start, end]) => `${time(start)}–${time(end)}`).join(" / ") || `${time(row.period_start)}–${time(row.period_end)}`, frequencyValue(row.lowest_frequency), time(row.minimum_timestamp), row.selected_minutes,
   ...["frequency_minutes", "adverse_minutes", "adverse_pct"].map(key => row.thresholds[level][key]), overdrawalValue(row.thresholds[level].average_od_ui_mw), overdrawalValue(row.thresholds[level].maximum_od_ui_mw), row.thresholds[level].message_count] : Array(baseMetrics.length).fill(null);
 
 export default function FrequencyPeriodStatistics({ result, group }) {
-  const levels = result.event_type === "high" ? ["50.05"] : LEVELS;
+  const isHigh = result.event_type === "high";
+  const levels = isHigh ? ["50.05"] : LEVELS;
+  const baseMetrics = getBaseMetrics(isHigh);
   const [view, setView] = useState("compare");
   const [layout, setLayout] = useState("all");
   const [level, setLevel] = useState("all");
@@ -24,7 +26,7 @@ export default function FrequencyPeriodStatistics({ result, group }) {
   const cache = useRef(new Map());
   const basis = view === "monthly" ? "monthly" : view === "day" ? "day" : "event";
   const sign=result.event_type === "high" ? ">" : "<";
-  const metrics=level === "all" ? ["Period (IST)","Min Hz","At","Duration (min)",...levels.flatMap(item=>[`${sign}${item} Freq min (%)`,`${sign}${item} Adverse min (%)`,`${sign}${item} Avg / Max MW`]),"Messages"] : baseMetrics;
+  const metrics=level === "all" ? ["Period (IST)",isHigh ? "Max Hz" : "Min Hz","At","Duration (min)",...levels.flatMap(item=>[`${sign}${item} Freq min (%)`,`${sign}${item} Adverse min (%)`,`${sign}${item} Avg / Max MW`]),"Messages"] : baseMetrics;
   const values=(row,selectedLevel)=>selectedLevel !== "all" ? baseValues(row,selectedLevel) : row ? [row.selected_ranges?.map(([start,end])=>`${time(start)}?${time(end)}`).join(" / "),frequencyValue(row.lowest_frequency),time(row.minimum_timestamp),row.selected_minutes,...levels.flatMap(item=>{const value=row.thresholds[item];return [`${metricValue(value.frequency_minutes)} (${metricValue(row.selected_minutes ? value.frequency_minutes / row.selected_minutes *100 : null)}%)`,`${metricValue(value.adverse_minutes)} (${metricValue(value.adverse_pct)}%)`,`${overdrawalValue(value.average_od_ui_mw)} / ${overdrawalValue(value.maximum_od_ui_mw)}`]}),row.message_count] : Array(metrics.length).fill(null);
   useEffect(() => { setDayPage(0); setEntityPage(0); setData(null); cache.current.clear(); }, [result.result_token, group]);
   useEffect(() => {

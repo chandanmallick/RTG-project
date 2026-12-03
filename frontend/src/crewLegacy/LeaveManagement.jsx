@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import dayjs from "dayjs";
-import DatePicker from "react-multi-date-picker";
+import DatePickerImport from "react-multi-date-picker";
+const DatePicker = DatePickerImport?.default || DatePickerImport;
 import {
   Alert,
   Autocomplete,

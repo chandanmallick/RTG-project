@@ -1637,9 +1637,10 @@ def recalculate_sequential_pointers(month: str = None) -> Dict[str, Any]:
     """
     Recomputes and syncs nextSicIndex and nextShiftEngineerIndex in both
     replacement_roster_config_collection and system_settings_collection using
-    strict BACKLOG-FIRST A-Z leveling: always points to the first eligible
-    candidate from index 0 at the minimum duty count in the month (respecting
-    denial cooldown), so omitted/backlog candidates are always cleared first.
+    continuous rotational cycle leveling across all months (not monthly reset):
+    the entire cycle (all eligible candidates at the minimum cumulative duty
+    count, respecting denial cooldown) must complete before rotating to the
+    next cycle, advancing rotationally from the current pointer.
     """
     from crew_legacy.database.database_mongo import system_settings_collection
 
@@ -1648,17 +1649,14 @@ def recalculate_sequential_pointers(month: str = None) -> Dict[str, Any]:
     sic_pool = [x for x in (config.get("sicPool") or []) if x.get("isActive", True)]
     se_pool = [x for x in (config.get("shiftEngineerPool") or []) if x.get("isActive", True)]
 
-    if not month:
-        month = datetime.now(KOLKATA_TZ).strftime("%Y-%m")
-
     sic_ids = [clean_id(x.get("employeeId")) for x in sic_pool]
     se_ids = [clean_id(x.get("employeeId")) for x in se_pool]
 
-    # Active replacement duties in the month
-    daily_reps = list(employee_daily_collection.find({
-        "date": {"$regex": f"^{month}"},
-        "replacementDuty": True,
-    }))
+    # Continuous cycle: count all active replacement duties (only filter by month if explicitly requested)
+    query: Dict[str, Any] = {"replacementDuty": True}
+    if month:
+        query["date"] = {"$regex": f"^{month}"}
+    daily_reps = list(employee_daily_collection.find(query))
 
     duty_count_map = {}
     for doc in daily_reps:
@@ -1678,36 +1676,25 @@ def recalculate_sequential_pointers(month: str = None) -> Dict[str, Any]:
             pass
         return False
 
-    # Backlog-first A-Z: always find the first candidate from index 0 with minimum duties (not in cooldown)
-    next_sic_idx = 0
-    if sic_pool:
-        min_sic = min(duty_count_map.get(eid, 0) for eid in sic_ids)
-        found = None
-        for idx, eid in enumerate(sic_ids):
-            if duty_count_map.get(eid, 0) == min_sic and not _is_in_cooldown(eid, "SIC"):
-                found = idx
-                break
-        if found is None:
-            for idx, eid in enumerate(sic_ids):
-                if duty_count_map.get(eid, 0) == min_sic:
-                    found = idx
-                    break
-        next_sic_idx = found if found is not None else 0
+    # Continuous rotational cycle: from current pointer, pick next candidate at minimum cycle duties (not in cooldown)
+    def _pick_rotational_min(pool_ids: List[str], current_ptr: int, pool_type: str) -> int:
+        if not pool_ids:
+            return 0
+        n = len(pool_ids)
+        start = int(current_ptr or 0) % n
+        min_cnt = min(duty_count_map.get(eid, 0) for eid in pool_ids)
+        for offset in range(n):
+            idx = (start + offset) % n
+            if duty_count_map.get(pool_ids[idx], 0) == min_cnt and not _is_in_cooldown(pool_ids[idx], pool_type):
+                return idx
+        for offset in range(n):
+            idx = (start + offset) % n
+            if duty_count_map.get(pool_ids[idx], 0) == min_cnt:
+                return idx
+        return start
 
-    next_se_idx = 0
-    if se_pool:
-        min_se = min(duty_count_map.get(eid, 0) for eid in se_ids)
-        found = None
-        for idx, eid in enumerate(se_ids):
-            if duty_count_map.get(eid, 0) == min_se and not _is_in_cooldown(eid, "Shift Engineer"):
-                found = idx
-                break
-        if found is None:
-            for idx, eid in enumerate(se_ids):
-                if duty_count_map.get(eid, 0) == min_se:
-                    found = idx
-                    break
-        next_se_idx = found if found is not None else 0
+    next_sic_idx = _pick_rotational_min(sic_ids, config.get("nextSicIndex", 0), "SIC")
+    next_se_idx = _pick_rotational_min(se_ids, config.get("nextShiftEngineerIndex", 0), "Shift Engineer")
 
     now_utc = datetime.utcnow()
     replacement_roster_config_collection.update_one(

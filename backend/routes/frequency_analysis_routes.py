@@ -614,3 +614,96 @@ def export_result(payload,user):
 @router.post('/export')
 async def export(payload:ResultPayload,user=Depends(get_authenticated_user)):
     return await checked(export_result,payload,user)
+
+
+class LongPeriodPlotPayload(BaseModel):
+    start_date: str
+    end_date: str
+    start_time: Optional[str] = None
+    end_time: Optional[str] = None
+
+
+@router.post('/long-period-plot')
+async def long_period_plot(payload: LongPeriodPlotPayload, user=Depends(get_authenticated_user)):
+    from services.long_period_frequency_service import compute_long_period_plots
+    try:
+        return await compute_long_period_plots(
+            payload.start_date,
+            payload.end_date,
+            payload.start_time,
+            payload.end_time,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(500, f"Long period frequency analysis failed: {exc}") from exc
+
+
+class LongPeriodExportPayload(BaseModel):
+    format: str = "excel"
+    event_type: str = "low"
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    start_time: Optional[str] = None
+    end_time: Optional[str] = None
+    data: Optional[Dict[str, Any]] = None
+
+
+@router.post('/long-period-export')
+async def long_period_export(payload: LongPeriodExportPayload, user=Depends(get_authenticated_user)):
+    import asyncio
+    import io
+    from services.long_period_export_service import (
+        build_long_period_excel,
+        build_long_period_html,
+        build_long_period_pdf,
+        build_long_period_word,
+    )
+    from services.long_period_frequency_service import compute_long_period_plots
+
+    plot_data = payload.data
+    if not plot_data:
+        if not payload.start_date or not payload.end_date:
+            raise HTTPException(400, "Provide plot data or start_date and end_date.")
+        plot_data = await compute_long_period_plots(
+            payload.start_date,
+            payload.end_date,
+            payload.start_time,
+            payload.end_time,
+        )
+
+    fmt = (payload.format or "excel").strip().lower()
+    ev = "high" if (payload.event_type or "").lower() == "high" else "low"
+    stamp = f"{plot_data.get('start_date', 'report')}_{plot_data.get('end_date', '')}".strip("_")
+
+    if fmt in {"excel", "xlsx"}:
+        content = await asyncio.to_thread(build_long_period_excel, plot_data, ev)
+        return StreamingResponse(
+            io.BytesIO(content),
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f'attachment; filename="Frequency_Analysis_{stamp}.xlsx"'},
+        )
+    if fmt == "html":
+        content = build_long_period_html(plot_data, ev)
+        return StreamingResponse(
+            io.BytesIO(content.encode("utf-8")),
+            media_type="text/html; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="Frequency_Analysis_{stamp}.html"'},
+        )
+    if fmt in {"word", "docx"}:
+        content = await asyncio.to_thread(build_long_period_word, plot_data, ev)
+        return StreamingResponse(
+            io.BytesIO(content),
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            headers={"Content-Disposition": f'attachment; filename="Frequency_Analysis_{stamp}.docx"'},
+        )
+    if fmt == "pdf":
+        content = await asyncio.to_thread(build_long_period_pdf, plot_data, ev)
+        return StreamingResponse(
+            io.BytesIO(content),
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'attachment; filename="Frequency_Analysis_{stamp}.pdf"'},
+        )
+    raise HTTPException(400, f"Unsupported export format: {payload.format}")

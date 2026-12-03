@@ -1124,6 +1124,8 @@ const API = {
   },
   createFrequencyAnalysisSession: async (fileId) => (await axios.post(`${BASE_URL}/frequency/analysis/from-temp`, { file_id: fileId })).data,
   runFrequencyAnalysis: async (payload) => (await axios.post(`${BASE_URL}/frequency/analysis/run`, payload)).data,
+  runLongPeriodPlot: async (payload) => (await axios.post(`${BASE_URL}/frequency/analysis/long-period-plot`, payload)).data,
+  exportLongPeriodPlot: async (payload) => (await axios.post(`${BASE_URL}/frequency/analysis/long-period-export`, payload, { responseType: "blob" })).data,
   consolidateFrequencyAnalysis: async (sources, event_type = "low") => (await axios.post(`${BASE_URL}/frequency/analysis/consolidate`, { sources, event_type })).data,
   fetchFrequencySources: async (payload) => (await axios.post(`${BASE_URL}/frequency/analysis/fetch-sources`, payload)).data,
   savePreparedFrequencyEvents: async (payload) => (await axios.post(`${BASE_URL}/frequency/analysis/save-periods`, payload)).data,

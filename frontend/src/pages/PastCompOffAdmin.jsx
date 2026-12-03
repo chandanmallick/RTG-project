@@ -177,64 +177,84 @@ export default function PastCompOffAdmin({ embedded = false } = {}) {
     }
   };
 
-  const content = (
+  const content = (
     <>
-      <Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" alignItems={{ md: "center" }} gap={2}>
-        <Box>
-          <Typography sx={{ fontSize: 12, fontWeight: 900, color: "#17876D", letterSpacing: ".12em", textTransform: "uppercase" }}>Admin Module</Typography>
-          <Typography variant="h4" sx={{ fontWeight: 900, color: "#0F172A", letterSpacing: "-.035em", mt: .5 }}>Past C-OFF Administration</Typography>
-          <Typography sx={{ color: "#64748B", mt: .5 }}>Credit old holiday duties to active shift-group employees. Only dates before today are accepted.</Typography>
-        </Box>
-        <Stack direction="row" spacing={1} flexWrap="wrap">
-          <Button onClick={syncHolidays} disabled={syncingHolidays || loading} startIcon={<CalendarPlus size={17} />} variant="contained" sx={{ borderRadius: 3, textTransform: "none", fontWeight: 900, background: "#03624C", "&:hover": { background: "#024E3C" } }}>{syncingHolidays ? "Syncing..." : "Sync Holiday C-OFFs"}</Button>
-          <Button onClick={() => load(historyScope)} disabled={loading} startIcon={<RefreshCw size={17} />} variant="outlined" sx={{ borderRadius: 3, textTransform: "none", fontWeight: 900 }}>Refresh</Button>
-        </Stack>
-      </Stack>
-
-      {message && <Alert severity={message.severity} onClose={() => setMessage(null)}>{message.text}</Alert>}
-      {loading ? <Box sx={{ minHeight: 420, display: "grid", placeItems: "center" }}><CircularProgress sx={{ color: "#03624C" }} /></Box> : <>
+      {message && <Alert severity={message.severity} onClose={() => setMessage(null)} sx={{ py: 0.5 }}>{message.text}</Alert>}
+      {loading ? <Box sx={{ minHeight: 280, display: "grid", placeItems: "center" }}><CircularProgress size={28} sx={{ color: "#03624C" }} /></Box> : <>
         <GlassCard hover={false} padding={0} sx={{ overflow: "hidden" }}>
-          <Box sx={{ p: 2.5, borderBottom: "1px solid #E2E8F0", background: "#FFFDF5" }}>
-            <Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" alignItems={{ md: "center" }} gap={1.5}>
-              <Box><Stack direction="row" spacing={1} alignItems="center"><CalendarPlus size={20} color="#B45309" /><Typography sx={{ fontWeight: 900, fontSize: 18 }}>Single / common-date credit</Typography></Stack><Typography sx={{ color: "#64748B", fontSize: 13, mt: .5 }}>Use this when one or more employees earned C-OFF on the same past date.</Typography></Box>
-              <Chip label="Administrator only" size="small" sx={{ color: "#92400E", background: "#FEF3C7", fontWeight: 900 }} />
+          <Box sx={{ px: 1.75, py: 1, borderBottom: "1px solid #E2E8F0", background: "#FFFDF5" }}>
+            <Stack direction={{ xs: "column", lg: "row" }} justifyContent="space-between" alignItems={{ lg: "center" }} gap={1}>
+              <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
+                <CalendarPlus size={16} color="#B45309" />
+                <Typography sx={{ fontWeight: 950, fontSize: 15, color: "#0F172A" }}>Past C-OFF Administration</Typography>
+                <Chip label="Admin only" size="small" sx={{ height: 20, fontSize: 11, color: "#92400E", background: "#FEF3C7", fontWeight: 850 }} />
+                <Typography sx={{ color: "#64748B", fontSize: 11.5, display: { xs: "none", xl: "inline" } }}>
+                  Credit old holiday duties (past dates only)
+                </Typography>
+              </Stack>
+              <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap">
+                <Button size="small" onClick={syncHolidays} disabled={syncingHolidays || loading} startIcon={<CalendarPlus size={14} />} variant="contained" sx={{ borderRadius: 2, textTransform: "none", fontWeight: 850, py: 0.35, background: "#03624C", "&:hover": { background: "#024E3C" } }}>{syncingHolidays ? "Syncing..." : "Sync Holiday C-OFFs"}</Button>
+                <Button size="small" onClick={() => load(historyScope)} disabled={loading} startIcon={<RefreshCw size={14} />} variant="outlined" sx={{ borderRadius: 2, textTransform: "none", fontWeight: 850, py: 0.35 }}>Refresh</Button>
+                <Button size="small" variant="outlined" startIcon={<Download size={14} />} onClick={downloadTemplate} sx={{ borderRadius: 2, textTransform: "none", fontWeight: 800, py: 0.35 }}>Template</Button>
+                <input ref={fileRef} hidden type="file" accept=".xlsx,.xlsm" onChange={importExcel} />
+                <Button size="small" variant="contained" startIcon={<Upload size={14} />} onClick={() => fileRef.current?.click()} disabled={importing} sx={{ borderRadius: 2, textTransform: "none", fontWeight: 800, py: 0.35, background: "#03624C", "&:hover": { background: "#024E3C" } }}>{importing ? "Importing…" : "Upload Excel"}</Button>
+              </Stack>
             </Stack>
           </Box>
-          <Box sx={{ p: 2.5 }}>
-            <Grid container spacing={2} alignItems="flex-start">
-              <Grid item xs={12} lg={5}><Autocomplete multiple disableCloseOnSelect options={shiftEmployees} value={selected} onChange={(_, value) => setSelected(value)} getOptionLabel={(option) => `${option.name || option.employeeId} (${option.employeeId}) · ${option.groupName}`} isOptionEqualToValue={(option, value) => option.employeeId === value.employeeId} renderInput={(params) => <TextField {...params} label="Shift employee(s)" placeholder="Select one or more persons" />} /><Button size="small" onClick={() => setSelected(shiftEmployees)} disabled={!shiftEmployees.length || selected.length === shiftEmployees.length} sx={{ mt: .5, textTransform: "none", fontWeight: 850 }}>Select all active shift employees</Button></Grid>
-              <Grid item xs={12} sm={5} lg={2}><TextField fullWidth type="date" label="Earned date" value={earnedDate} onChange={(event) => setEarnedDate(event.target.value)} InputLabelProps={{ shrink: true }} inputProps={{ max: yesterday() }} helperText={expiryDate ? `Expires ${expiryDate}` : "Past date only"} /></Grid>
-              <Grid item xs={12} sm={7} lg={3}><TextField fullWidth label="Reason / holiday" value={reason} onChange={(event) => setReason(event.target.value)} inputProps={{ maxLength: 300 }} helperText="Stored in the C-OFF audit record" /></Grid>
-              <Grid item xs={12} lg={2}><Button fullWidth variant="contained" startIcon={<CalendarPlus size={17} />} onClick={save} disabled={saving || !selected.length || !earnedDate || !reason.trim()} sx={{ minHeight: 56, borderRadius: 2.5, textTransform: "none", fontWeight: 900, background: "#B45309", "&:hover": { background: "#92400E" } }}>{saving ? "Adding…" : `Add C-OFF (${selected.length})`}</Button></Grid>
-            </Grid>
+          <Box sx={{ p: 1.5 }}>
+            <Box
+              sx={{
+                display: "grid",
+                gridTemplateColumns: { xs: "1fr", md: "minmax(320px, 2.4fr) 155px minmax(200px, 1.5fr) auto" },
+                gap: 1.25,
+                alignItems: "center",
+              }}
+            >
+              <Autocomplete
+                multiple
+                fullWidth
+                size="small"
+                limitTags={2}
+                disableCloseOnSelect
+                options={shiftEmployees}
+                value={selected}
+                onChange={(_, value) => setSelected(value)}
+                getOptionLabel={(option) => `${option.name || option.employeeId} (${option.employeeId}) · ${option.groupName}`}
+                isOptionEqualToValue={(option, value) => option.employeeId === value.employeeId}
+                renderInput={(params) => <TextField {...params} fullWidth size="small" label="Shift employee(s)" placeholder="Select person(s)" />}
+              />
+              <TextField fullWidth size="small" type="date" label="Earned date" value={earnedDate} onChange={(event) => setEarnedDate(event.target.value)} InputLabelProps={{ shrink: true }} inputProps={{ max: yesterday() }} title={expiryDate ? `Expires ${expiryDate}` : "Past date only"} />
+              <TextField fullWidth size="small" label="Reason / holiday" value={reason} onChange={(event) => setReason(event.target.value)} inputProps={{ maxLength: 300 }} />
+              <Button size="small" variant="contained" startIcon={<CalendarPlus size={15} />} onClick={save} disabled={saving || !selected.length || !earnedDate || !reason.trim()} sx={{ height: 40, px: 2, borderRadius: 2, textTransform: "none", fontWeight: 900, whiteSpace: "nowrap", background: "#B45309", "&:hover": { background: "#92400E" } }}>{saving ? "Adding…" : `Add (${selected.length})`}</Button>
+            </Box>
+            <Stack direction="row" spacing={1.5} alignItems="center" sx={{ mt: 0.5 }}>
+              <Button size="small" onClick={() => setSelected(shiftEmployees)} disabled={!shiftEmployees.length || selected.length === shiftEmployees.length} sx={{ p: 0, minWidth: 0, textTransform: "none", fontSize: 11.5, fontWeight: 800 }}>Select all active shift employees</Button>
+              {expiryDate && <Typography sx={{ fontSize: 11, color: "#64748B" }}>Expires {expiryDate}</Typography>}
+            </Stack>
+            {importResult && (importResult.skipped?.length > 0 || importResult.errors?.length > 0) && <Paper variant="outlined" sx={{ mt: 1.25, p: 1.25, borderRadius: 2, maxHeight: 160, overflow: "auto" }}><Typography sx={{ fontWeight: 900, fontSize: 12.5, mb: .5 }}>Rows requiring review</Typography>{[...(importResult.errors || []), ...(importResult.skipped || [])].map((item, index) => <Typography key={`${item.row}-${index}`} sx={{ fontSize: 12, color: "#9A3412" }}>Row {item.row}: {item.employeeId ? `${item.employeeId} — ` : ""}{item.reason}</Typography>)}</Paper>}
           </Box>
         </GlassCard>
 
-        <GlassCard hover={false} padding={2.5}>
-          <Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" alignItems={{ md: "center" }} gap={2}>
-            <Box><Stack direction="row" spacing={1} alignItems="center"><FileSpreadsheet size={20} color="#03624C" /><Typography sx={{ fontWeight: 900, fontSize: 18 }}>Excel bulk credit</Typography></Stack><Typography sx={{ color: "#64748B", fontSize: 13, mt: .5 }}>Columns: Employee No, Earned Date, Reason / Holiday. One employee-date credit per row.</Typography></Box>
-            <Stack direction="row" spacing={1}><Button variant="outlined" startIcon={<Download size={16} />} onClick={downloadTemplate} sx={{ textTransform: "none", fontWeight: 900 }}>Download template</Button><input ref={fileRef} hidden type="file" accept=".xlsx,.xlsm" onChange={importExcel} /><Button variant="contained" startIcon={<Upload size={16} />} onClick={() => fileRef.current?.click()} disabled={importing} sx={{ textTransform: "none", fontWeight: 900, background: "#03624C" }}>{importing ? "Importing…" : "Upload Excel"}</Button></Stack>
-          </Stack>
-          {importResult && (importResult.skipped?.length > 0 || importResult.errors?.length > 0) && <Paper variant="outlined" sx={{ mt: 2, p: 1.5, borderRadius: 2, maxHeight: 220, overflow: "auto" }}><Typography sx={{ fontWeight: 900, mb: .75 }}>Rows requiring review</Typography>{[...(importResult.errors || []), ...(importResult.skipped || [])].map((item, index) => <Typography key={`${item.row}-${index}`} sx={{ fontSize: 12.5, color: "#9A3412" }}>Row {item.row}: {item.employeeId ? `${item.employeeId} — ` : ""}{item.reason}</Typography>)}</Paper>}
-        </GlassCard>
-
         <GlassCard hover={false} padding={0} sx={{ overflow: "hidden" }}>
-          <Box sx={{ px: 2.5, py: 2, borderBottom: "1px solid #E2E8F0" }}>
-            <Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" alignItems={{ md: "center" }} gap={1}>
-              <Box><Typography sx={{ fontWeight: 900, fontSize: 18 }}>{historyScope === "all" ? "All C-OFF history" : "Manual credit history"}</Typography><Typography sx={{ color: "#64748B", fontSize: 12.5 }}>{historyScope === "all" ? "Every roster, replacement and administrator-generated C-OFF credit." : "Administrator-entered credits only."}</Typography></Box>
+          <Box sx={{ px: 1.75, py: 1.25, borderBottom: "1px solid #E2E8F0" }}>
+            <Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" alignItems={{ md: "center" }} gap={0.75}>
+              <Stack direction="row" spacing={1} alignItems="center">
+                <Typography sx={{ fontWeight: 900, fontSize: 15 }}>{historyScope === "all" ? "All C-OFF history" : "Manual credit history"}</Typography>
+                <Typography sx={{ color: "#64748B", fontSize: 11.5 }}>({visibleHistory.length} of {history.length} shown)</Typography>
+              </Stack>
               <FormControlLabel
-                control={<Switch checked={historyScope === "all"} color="success" onChange={async (event) => { const scope = event.target.checked ? "all" : "manual"; setHistoryScope(scope); setLoading(true); try { setHistory(await crewApi.manualCompOffs(scope)); } catch (error) { setMessage({ severity: "error", text: error.response?.data?.detail || "C-OFF history could not be loaded." }); } finally { setLoading(false); } }} />}
-                label={<Typography sx={{ fontWeight: 900 }}>Show all generated C-OFF</Typography>}
+                sx={{ m: 0 }}
+                control={<Switch size="small" checked={historyScope === "all"} color="success" onChange={async (event) => { const scope = event.target.checked ? "all" : "manual"; setHistoryScope(scope); setLoading(true); try { setHistory(await crewApi.manualCompOffs(scope)); } catch (error) { setMessage({ severity: "error", text: error.response?.data?.detail || "C-OFF history could not be loaded." }); } finally { setLoading(false); } }} />}
+                label={<Typography sx={{ fontWeight: 850, fontSize: 12.5 }}>Show all generated C-OFF</Typography>}
               />
             </Stack>
-            <Grid container spacing={1.25} mt={1}>
+            <Grid container spacing={1} mt={0.5}>
               <Grid item xs={12} md={4}><TextField fullWidth size="small" label="Employee / number / reason" value={historySearch} onChange={(event) => setHistorySearch(event.target.value)} /></Grid>
               <Grid item xs={6} md={2}><TextField select fullWidth size="small" label="Group" value={historyGroup} onChange={(event) => setHistoryGroup(event.target.value)}><MenuItem value="all">All groups</MenuItem>{historyGroups.map((group) => <MenuItem key={group} value={group}>{group}</MenuItem>)}</TextField></Grid>
               <Grid item xs={6} md={2}><TextField select fullWidth size="small" label="Status" value={historyStatus} onChange={(event) => setHistoryStatus(event.target.value)}><MenuItem value="all">All statuses</MenuItem>{["Available", "Reserved", "Used", "Expired"].map((status) => <MenuItem key={status} value={status}>{status}</MenuItem>)}</TextField></Grid>
               <Grid item xs={6} md={2}><TextField fullWidth size="small" type="date" label="Earned from" value={historyFrom} onChange={(event) => setHistoryFrom(event.target.value)} InputLabelProps={{ shrink: true }} /></Grid>
               <Grid item xs={6} md={2}><TextField fullWidth size="small" type="date" label="Earned to" value={historyTo} onChange={(event) => setHistoryTo(event.target.value)} InputLabelProps={{ shrink: true }} /></Grid>
             </Grid>
-            <Typography sx={{ color: "#64748B", fontSize: 11.5, mt: 1 }}>{visibleHistory.length} of {history.length} credit(s) shown</Typography>
           </Box>
           <Box sx={{ overflowX: "auto", maxHeight: 520 }}>
             <Table size="small" stickyHeader>
@@ -247,11 +267,11 @@ export default function PastCompOffAdmin({ embedded = false } = {}) {
           </Box>
         </GlassCard>
       </>}
-    </>
-  );
-
-  if (embedded) {
-    return <Stack spacing={2.5}>{content}</Stack>;
-  }
-  return <AppShell>{content}</AppShell>;
+    </>
+  );
+
+  if (embedded) {
+    return <Stack spacing={1.5}>{content}</Stack>;
+  }
+  return <AppShell>{content}</AppShell>;
 }

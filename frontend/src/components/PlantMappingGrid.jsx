@@ -13,6 +13,9 @@
 
 import { useState, useCallback, useRef, useMemo, useEffect } from "react";
 import { Search, Save, RotateCcw, GripVertical, Download } from "lucide-react";
+import axios from "axios";
+
+const API_BASE = import.meta.env.VITE_API_BASE_URL || "/api";
 
 /* ── Column definitions ─────────────────────────────────── */
 const READ_COLS = [
@@ -27,6 +30,7 @@ const READ_COLS = [
 
 const EDIT_COLS = [
   { key: "mis_name",           label: "MIS Name",        w: 170, type: "text" },
+  { key: "curve_actual",       label: "Curve Actual",    w: 175, type: "text", listId: "curve-actual-headers" },
   { key: "wbes_name",          label: "WBES Name",       w: 150, type: "text" },
   { key: "crms_utility_name",  label: "CRMS Utility",    w: 130, type: "text" },
   { key: "rtg_plant_id",       label: "RTG Plant ID",    w: 120, type: "text" },
@@ -133,6 +137,21 @@ export default function PlantMappingGrid({
   const [editCell, setEditCell] = useState(null); // { rowIdx, key }
   const [dragIdx, setDragIdx] = useState(null);
   const [overIdx, setOverIdx] = useState(null);
+  const [curveHeaders, setCurveHeaders] = useState([]);
+
+  useEffect(() => {
+    const token = localStorage.getItem("portalToken") || "";
+    axios
+      .get(`${API_BASE}/frequency/curve-headers`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      })
+      .then((res) => {
+        if (res.data?.success && Array.isArray(res.data.headers)) {
+          setCurveHeaders(res.data.headers);
+        }
+      })
+      .catch(() => {});
+  }, []);
   const inputRef = useRef(null);
 
   /* Sync incoming data → local rows with stable id */
@@ -577,6 +596,7 @@ export default function PlantMappingGrid({
                         {isEditing ? (
                           <input
                             ref={inputRef}
+                            list={c.listId || undefined}
                             value={row[c.key] ?? ""}
                             onChange={(e) => change(row._id, c.key, e.target.value)}
                             onBlur={() => setEditCell(null)}
@@ -618,6 +638,13 @@ export default function PlantMappingGrid({
           </tbody>
         </table>
       </div>
+      <datalist id="curve-actual-headers">
+        {curveHeaders.map((item) => (
+          <option key={`${item.column}-${item.header}`} value={item.header}>
+            {`${item.column}: ${item.header}`}
+          </option>
+        ))}
+      </datalist>
     </div>
   );
 }

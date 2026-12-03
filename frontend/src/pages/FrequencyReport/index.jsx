@@ -3321,7 +3321,7 @@ export default function FrequencyReport() {
       <Dialog fullScreen open={Boolean(consolidatedAnalysis)} onClose={() => setConsolidatedAnalysis(null)}><DialogTitle>Consolidated Event Analysis<IconButton sx={{ float: "right" }} onClick={() => setConsolidatedAnalysis(null)}>?</IconButton></DialogTitle><DialogContent><FrequencyAnalysisResults result={consolidatedAnalysis} saveBlob={saveBlobToFile} onHtmlReport={viewConsolidatedHtml} /></DialogContent></Dialog>
       <div style={{ display: analysisMode === "automatic" ? "block" : "none" }}>
       <FrequencyPreAnalysis onEventsSaved={loadAvailableDates} onConsolidate={consolidateSelectedEvents} storedEvents={availableEvents} busy={dataLoading || mapLoading} onAnalyze={analyzeSelectedPeriod} onViewResult={viewSelectedPeriodResult} />
-      <SavedEventReports onLoadGraphs={async id => API.exportSavedFrequencyReport({ event_ids: [id], operation_report: true, format: 'html', operation_sections: ['summary', 'annexure_states', 'annexure_generators'] })} onRenderGraphs={(frame, source, selection) => {
+      {false && (<SavedEventReports onLoadGraphs={async id => API.exportSavedFrequencyReport({ event_ids: [id], operation_report: true, format: 'html', operation_sections: ['summary', 'annexure_states', 'annexure_generators'] })} onRenderGraphs={(frame, source, selection) => {
         frame.contentDocument?.querySelectorAll('.chart').forEach(node => echarts.getInstanceByDom(node)?.dispose());
         const frequencyRow = source.rows.find(row => row.is_frequency) || source.rows.find(row => row.series?.frequency?.length);
         const context = { ...source.context, frequencyRow, chartKinds: selection.kinds, hideHeading: true };
@@ -3352,7 +3352,7 @@ export default function FrequencyReport() {
         if (preview) preview.opener = null;
         else await saveBlobToFile(blob, `${String(context.title).replace(/[<>:"/\\|?*]/g, "_")}.html`);
         setTimeout(() => URL.revokeObjectURL(url), 60000);
-      }} />
+      }} />)}
 
       </div>
       <div style={{ display: analysisMode === "event" ? "block" : "none" }}>

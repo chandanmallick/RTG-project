@@ -77,7 +77,7 @@ export default function ReplacementRosterPanel({ onRefreshReplacements }) {
   const [matrixData, setMatrixData] = useState([]);
   const [rejections, setRejections] = useState([]);
   const [longLeaves, setLongLeaves] = useState([]);
-  const [selectedMonth, setSelectedMonth] = useState(dayjs().format("YYYY-MM"));
+  const [selectedMonth, setSelectedMonth] = useState("");
   const [activeTab, setActiveTab] = useState(0); // 0: Matrix, 1: SIC Pool, 2: Shift Engineer Pool, 3: Long Duration Policy
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedPoolFilter, setSelectedPoolFilter] = useState("ALL");
@@ -506,379 +506,125 @@ export default function ReplacementRosterPanel({ onRefreshReplacements }) {
         </Alert>
       )}
 
-      {/* Top Banner & Control Deck */}
+      {/* Compact Control & Summary Bar (No big tiles) */}
       <Paper
         elevation={0}
         sx={{
-          p: 2.5,
-          mb: 3,
-          borderRadius: 3,
-          background: "linear-gradient(135deg, #0A192F 0%, #0D2D5E 60%, #154580 100%)",
-          color: "#FFFFFF",
-          boxShadow: "0 10px 30px rgba(10, 25, 47, 0.18)",
+          p: 1.5,
+          mb: 1.75,
+          borderRadius: 2.5,
+          border: "1px solid #E2E8F0",
+          bgcolor: "#FFFFFF",
         }}
       >
-        <Grid container spacing={2.5} alignItems="center">
-          <Grid item xs={12} md={7}>
-            <Stack direction="row" spacing={1.5} alignItems="center">
-              <Box
-                sx={{
-                  p: 1.2,
-                  borderRadius: 2,
-                  bgcolor: "rgba(255, 255, 255, 0.12)",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                <Sparkles size={24} color="#60A5FA" />
-              </Box>
-              <Box>
-                <Stack direction="row" spacing={1} alignItems="center">
-                  <Typography variant="h6" sx={{ fontWeight: 800, color: "#FFFFFF", letterSpacing: "-0.02em" }}>
-                    Sequential Replacement Rostering & Duty Matrix
-                  </Typography>
-                  <Chip
-                    size="small"
-                    icon={<Zap size={13} color="#FFFFFF" />}
-                    label="D-5 Automation"
-                    sx={{
-                      bgcolor: "rgba(59, 130, 246, 0.3)",
-                      color: "#93C5FD",
-                      fontWeight: 700,
-                      border: "1px solid rgba(147, 197, 253, 0.3)",
-                    }}
-                  />
-                </Stack>
-                <Typography variant="body2" sx={{ color: "rgba(255, 255, 255, 0.75)", mt: 0.3 }}>
-                  Two separate sequential pools (SIC & Shift Engineer). Auto-allocated on D-5. Protected frontend rejection with rejection counters.
-                </Typography>
-              </Box>
+        <Stack spacing={1.1}>
+          {/* Row 1: Title + Inline Stats + Mode/Scheduler Controls + Run D-5 */}
+          <Stack direction={{ xs: "column", lg: "row" }} justifyContent="space-between" alignItems={{ lg: "center" }} gap={1}>
+            <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
+              <Sparkles size={16} color="#0057B7" />
+              <Typography sx={{ fontWeight: 900, fontSize: 15, color: "#0F172A" }}>
+                Sequential Replacement Roster
+              </Typography>
+              <Chip size="small" label={`SIC: ${sicPoolCount} (Next #${((config?.nextSicIndex || 0) % (sicPoolCount || 1)) + 1})`} sx={{ height: 22, fontSize: 11.5, fontWeight: 800, bgcolor: "#EFF6FF", color: "#1D4ED8" }} />
+              <Chip size="small" label={`Shift Engg: ${shiftEngPoolCount} (Next #${((config?.nextShiftEngineerIndex || 0) % (shiftEngPoolCount || 1)) + 1})`} sx={{ height: 22, fontSize: 11.5, fontWeight: 800, bgcolor: "#F0FDF4", color: "#15803D" }} />
+              <Chip size="small" label={`Allocated (${selectedMonth || "All"}): ${totalDutiesAssigned}`} sx={{ height: 22, fontSize: 11.5, fontWeight: 800, bgcolor: "#FAF5FF", color: "#7E22CE" }} />
+              <Chip size="small" label={`Rejections: ${totalRejectionsCount}`} sx={{ height: 22, fontSize: 11.5, fontWeight: 800, bgcolor: totalRejectionsCount > 0 ? "#FEF2F2" : "#F1F5F9", color: totalRejectionsCount > 0 ? "#DC2626" : "#475569" }} />
+              {longLeaves && longLeaves.length > 0 && (
+                <Chip
+                  size="small"
+                  clickable
+                  onClick={() => setActiveTab(3)}
+                  icon={<Clock size={12} />}
+                  label={`${longLeaves.length} Long Leave(s) Pending`}
+                  sx={{ height: 22, fontSize: 11.5, fontWeight: 800, bgcolor: "#FFEDD5", color: "#C2410C" }}
+                />
+              )}
             </Stack>
-          </Grid>
 
-          <Grid item xs={12} md={5}>
-            <Stack direction={{ xs: "column", sm: "row" }} spacing={2} justifyContent="flex-end" alignItems="center">
-              {/* Test Mode / Live Duty Switcher */}
-              <Box
+            <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
+              <Stack direction="row" spacing={0.5} alignItems="center" sx={{ px: 1, py: 0.25, borderRadius: 2, bgcolor: "#F8FAFC", border: "1px solid #E2E8F0" }}>
+                <Typography sx={{ fontSize: 11.5, fontWeight: 800, color: config?.testMode ? "#B45309" : "#047857" }}>
+                  {config?.testMode ? "Test Basis" : "Live Duty"}
+                </Typography>
+                <Switch size="small" checked={!config?.testMode} onChange={(e) => toggleTestMode(!e.target.checked)} color="success" disabled={loading} />
+              </Stack>
+
+              <Stack
+                direction="row"
+                spacing={0.5}
+                alignItems="center"
                 sx={{
-                  bgcolor: "rgba(0, 0, 0, 0.25)",
-                  px: 2,
-                  py: 1,
-                  borderRadius: 2.5,
-                  border: "1px solid rgba(255, 255, 255, 0.12)",
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 1.2,
+                  px: 1,
+                  py: 0.25,
+                  borderRadius: 2,
+                  bgcolor: (config?.autoSchedulerEnabled && !config?.isPaused) ? "#ECFDF5" : "#FFFBEB",
+                  border: (config?.autoSchedulerEnabled && !config?.isPaused) ? "1px solid #A7F3D0" : "1px solid #FDE68A",
                 }}
               >
-                <Box sx={{ textAlign: "right" }}>
-                  <Typography variant="caption" sx={{ display: "block", color: "rgba(255, 255, 255, 0.6)", fontWeight: 700 }}>
-                    ROSTER MODE
-                  </Typography>
-                  <Typography
-                    variant="body2"
-                    sx={{
-                      fontWeight: 800,
-                      color: config?.testMode ? "#FCD34D" : "#34D399",
-                    }}
-                  >
-                    {config?.testMode ? "🧪 Test Basis" : "🚀 Live Duty"}
-                  </Typography>
-                </Box>
-                <Switch
-                  checked={!config?.testMode}
-                  onChange={(e) => toggleTestMode(!e.target.checked)}
-                  color="success"
-                  disabled={loading}
-                />
-              </Box>
+                <Typography sx={{ fontSize: 11.5, fontWeight: 800, color: (config?.autoSchedulerEnabled && !config?.isPaused) ? "#047857" : "#B45309" }}>
+                  {(config?.autoSchedulerEnabled && !config?.isPaused) ? "Auto 07:00" : "Auto Paused"}
+                </Typography>
+                <Switch size="small" checked={Boolean(config?.autoSchedulerEnabled && !config?.isPaused)} onChange={(e) => toggleAutoScheduler(e.target.checked)} color="success" disabled={loading} />
+              </Stack>
 
-              {/* Auto Scheduler (Sequential D-5) Toggle */}
-              <Box
-                sx={{
-                  bgcolor: (config?.autoSchedulerEnabled && !config?.isPaused) ? "rgba(16, 185, 129, 0.15)" : "rgba(245, 158, 11, 0.15)",
-                  px: 2,
-                  py: 1,
-                  borderRadius: 2.5,
-                  border: (config?.autoSchedulerEnabled && !config?.isPaused) ? "1px solid rgba(52, 211, 153, 0.4)" : "1px solid rgba(245, 158, 11, 0.4)",
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 1.2,
-                }}
-              >
-                <Box sx={{ textAlign: "right" }}>
-                  <Typography variant="caption" sx={{ display: "block", color: "rgba(255, 255, 255, 0.7)", fontWeight: 700 }}>
-                    AUTO SCHEDULER
-                  </Typography>
-                  <Typography
-                    variant="body2"
-                    sx={{
-                      fontWeight: 800,
-                      color: (config?.autoSchedulerEnabled && !config?.isPaused) ? "#34D399" : "#FBBF24",
-                    }}
-                  >
-                    {(config?.autoSchedulerEnabled && !config?.isPaused) ? "▶ Active (07:00)" : "⏸ Paused"}
-                  </Typography>
-                </Box>
-                <Switch
-                  checked={Boolean(config?.autoSchedulerEnabled && !config?.isPaused)}
-                  onChange={(e) => toggleAutoScheduler(e.target.checked)}
-                  color="success"
-                  disabled={loading}
-                />
-              </Box>
-
-              {/* Run D-5 Allocation Button */}
               <Button
+                size="small"
                 variant="contained"
                 onClick={() => triggerAutoAllocate(false)}
                 disabled={allocating || loading}
-                startIcon={allocating ? <CircularProgress size={16} color="inherit" /> : <Play size={16} />}
+                startIcon={allocating ? <CircularProgress size={14} color="inherit" /> : <Play size={14} />}
                 sx={{
                   bgcolor: "#2563EB",
                   "&:hover": { bgcolor: "#1D4ED8" },
-                  fontWeight: 800,
+                  fontWeight: 850,
                   textTransform: "none",
-                  px: 2.2,
-                  py: 1.1,
-                  borderRadius: 2.5,
-                  boxShadow: "0 4px 14px rgba(37, 99, 235, 0.4)",
+                  borderRadius: 2,
+                  py: 0.45,
+                  whiteSpace: "nowrap",
                 }}
               >
                 {allocating ? "Allocating..." : "Run D-5 Allocation"}
               </Button>
             </Stack>
-          </Grid>
-        </Grid>
-      </Paper>
+          </Stack>
 
-      {/* Auto Scheduler Paused / Active Banner */}
-      {(!config?.autoSchedulerEnabled || config?.isPaused) && (
-        <Alert
-          severity="warning"
-          variant="filled"
-          sx={{
-            mb: 2.5,
-            borderRadius: 2.5,
-            bgcolor: "#78350F",
-            color: "#FEF3C7",
-            boxShadow: "0 2px 10px rgba(0, 0, 0, 0.08)",
-            display: "flex",
-            alignItems: "center",
-          }}
-        >
-          <Box>
-            <Typography variant="body2" sx={{ fontWeight: 800 }}>
-              ⏸ Auto Scheduler of Replacement (Sequential) is currently PAUSED
-            </Typography>
-            <Typography variant="caption" sx={{ color: "#FDE68A", display: "block", mt: 0.3 }}>
-              Automatic sequential duty allocations at 07:00 AM (D-5 notice) are suspended. To activate or test, toggle the switch above or click <strong>Run D-5 Allocation</strong> for manual control.
-            </Typography>
-          </Box>
-        </Alert>
-      )}
-
-      {/* Metric Cards Row */}
-      <Grid container spacing={2} sx={{ mb: 3 }}>
-        <Grid item xs={12} sm={6} md={3}>
-          <Card elevation={0} sx={{ p: 2, borderRadius: 2.5, border: "1px solid #E2E8F0", bgcolor: "#FFFFFF" }}>
-            <Stack direction="row" alignItems="center" spacing={1.8}>
-              <Box sx={{ p: 1.3, borderRadius: 2, bgcolor: "#EFF6FF", color: "#2563EB" }}>
-                <Users size={22} />
-              </Box>
-              <Box>
-                <Typography variant="caption" sx={{ color: "#64748B", fontWeight: 700, textTransform: "uppercase" }}>
-                  SIC Pool Active
-                </Typography>
-                <Typography variant="h5" sx={{ fontWeight: 800, color: "#0F172A" }}>
-                  {sicPoolCount}
-                  <Typography component="span" variant="caption" sx={{ ml: 1, color: "#10B981", fontWeight: 700 }}>
-                    Next: #{((config?.nextSicIndex || 0) % (sicPoolCount || 1)) + 1}
-                  </Typography>
-                </Typography>
-              </Box>
-            </Stack>
-          </Card>
-        </Grid>
-
-        <Grid item xs={12} sm={6} md={3}>
-          <Card elevation={0} sx={{ p: 2, borderRadius: 2.5, border: "1px solid #E2E8F0", bgcolor: "#FFFFFF" }}>
-            <Stack direction="row" alignItems="center" spacing={1.8}>
-              <Box sx={{ p: 1.3, borderRadius: 2, bgcolor: "#F0FDF4", color: "#16A34A" }}>
-                <Shield size={22} />
-              </Box>
-              <Box>
-                <Typography variant="caption" sx={{ color: "#64748B", fontWeight: 700, textTransform: "uppercase" }}>
-                  Shift Engg Pool
-                </Typography>
-                <Typography variant="h5" sx={{ fontWeight: 800, color: "#0F172A" }}>
-                  {shiftEngPoolCount}
-                  <Typography component="span" variant="caption" sx={{ ml: 1, color: "#10B981", fontWeight: 700 }}>
-                    Next: #{((config?.nextShiftEngineerIndex || 0) % (shiftEngPoolCount || 1)) + 1}
-                  </Typography>
-                </Typography>
-              </Box>
-            </Stack>
-          </Card>
-        </Grid>
-
-        <Grid item xs={12} sm={6} md={3}>
-          <Card elevation={0} sx={{ p: 2, borderRadius: 2.5, border: "1px solid #E2E8F0", bgcolor: "#FFFFFF" }}>
-            <Stack direction="row" alignItems="center" spacing={1.8}>
-              <Box sx={{ p: 1.3, borderRadius: 2, bgcolor: "#FAF5FF", color: "#9333EA" }}>
-                <Calendar size={22} />
-              </Box>
-              <Box>
-                <Typography variant="caption" sx={{ color: "#64748B", fontWeight: 700, textTransform: "uppercase" }}>
-                  Duties Allocated ({selectedMonth || "All"})
-                </Typography>
-                <Typography variant="h5" sx={{ fontWeight: 800, color: "#0F172A" }}>
-                  {totalDutiesAssigned}
-                </Typography>
-              </Box>
-            </Stack>
-          </Card>
-        </Grid>
-
-        <Grid item xs={12} sm={6} md={3}>
-          <Card elevation={0} sx={{ p: 2, borderRadius: 2.5, border: "1px solid #E2E8F0", bgcolor: "#FFFFFF" }}>
-            <Stack direction="row" alignItems="center" spacing={1.8}>
-              <Box sx={{ p: 1.3, borderRadius: 2, bgcolor: "#FEF2F2", color: "#DC2626" }}>
-                <AlertTriangle size={22} />
-              </Box>
-              <Box>
-                <Typography variant="caption" sx={{ color: "#64748B", fontWeight: 700, textTransform: "uppercase" }}>
-                  Rejections Logged
-                </Typography>
-                <Typography variant="h5" sx={{ fontWeight: 800, color: totalRejectionsCount > 0 ? "#DC2626" : "#0F172A" }}>
-                  {totalRejectionsCount}
-                </Typography>
-              </Box>
-            </Stack>
-          </Card>
-        </Grid>
-      </Grid>
-
-      {/* Long Duration Leave Notification Banner (if any pending decision) */}
-      {longLeaves && longLeaves.length > 0 && (
-        <Paper
-          elevation={0}
-          sx={{
-            p: 2,
-            mb: 3,
-            borderRadius: 2.5,
-            border: "1px solid #FED7AA",
-            bgcolor: "#FFF7ED",
-          }}
-        >
-          <Stack direction={{ xs: "column", sm: "row" }} justifyContent="space-between" alignItems="center" spacing={2}>
-            <Stack direction="row" spacing={1.5} alignItems="center">
-              <Box sx={{ p: 1, borderRadius: 2, bgcolor: "#FDBA74", color: "#9A3412" }}>
-                <Clock size={20} />
-              </Box>
-              <Box>
-                <Typography variant="subtitle2" sx={{ fontWeight: 800, color: "#9A3412" }}>
-                  Long-Duration Leave Detected ({longLeaves.length} upcoming block{longLeaves.length > 1 ? "s" : ""})
-                </Typography>
-                <Typography variant="caption" sx={{ color: "#C2410C" }}>
-                  Leaves spanning &ge; {config?.longDurationThreshold || 3} consecutive days require Admin decision: <strong>Permanent Replacement</strong> (single person throughout) or <strong>Sequential Round-Robin</strong>.
-                </Typography>
-              </Box>
+          {/* Row 2: Compact Base Departments Inline Selector */}
+          <Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" alignItems={{ md: "center" }} gap={1} sx={{ pt: 0.75, borderTop: "1px dashed #E2E8F0" }}>
+            <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap" useFlexGap>
+              <Typography sx={{ fontSize: 12, fontWeight: 800, color: "#475569", mr: 0.25 }}>
+                Base Depts ({selectedDepts.length}/5):
+              </Typography>
+              {BASE_5_DEPARTMENTS.map((dept) => {
+                const isSelected = selectedDepts.includes(dept);
+                return (
+                  <Chip
+                    key={dept}
+                    size="small"
+                    label={dept}
+                    clickable
+                    color={isSelected ? "primary" : "default"}
+                    variant={isSelected ? "filled" : "outlined"}
+                    onClick={() => handleToggleDepartment(dept)}
+                    sx={{ height: 24, fontWeight: 750, fontSize: 11.5, borderColor: isSelected ? "primary.main" : "#CBD5E1" }}
+                  />
+                );
+              })}
             </Stack>
             <Button
               variant="outlined"
               size="small"
-              onClick={() => setActiveTab(3)}
-              sx={{
-                borderColor: "#EA580C",
-                color: "#EA580C",
-                fontWeight: 800,
-                textTransform: "none",
-                borderRadius: 2,
-                "&:hover": { bgcolor: "#FFEDD5", borderColor: "#C2410C" },
-              }}
+              disabled={
+                savingDepts ||
+                (config?.selectedDepartments &&
+                  config.selectedDepartments.length === selectedDepts.length &&
+                  config.selectedDepartments.every((d) => selectedDepts.includes(d)))
+              }
+              onClick={handleSaveSelectedDepartments}
+              sx={{ textTransform: "none", fontWeight: 800, borderRadius: 2, py: 0.25, whiteSpace: "nowrap" }}
             >
-              Review Long Duration Leaves
+              {savingDepts ? "Saving..." : "Save Depts"}
             </Button>
           </Stack>
-        </Paper>
-      )}
-
-      {/* Base 5 Department Selector for Sequential Roster */}
-      <Paper
-        elevation={0}
-        sx={{
-          p: 2,
-          mb: 3,
-          borderRadius: 2.5,
-          border: "1px solid #CBD5E1",
-          bgcolor: "#F8FAFC",
-        }}
-      >
-        <Stack
-          direction={{ xs: "column", sm: "row" }}
-          justifyContent="space-between"
-          alignItems={{ xs: "flex-start", sm: "center" }}
-          spacing={1.5}
-        >
-          <Box>
-            <Stack direction="row" spacing={1} alignItems="center">
-              <Typography variant="subtitle2" sx={{ fontWeight: 800, color: "#1E293B" }}>
-                Sequential Roster Included Base Departments:
-              </Typography>
-              <Chip
-                size="small"
-                label={`${selectedDepts.length} of 5 Active`}
-                color="primary"
-                sx={{ height: 20, fontSize: 11, fontWeight: 700 }}
-              />
-            </Stack>
-            <Typography variant="caption" sx={{ color: "#64748B", display: "block", mt: 0.3 }}>
-              Select which of the 5 base departments are included in sequential replacement pools. Employees with 'None' in Duty Type or Category are excluded.
-            </Typography>
-          </Box>
-          <Button
-            variant="contained"
-            size="small"
-            disabled={
-              savingDepts ||
-              (config?.selectedDepartments &&
-                config.selectedDepartments.length === selectedDepts.length &&
-                config.selectedDepartments.every((d) => selectedDepts.includes(d)))
-            }
-            onClick={handleSaveSelectedDepartments}
-            sx={{
-              textTransform: "none",
-              fontWeight: 800,
-              borderRadius: 2,
-              px: 2,
-              whiteSpace: "nowrap",
-            }}
-          >
-            {savingDepts ? "Updating Pools..." : "Save Department Selection"}
-          </Button>
-        </Stack>
-        <Stack direction="row" spacing={1} flexWrap="wrap" sx={{ mt: 1.5, gap: 1 }}>
-          {BASE_5_DEPARTMENTS.map((dept) => {
-            const isSelected = selectedDepts.includes(dept);
-            return (
-              <Chip
-                key={dept}
-                label={dept}
-                clickable
-                color={isSelected ? "primary" : "default"}
-                variant={isSelected ? "filled" : "outlined"}
-                onClick={() => handleToggleDepartment(dept)}
-                sx={{
-                  fontWeight: 700,
-                  fontSize: 12,
-                  py: 1.8,
-                  borderColor: isSelected ? "primary.main" : "#CBD5E1",
-                }}
-              />
-            );
-          })}
         </Stack>
       </Paper>
 
@@ -1235,14 +981,14 @@ export default function ReplacementRosterPanel({ onRefreshReplacements }) {
                                   (item.poolCategory || item.pool) === "SIC"
                                     ? "#EFF6FF"
                                     : (item.poolCategory || item.pool) === "SIC & Shift Engineer"
-                                    ? "#FAF5FF"
-                                    : "#F0FDF4",
+                                      ? "#FAF5FF"
+                                      : "#F0FDF4",
                                 color:
                                   (item.poolCategory || item.pool) === "SIC"
                                     ? "#1E40AF"
                                     : (item.poolCategory || item.pool) === "SIC & Shift Engineer"
-                                    ? "#7E22CE"
-                                    : "#15803D",
+                                      ? "#7E22CE"
+                                      : "#15803D",
                                 border: "1px solid rgba(0,0,0,0.06)",
                               }}
                             />
@@ -1432,17 +1178,17 @@ export default function ReplacementRosterPanel({ onRefreshReplacements }) {
                                           bgcolor: isMorning
                                             ? "#EFF6FF"
                                             : isEvening
-                                            ? "#FEF3C7"
-                                            : isNight
-                                            ? "#EDE9FE"
-                                            : "#F1F5F9",
+                                              ? "#FEF3C7"
+                                              : isNight
+                                                ? "#EDE9FE"
+                                                : "#F1F5F9",
                                           color: isMorning
                                             ? "#1D4ED8"
                                             : isEvening
-                                            ? "#B45309"
-                                            : isNight
-                                            ? "#6D28D9"
-                                            : "#334155",
+                                              ? "#B45309"
+                                              : isNight
+                                                ? "#6D28D9"
+                                                : "#334155",
                                           border: "1px solid rgba(0,0,0,0.06)",
                                         }}
                                       />

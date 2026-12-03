@@ -2433,6 +2433,7 @@ except Exception as exc:
             text=True,
             capture_output=True,
             timeout=60,
+            cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
         )
         if completed.returncode != 0:
             return {}, {"available": False, "path": file_path, "message": completed.stderr.strip() or "Curve read failed"}
