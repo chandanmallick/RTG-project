@@ -813,6 +813,8 @@ export default function LeaveManagement({ embeddedApproval = false, embeddedAppl
       .filter((application) => application.rows.length)
       .map((application) => ({
         ...application,
+        anchor: application.rows[0],
+        finalStatus: application.rows[0].finalStatus,
         startDate: application.rows[0].date,
         endDate: application.rows[application.rows.length - 1].date,
         dayCount: application.rows.length,
@@ -864,6 +866,8 @@ export default function LeaveManagement({ embeddedApproval = false, embeddedAppl
       .filter((application) => application.rows.length)
       .map((application) => ({
         ...application,
+        anchor: application.rows[0],
+        finalStatus: application.rows[0].finalStatus,
         startDate: application.rows[0].date,
         endDate: application.rows[application.rows.length - 1].date,
         dayCount: application.rows.length,

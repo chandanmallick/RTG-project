@@ -349,7 +349,7 @@ export default function LeaveTracking({ leave, onCancel, onCancelGroup, busy, gr
                 </Box>
               </Stack>
               <Stack direction="row" spacing={0.8} alignItems="center" flexWrap="wrap">
-                <Button
+                {!["Rejected", "Cancelled", "Canceled", "Withdrawn"].includes(leave.finalStatus) && (<Button
                   size="small"
                   variant="outlined"
                   color="primary"
@@ -364,10 +364,10 @@ export default function LeaveTracking({ leave, onCancel, onCancelGroup, busy, gr
                   sx={{ height: 26, fontSize: 11, fontWeight: 800, textTransform: "none", borderRadius: 1.8 }}
                 >
                   Review / Change Option
-                </Button>
+                </Button>)}
                 <Chip
                   size="small"
-                  label={hasReplacementAssigned ? "Replacement Assigned" : isReplacementRequired ? "Replacement Required" : ["Approved", "Forwarded", "Forwarded by SIC"].includes(leave.finalStatus) ? "No Replacement Required" : "Pending Review"}
+                  label={["Rejected", "Cancelled", "Canceled", "Withdrawn"].includes(leave.finalStatus) ? `Closed (${leave.finalStatus})` : hasReplacementAssigned ? "Replacement Assigned" : isReplacementRequired ? "Replacement Required" : ["Approved", "Forwarded", "Forwarded by SIC"].includes(leave.finalStatus) ? "No Replacement Required" : "Pending Review"}
                   color={hasReplacementAssigned ? "success" : isReplacementRequired ? "warning" : "default"}
                   sx={{ fontWeight: 850 }}
                 />

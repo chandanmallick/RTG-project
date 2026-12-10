@@ -34,6 +34,7 @@ const EDIT_COLS = [
   { key: "wbes_name",          label: "WBES Name",       w: 150, type: "text" },
   { key: "crms_utility_name",  label: "CRMS Utility",    w: 130, type: "text" },
   { key: "rtg_plant_id",       label: "RTG Plant ID",    w: 120, type: "text" },
+  { key: "aux_consumption",    label: "Aux. Cons. (%)",  w: 115, type: "text" },
   { key: "scada_key",          label: "SCADA Actual Key", w: 140, type: "text" },
   { key: "scada_header",       label: "SCADA Actual Name", w: 160, type: "text" },
   { key: "scada_schedule_key", label: "SCADA Sched Key",  w: 140, type: "text" },
@@ -99,6 +100,8 @@ const cell = {
   height: "32px",
   verticalAlign: "middle",
   boxSizing: "border-box",
+  userSelect: "text",
+  WebkitUserSelect: "text",
 };
 
 const stickyHdr = {
@@ -510,11 +513,8 @@ export default function PlantMappingGrid({
               return (
                 <tr
                   key={row._id}
-                  draggable
-                  onDragStart={() => dragStart(ri)}
                   onDragOver={(e) => dragOver(e, ri)}
                   onDrop={drop}
-                  onDragEnd={() => { setDragIdx(null); setOverIdx(null); }}
                   style={{
                     background: bg,
                     outline: isOver ? "2px solid #10B981" : "none",
@@ -522,9 +522,14 @@ export default function PlantMappingGrid({
                     transition: "opacity 0.15s",
                   }}
                 >
-                  {/* Drag handle */}
-                  <td style={{ ...cell, width: 32, textAlign: "center",
-                    color: "#CBD5E1", cursor: "grab" }}>
+                  {/* Drag handle (only handle is draggable so table cells remain freely selectable & copyable) */}
+                  <td
+                    draggable
+                    onDragStart={() => dragStart(ri)}
+                    onDragEnd={() => { setDragIdx(null); setOverIdx(null); }}
+                    title="Drag to reorder row"
+                    style={{ ...cell, width: 32, textAlign: "center",
+                      color: "#CBD5E1", cursor: "grab", userSelect: "none" }}>
                     <GripVertical size={12} />
                   </td>
 

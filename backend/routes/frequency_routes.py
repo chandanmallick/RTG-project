@@ -377,7 +377,7 @@ def lookup_unit_fuel_name(db, plant_id):
     if plant_id_text.isdigit():
         plant_id_values.append(int(plant_id_text))
     doc = db.unit_collection.find_one(
-        {"plant_id": {"$in": plant_id_values}},
+        {"plant_id": {"$in": plant_id_values}, "ACTIVE": 1},
         {"_id": 0, "FuelName": 1, "fuel_type": 1, "Station_Type_Name": 1}
     )
     return (doc or {}).get("FuelName") or (doc or {}).get("fuel_type") or (doc or {}).get("Station_Type_Name") or ""
@@ -536,12 +536,100 @@ async def check_rtg_status(start_time: str, end_time: str):
 async def get_plant_mapping():
     db = MongoService()
     data = list(db.map_collection.find({}, {"_id": 0}))
+
+    unit_proj = {
+        "_id": 0,
+        "plant_id": 1,
+        "rtg_plant_id": 1,
+        "STAGE_ID": 1,
+        "STAGE_NAME": 1,
+        "state_name": 1,
+        "State_Name": 1,
+        "fuel_type": 1,
+        "FuelName": 1,
+        "owner_name": 1,
+        "Installed_Capacity_": 1,
+        "AUXILARY_CONSUMPTION": 1,
+    }
+    units_by_pid_stage = {}
+    units_by_stage = {}
+    units_by_pid = {}
+    for u in db.unit_collection.find({"ACTIVE": 1}, unit_proj):
+        u_pid = clean_mapping_value("plant_id", u.get("plant_id", ""))
+        u_rpid = clean_mapping_value("rtg_plant_id", u.get("rtg_plant_id", ""))
+        u_sid = clean_mapping_value("STAGE_ID", u.get("STAGE_ID", ""))
+        if u_pid and u_sid:
+            units_by_pid_stage.setdefault((u_pid, u_sid), u)
+        if u_sid:
+            units_by_stage.setdefault(u_sid, u)
+        if u_rpid and u_rpid != "RTG_ER00000":
+            units_by_pid.setdefault(u_rpid, u)
+        if u_pid and u_pid != "RTG_ER00000":
+            units_by_pid.setdefault(u_pid, u)
+
+    rtg_by_pid = {}
+    for r in db.db["rtg_generator_details"].find({}, {"_id": 0, "plant_id": 1, "effective_capacity": 1, "installed_capacity": 1, "raw": 1}):
+        r_pid = clean_mapping_value("plant_id", r.get("plant_id", ""))
+        if r_pid:
+            rtg_by_pid[r_pid] = r
+
     for row in data:
         for key in SCADA_KEY_FIELDS:
             row[key] = normalize_scada_key_value(row.get(key, ""))
         for key in ["plant_id", "STAGE_ID", "rtg_plant_id"]:
             if key in row:
                 row[key] = clean_mapping_value(key, row.get(key, ""))
+
+        pid = row.get("plant_id", "")
+        sid = row.get("STAGE_ID", "")
+        rpid = row.get("rtg_plant_id", "")
+
+        unit_info = (
+            units_by_pid_stage.get((pid, sid))
+            or units_by_stage.get(sid)
+            or (units_by_pid.get(rpid) if rpid and rpid != "RTG_ER00000" else None)
+            or (units_by_pid.get(pid) if pid and pid != "RTG_ER00000" else None)
+            or {}
+        )
+
+        if not rpid:
+            inferred_rpid = clean_mapping_value("rtg_plant_id", unit_info.get("rtg_plant_id", ""))
+            if not inferred_rpid:
+                u_pid_cand = clean_mapping_value("plant_id", unit_info.get("plant_id", ""))
+                if u_pid_cand and u_pid_cand != "RTG_ER00000":
+                    inferred_rpid = u_pid_cand
+                elif pid and pid != "RTG_ER00000":
+                    inferred_rpid = pid
+            if inferred_rpid:
+                row["rtg_plant_id"] = inferred_rpid
+                rpid = inferred_rpid
+
+        rtg_doc = rtg_by_pid.get(rpid) or (rtg_by_pid.get(pid) if pid and pid != "RTG_ER00000" else None) or {}
+        rtg_raw = rtg_doc.get("raw") or {}
+
+        if not row.get("STAGE_NAME"):
+            row["STAGE_NAME"] = unit_info.get("STAGE_NAME") or ""
+        if not row.get("state_name"):
+            row["state_name"] = unit_info.get("state_name") or unit_info.get("State_Name") or rtg_raw.get("state_name") or ""
+        if not row.get("fuel_type"):
+            row["fuel_type"] = unit_info.get("fuel_type") or unit_info.get("FuelName") or rtg_raw.get("fuel_type") or ""
+        if not row.get("owner_name"):
+            row["owner_name"] = unit_info.get("owner_name") or rtg_raw.get("owner_name") or ""
+        if row.get("stage_installed_capacity") in (None, ""):
+            cap = unit_info.get("Installed_Capacity_")
+            if cap in (None, ""):
+                cap = rtg_doc.get("installed_capacity")
+            if cap in (None, ""):
+                cap = rtg_raw.get("installed_capacity")
+            if cap not in (None, ""):
+                row["stage_installed_capacity"] = cap
+        if row.get("aux_consumption") in (None, ""):
+            aux = unit_info.get("AUXILARY_CONSUMPTION")
+            if aux in (None, ""):
+                aux = rtg_raw.get("auxilary_consumption")
+            if aux not in (None, ""):
+                row["aux_consumption"] = aux
+
     return {"success": True, "data": data}
 
 
@@ -1061,6 +1149,7 @@ async def update_plant_mapping(payload = Body(...)):
             "type":               row.get("type", "IPP"),
             "rtg_plant_id":       clean_mapping_value("rtg_plant_id", row.get("rtg_plant_id", "")),
             "crms_utility_name":   clean_mapping_value("crms_utility_name", row.get("crms_utility_name", "")),
+            "aux_consumption":    row.get("aux_consumption", ""),
             "is_state":           row.get("is_state", False),
             "is_frequency":       row.get("is_frequency", False),
             "mapping_updated_at": datetime.utcnow().isoformat(),

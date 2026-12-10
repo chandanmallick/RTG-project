@@ -953,7 +953,7 @@ class PipelineRunner:
 
             unit_data = list(
                 unit_collection.find(
-                    {},
+                    {"ACTIVE": 1},
                     {"_id": 0}
                 )
             )

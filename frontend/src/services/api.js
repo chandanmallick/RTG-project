@@ -630,6 +630,26 @@ const API = {
     return res.data;
   },
 
+  getPspExcelCompare: async (dateStr) => {
+    const params = new URLSearchParams();
+    if (dateStr) params.append("date_str", dateStr);
+    const query = params.toString();
+    const res = await axios.get(
+      `${BASE_URL}/psp/report-checking/excel-compare${query ? `?${query}` : ""}`
+    );
+    return res.data;
+  },
+
+  getPspExcelDeepCheck: async (dateStr) => {
+    const params = new URLSearchParams();
+    if (dateStr) params.append("date_str", dateStr);
+    const query = params.toString();
+    const res = await axios.get(
+      `${BASE_URL}/psp/report-checking/excel-deep-check${query ? `?${query}` : ""}`
+    );
+    return res.data;
+  },
+
   refreshPspSources: async (dateStr) => {
     const params = new URLSearchParams();
     if (dateStr) params.append("date_str", dateStr);

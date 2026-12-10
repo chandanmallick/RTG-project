@@ -61,12 +61,15 @@ export default function ReplacementManagement({ initialWorkflow } = {}) {
   const [employeeId, setEmployeeId] = useState("");
 
   const [selectedMode, setSelectedMode] = useState("normal");
+  const [overrideCategory, setOverrideCategory] = useState(false);
+  const [assignError, setAssignError] = useState("");
   const [selectedCandidate, setSelectedCandidate] = useState(null);
 
   const [sicDialogOpen, setSicDialogOpen] = useState(false);
   const [selectedSIC, setSelectedSIC] = useState("");
   const [sicCandidates, setSicCandidates] = useState([]);
   const [sicScope, setSicScope] = useState("shift");
+  const [actingSICShift, setActingSICShift] = useState("Evening");
 
   const [pendingSIC, setPendingSIC] = useState([]);
   const [sicExchangeContext, setSicExchangeContext] = useState(null);
@@ -80,6 +83,7 @@ export default function ReplacementManagement({ initialWorkflow } = {}) {
   const [switchGroup, setSwitchGroup] = useState("");
   const [switchReason, setSwitchReason] = useState("");
   const [switchLeaveId, setSwitchLeaveId] = useState("");
+  const [switchMode, setSwitchMode] = useState("normal");
   const [switchHistory, setSwitchHistory] = useState([]);
   const [switchNotice, setSwitchNotice] = useState(null);
   const [switchSaving, setSwitchSaving] = useState(false);
@@ -318,8 +322,18 @@ export default function ReplacementManagement({ initialWorkflow } = {}) {
       if (switchLeaveId) {
         await api.put(`/replacement/assign/${switchLeaveId}`, {
           replacementEmployeeId: switchEmployeeId,
-          mode: "normal",
+          mode: switchMode,
           halfDuty: false,
+          overrideCategory: true,
+          reason: switchReason.trim(),
+        });
+      } else if (switchMode === "double") {
+        await api.put("/replacement/duty-switch/additional-manpower", {
+          date: switchDate,
+          employeeId: switchEmployeeId,
+          assignedDuty: switchDuty,
+          groupName: switchGroup || selectedSwitchEmployee?.groupName,
+          mode: "double",
           reason: switchReason.trim(),
         });
       } else {
@@ -331,12 +345,18 @@ export default function ReplacementManagement({ initialWorkflow } = {}) {
           reason: switchReason.trim(),
         });
       }
-      setSwitchNotice({ severity: "success", text: switchLeaveId ? "Leave replacement and duty switch assigned." : "Duty changed and recorded." });
+      setSwitchNotice({
+        severity: "success",
+        text: switchLeaveId
+          ? (switchMode === "double" ? "Leave replacement assigned as C-OFF Double Duty." : "Leave replacement and duty switch assigned.")
+          : (switchMode === "double" ? "Additional duty assigned with C-OFF Double Duty." : "Duty changed and recorded."),
+      });
       setSwitchEmployeeId("");
       setSwitchDuty("");
       setSwitchGroup("");
       setSwitchReason("");
       setSwitchLeaveId("");
+      setSwitchMode("normal");
       await Promise.all([fetchDutySwitchOptions(), fetchPendingLeaves(), fetchAssignedReplacements(), fetchDecisionAudit()]);
     } catch (err) {
       setSwitchNotice({ severity: "error", text: err.response?.data?.detail || "Duty change could not be saved." });
@@ -390,6 +410,9 @@ export default function ReplacementManagement({ initialWorkflow } = {}) {
     try {
       const defaultFilter = leave.isSIC ? "sic" : "shift_engineer";
       setCandidateFilter(defaultFilter);
+      setSelectedMode("normal");
+      setOverrideCategory(false);
+      setAssignError("");
       setSelectedLeave(leave);
       await loadCandidates(leave, defaultFilter);
       setSelectedCandidate(null);
@@ -419,12 +442,14 @@ export default function ReplacementManagement({ initialWorkflow } = {}) {
   // ===============================
 
   const assignReplacement = async (employeeId) => {
+    setAssignError("");
     try {
 
       await api.put(`/replacement/assign/${selectedLeave.id}`, {
         replacementEmployeeId: employeeId,
         mode: selectedMode,
-        halfDuty: halfDuty
+        halfDuty: halfDuty,
+        overrideCategory: overrideCategory || selectedMode === "double",
       });
 
       const selected = candidates.find(c => c.employeeId === employeeId);
@@ -437,7 +462,12 @@ export default function ReplacementManagement({ initialWorkflow } = {}) {
         fetchAssignedReplacements(),
         fetchDecisionAudit(),
       ]);
-      setSwitchNotice({ severity: "success", text: `Replacement assigned to ${selected?.name || employeeId}. It is now visible in the assigned coverage board.` });
+      setSwitchNotice({
+        severity: "success",
+        text: selectedMode === "double"
+          ? `C-OFF Double Duty assigned to ${selected?.name || employeeId}. C-OFF credit & coverage updated.`
+          : `Replacement assigned to ${selected?.name || employeeId}. It is now visible in the assigned coverage board.`,
+      });
 
       if (selectedLeave?.isSIC) {
         await openSICDialog(selectedLeave, "Replacement workflow");
@@ -445,7 +475,8 @@ export default function ReplacementManagement({ initialWorkflow } = {}) {
 
     } catch (err) {
       console.error(err);
-      alert("Assignment failed");
+      const detail = err.response?.data?.detail || "Assignment failed";
+      setAssignError(detail);
     }
   };
 
@@ -459,6 +490,7 @@ export default function ReplacementManagement({ initialWorkflow } = {}) {
       setSelectedLeave({ ...leave, sicAssignmentSource: source });
 
       setSicScope(scope);
+      setActingSICShift(leave?.actingSIC?.shift || leave?.assignedDuty || "Evening");
       const res = await api.get(`/replacement/sic-candidates/${leave.id}`, { params: { scope } });
       setSicCandidates(res.data || []);
 
@@ -485,6 +517,7 @@ export default function ReplacementManagement({ initialWorkflow } = {}) {
       await api.put(`/replacement/assign-sic/${selectedLeave.id}`, {
         sicEmployeeId: selectedSIC,
         scope: sicScope,
+        actingSICShift,
         source: selectedLeave.sicAssignmentSource || "Direct acting-SIC assignment",
       });
 
@@ -825,12 +858,21 @@ export default function ReplacementManagement({ initialWorkflow } = {}) {
                   </Select>
                 </FormControl>
               </Grid>
-              <Grid item xs={12} md={4}>
+              <Grid item xs={12} md={3}>
+                <FormControl fullWidth size="small">
+                  <InputLabel>Duty mode</InputLabel>
+                  <Select label="Duty mode" value={switchMode} onChange={(event) => setSwitchMode(event.target.value)}>
+                    <MenuItem value="normal">Normal Duty Reassignment</MenuItem>
+                    <MenuItem value="double">C-OFF Double Duty (Additional Duty)</MenuItem>
+                  </Select>
+                </FormControl>
+              </Grid>
+              <Grid item xs={12} md={3}>
                 <TextField fullWidth size="small" label="Reason for duty change" value={switchReason} onChange={(event) => setSwitchReason(event.target.value)} />
               </Grid>
               <Grid item xs={12} md={2}>
-                <Button fullWidth variant="contained" disabled={switchSaving || !switchEmployeeId} onClick={saveDutySwitch} sx={{ height: 40, background: "#0057B7", fontWeight: 800 }}>
-                  {switchSaving ? "Saving..." : switchLeaveId ? "Assign replacement" : "Change duty"}
+                <Button fullWidth variant="contained" disabled={switchSaving || !switchEmployeeId} onClick={saveDutySwitch} sx={{ height: 40, background: switchMode === "double" ? "#7b1fa2" : "#0057B7", fontWeight: 800 }}>
+                  {switchSaving ? "Saving..." : switchLeaveId ? (switchMode === "double" ? "Assign Double Duty" : "Assign replacement") : (switchMode === "double" ? "Add Double Duty" : "Change duty")}
                 </Button>
               </Grid>
             </Grid>
@@ -1503,23 +1545,54 @@ export default function ReplacementManagement({ initialWorkflow } = {}) {
 
         <DialogTitle sx={{ background: "linear-gradient(90deg,#4a148c,#7b1fa2)", color: "#fff" }}>Smart Replacement Selection</DialogTitle>
         <DialogContent sx={{ pt: 2 }}>
+          {assignError && (
+            <Alert severity="error" onClose={() => setAssignError("")} sx={{ mb: 2 }}>
+              {assignError}
+            </Alert>
+          )}
           <Box sx={{ display: "flex", justifyContent: "space-between", alignItems: { xs: "stretch", md: "center" }, flexDirection: { xs: "column", md: "row" }, gap: 2, mb: 2 }}>
             <Typography variant="body2" color="text.secondary">
               Candidates use current Organization Master reporting and verified shift history. Past groups establish experience only; they do not control current reporting.
             </Typography>
-            <FormControl size="small" sx={{ minWidth: 240 }}>
-              <InputLabel>Candidate filter</InputLabel>
-              <Select
-                value={candidateFilter}
-                label="Candidate filter"
-                onChange={(e) => handleCandidateFilterChange(e.target.value)}
-              >
-                <MenuItem value="all">All employee</MenuItem>
-                <MenuItem value="sic">Only SIC</MenuItem>
-                <MenuItem value="shift_engineer">Only Shift Engineer</MenuItem>
-              </Select>
-            </FormControl>
+            <Stack direction={{ xs: "column", sm: "row" }} spacing={1.5} alignItems={{ xs: "stretch", sm: "center" }}>
+              <FormControl size="small" sx={{ minWidth: 230 }}>
+                <InputLabel>Assignment mode</InputLabel>
+                <Select
+                  value={selectedMode}
+                  label="Assignment mode"
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setSelectedMode(val);
+                    if (val === "double") setOverrideCategory(true);
+                  }}
+                >
+                  <MenuItem value="normal">Normal Replacement</MenuItem>
+                  <MenuItem value="double">C-OFF Double Duty (Additional Duty)</MenuItem>
+                </Select>
+              </FormControl>
+              <FormControl size="small" sx={{ minWidth: 200 }}>
+                <InputLabel>Candidate filter</InputLabel>
+                <Select
+                  value={candidateFilter}
+                  label="Candidate filter"
+                  onChange={(e) => handleCandidateFilterChange(e.target.value)}
+                >
+                  <MenuItem value="all">All employee</MenuItem>
+                  <MenuItem value="sic">Only SIC</MenuItem>
+                  <MenuItem value="shift_engineer">Only Shift Engineer</MenuItem>
+                </Select>
+              </FormControl>
+              <FormControlLabel
+                control={<Checkbox size="small" checked={overrideCategory} onChange={(e) => setOverrideCategory(e.target.checked)} />}
+                label={<Typography sx={{ fontSize: 12, fontWeight: 700, whiteSpace: "nowrap" }}>Allow cross-category swap</Typography>}
+              />
+            </Stack>
           </Box>
+          {selectedMode === "double" && (
+            <Alert severity="info" sx={{ mb: 1.5 }}>
+              <strong>C-OFF Double Duty</strong> keeps the employee&apos;s existing rostered shift, adds this duty as an additional duty, awards 1 C-OFF credit, and allows cross-category assignment (e.g. Shift Engineer covering an SIC leave).
+            </Alert>
+          )}
 
           <Typography variant="subtitle2" sx={{ mb: 1 }}>
             Candidate selection order · required duty: {candidates[0]?.requiredDuty || "-"}
@@ -1614,6 +1687,20 @@ export default function ReplacementManagement({ initialWorkflow } = {}) {
 
           <Alert severity="info" sx={{ mb: 2 }}>Choose from this shift or the entire fleet on {selectedLeave?.date ? dayjs(selectedLeave.date).format("DD MMM YYYY") : "the leave date"}. You can assign acting SIC with or without replacement duty; the replacement employee can be a different person. Fleet selection designates SIC without changing the employee roster duty; use duty exchange when cover must be moved.</Alert>
           <TextField select fullWidth size="small" label="Candidate scope" value={sicScope} onChange={(e) => openSICDialog(selectedLeave, selectedLeave.sicAssignmentSource, e.target.value)}><MenuItem value="shift">This group and shift</MenuItem><MenuItem value="fleet">Entire fleet (not on leave)</MenuItem></TextField>
+          <TextField
+            select
+            fullWidth
+            size="small"
+            label="Shift for Acting SIC"
+            value={actingSICShift}
+            onChange={(e) => setActingSICShift(e.target.value)}
+            sx={{ mt: 2 }}
+          >
+            <MenuItem value="Morning">Morning shift only</MenuItem>
+            <MenuItem value="Evening">Evening shift only</MenuItem>
+            <MenuItem value="Night">Night shift only</MenuItem>
+            <MenuItem value="All">All shifts (Both)</MenuItem>
+          </TextField>
           <TextField
             select
             fullWidth

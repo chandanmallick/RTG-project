@@ -157,7 +157,7 @@ def fetch_generation_outage_history_rows(db, start_date: str, end_date: str, ses
 
 def build_unit_lookup(db):
     unit_rows = list(db.unit_collection.find(
-        {},
+        {"ACTIVE": 1},
         {
             "_id": 0,
             "Unit_Name": 1,

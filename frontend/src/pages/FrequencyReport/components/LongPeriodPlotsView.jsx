@@ -173,7 +173,7 @@ const buildDayMarkers = (timestamps) => {
   return { dayMarkLines, dayMarkAreas };
 };
 
-function GeneratorDcActualChart({ title, timestamps, frequency, dc, dc55, actual, schedule }) {
+function GeneratorDcActualChart({ title, timestamps, frequency, dc, dc55, actual, schedule, capacityOnBar }) {
   const { dayMarkLines, dayMarkAreas } = useMemo(() => buildDayMarkers(timestamps), [timestamps]);
   const option = useMemo(() => ({
     animation: false,
@@ -284,6 +284,14 @@ function GeneratorDcActualChart({ title, timestamps, frequency, dc, dc55, actual
         itemStyle: { color: "#D97706" },
       },
       {
+        name: "Capacity on Bar (MW)",
+        type: "line",
+        data: capacityOnBar,
+        showSymbol: false,
+        lineStyle: { width: 1.8, type: "dashed", color: "#64748B" },
+        itemStyle: { color: "#64748B" },
+      },
+      {
         name: "Schedule (MW)",
         type: "line",
         data: schedule,
@@ -303,7 +311,7 @@ function GeneratorDcActualChart({ title, timestamps, frequency, dc, dc55, actual
         itemStyle: { color: "#7C3AED" },
       },
     ],
-  }), [title, timestamps, frequency, dc, dc55, actual, schedule, dayMarkLines, dayMarkAreas]);
+  }), [title, timestamps, frequency, dc, dc55, actual, schedule, capacityOnBar, dayMarkLines, dayMarkAreas]);
 
   return <ReactECharts option={option} notMerge style={{ width: "100%", height: 360 }} />;
 }
@@ -606,6 +614,7 @@ function GeneratorCard({ gen, timestamps, frequency, eventType, badge }) {
         {badge && <Chip size="small" label={badge} color={badge === "ISGS" ? "info" : "secondary"} />}
         <Chip size="small" label={`RTG: ${gen.rtg_plant_id || "—"}`} variant="outlined" />
         <Chip size="small" label={`SCADA: ${gen.scada_header || "—"}`} variant="outlined" />
+        {gen.installed_capacity ? <Chip size="small" label={`IC: ${gen.installed_capacity} MW`} variant="outlined" /> : null}
         <Chip
           size="small"
           label={actPts > 0 ? `Actual: ${actPts}/${totalPts} pts` : "Actual: No SCADA Data"}
@@ -618,13 +627,14 @@ function GeneratorCard({ gen, timestamps, frequency, eventType, badge }) {
       </Stack>
       <Box sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", lg: "1fr 1fr" }, gap: 1.5 }}>
         <GeneratorDcActualChart
-          title="Plot 1: DC, Actual, 55% DC, Schedule & Frequency"
+          title="Plot 1: DC, Actual, 55% DC, Cap on Bar, Schedule & Frequency"
           timestamps={timestamps}
           frequency={frequency}
           dc={gen.dc}
           dc55={gen.dc55}
           actual={gen.actual}
           schedule={gen.schedule}
+          capacityOnBar={gen.capacity_on_bar}
         />
         <DeviationFreqChart
           title="Plot 2: Frequency (Hz) vs Deviation (MW) & CRMS"

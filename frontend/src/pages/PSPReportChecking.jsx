@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Activity, AlertTriangle, Calendar, CheckCircle2, FileSpreadsheet, RefreshCw, TrendingUp, X } from "lucide-react";
+import { Activity, AlertTriangle, Calendar, CheckCircle2, ChevronDown, ChevronRight, FileSpreadsheet, RefreshCw, TrendingUp, X } from "lucide-react";
 import {
   CartesianGrid,
   Legend,
   Line,
   LineChart,
+  ReferenceLine,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -182,6 +183,20 @@ export default function PSPReportChecking() {
   const [trendEndDate, setTrendEndDate] = useState(addDays(todayIso(), -1));
   const [trendState, setTrendState] = useState("ER");
   const [summaryModal, setSummaryModal] = useState(null);
+  const [sevenDayChartModal, setSevenDayChartModal] = useState(null);
+  const [blockwiseShortageModal, setBlockwiseShortageModal] = useState(null);
+  const [excelCompareOpen, setExcelCompareOpen] = useState(false);
+  const [excelCompareLoading, setExcelCompareLoading] = useState(false);
+  const [excelCompareError, setExcelCompareError] = useState("");
+  const [excelCompareData, setExcelCompareData] = useState(null);
+  const [excelCompareSection, setExcelCompareSection] = useState("ALL");
+  const [excelCompareMismatchesOnly, setExcelCompareMismatchesOnly] = useState(false);
+  const [excelDeepOpen, setExcelDeepOpen] = useState(false);
+  const [excelDeepLoading, setExcelDeepLoading] = useState(false);
+  const [excelDeepError, setExcelDeepError] = useState("");
+  const [excelDeepData, setExcelDeepData] = useState(null);
+  const [excelDeepTab, setExcelDeepTab] = useState("3A");
+  const [excelDeepMismatchesOnly, setExcelDeepMismatchesOnly] = useState(false);
   const detailSectionRef = useRef(null);
 
   const loadReport = async (nextDate = dateStr, includeCurve = false) => {
@@ -206,6 +221,55 @@ export default function PSPReportChecking() {
   useEffect(() => {
     loadReport(dateStr);
   }, []);
+
+  useEffect(() => {
+    setExcelCompareData(null);
+    setExcelCompareError("");
+    setExcelDeepData(null);
+    setExcelDeepError("");
+  }, [dateStr]);
+
+  const handleRunExcelDeepCheck = async () => {
+    try {
+      setExcelDeepOpen(true);
+      setExcelDeepLoading(true);
+      setExcelDeepError("");
+      const res = await API.getPspExcelDeepCheck(dateStr);
+      if (!res.success) throw new Error(res.message || "Failed to run PSP Excel deep check");
+      if (!res.available) {
+        setExcelDeepData(null);
+        setExcelDeepError(res.error || "PSP Excel file not found for this date.");
+        return;
+      }
+      setExcelDeepData(res);
+    } catch (err) {
+      setExcelDeepError(err.message || "Error running on-the-fly Excel deep check.");
+      setExcelDeepData(null);
+    } finally {
+      setExcelDeepLoading(false);
+    }
+  };
+
+  const handleRunExcelCompare = async () => {
+    try {
+      setExcelCompareOpen(true);
+      setExcelCompareLoading(true);
+      setExcelCompareError("");
+      const res = await API.getPspExcelCompare(dateStr);
+      if (!res.success) throw new Error(res.message || "Failed to compare PSP Excel");
+      if (!res.available) {
+        setExcelCompareData(null);
+        setExcelCompareError(res.error || "PSP Excel file not found for this date.");
+        return;
+      }
+      setExcelCompareData(res);
+    } catch (err) {
+      setExcelCompareError(err.message || "Error running on-the-fly Excel comparison.");
+      setExcelCompareData(null);
+    } finally {
+      setExcelCompareLoading(false);
+    }
+  };
 
   const refreshSourcesAndLoad = async () => {
     try {
@@ -261,6 +325,7 @@ export default function PSPReportChecking() {
   );
   const showCurveColumns = table?.include_curve_columns !== false;
   const isShortageTable = table?.table_type === "shortage";
+  const isShortageCrossCheckTable = table?.table_type === "shortage_crosscheck";
   const isDemandTable = table?.table_type === "demand";
   const isTransnationalTable = table?.table_type === "transnational";
   const checkSummary = useMemo(() => {
@@ -663,7 +728,7 @@ export default function PSPReportChecking() {
             <div className="text-center text-muted fw-semibold py-5">No report checking data loaded.</div>
           ) : (
             <div className="table-responsive" style={{ maxHeight: "62vh", overflow: "auto" }}>
-              <table className="table table-hover align-middle theme-table mb-0" style={{ minWidth: isShortageTable ? "820px" : isDemandTable ? "2150px" : isTransnationalTable ? "1280px" : "1180px" }}>
+              <table className="table table-hover align-middle theme-table mb-0" style={{ minWidth: isShortageTable ? "820px" : isShortageCrossCheckTable ? "880px" : isDemandTable ? "2150px" : isTransnationalTable ? "1280px" : "1180px" }}>
                 <thead style={{ position: "sticky", top: 0, zIndex: 2 }}>
                   {isDemandTable ? (
                     <>
@@ -713,6 +778,15 @@ export default function PSPReportChecking() {
                           {column.label}
                         </th>
                       ))}
+                    </tr>
+                  ) : isShortageCrossCheckTable ? (
+                    <tr>
+                      <th style={{ width: "180px" }}>Constituent</th>
+                      <th className="text-end" title="Report on energy shortage_ERLDC_ddmmyyyy.xlsx">Excel Energy Shortage (MU)</th>
+                      <th className="text-end" title="RTG_DB > psp_data > pspstateloaddetailsER > SHORTAGE">PSP Shortage (MU)</th>
+                      <th className="text-end">Diff (MU)</th>
+                      <th className="text-end" title="DemandAndShortageData_dd_mm_yyyy.xlsx">Peak 15-Min Shortage (MW)</th>
+                      <th className="text-center">Status</th>
                     </tr>
                   ) : (
                     <tr>
@@ -767,10 +841,11 @@ export default function PSPReportChecking() {
                               }
                               if (suffix === "hourly_diff") {
                                 const tone = diffTone(value);
+                                const isMismatch = row[`${group.key}_hourly_status`] === false || (value !== null && value !== undefined && Math.abs(Number(value)) >= 0.001);
                                 return (
                                   <td key={`${group.key}-${suffix}`} className="text-end">
                                     <span
-                                      className="fw-bold rounded-pill px-2 py-1"
+                                      className={`fw-bold rounded-pill px-2 py-1${isMismatch ? " psp-mismatch-blink" : ""}`}
                                       style={{ color: tone.color, backgroundColor: tone.background, fontSize: "0.72rem" }}
                                     >
                                       {formatValue(value, "MW")}
@@ -780,10 +855,11 @@ export default function PSPReportChecking() {
                               }
                               if (suffix === "diff") {
                                 const tone = diffTone(value);
+                                const isMismatch = value !== null && value !== undefined && Math.abs(Number(value)) >= 0.001;
                                 return (
                                   <td key={`${group.key}-${suffix}`} className="text-end">
                                     <span
-                                      className="fw-bold rounded-pill px-2 py-1"
+                                      className={`fw-bold rounded-pill px-2 py-1${isMismatch ? " psp-mismatch-blink" : ""}`}
                                       style={{ color: tone.color, backgroundColor: tone.background, fontSize: "0.72rem" }}
                                     >
                                       {formatValue(value, "MW")}
@@ -793,9 +869,28 @@ export default function PSPReportChecking() {
                               }
                               if (["yesterday", "average_last_7_days", "same_day_last_week", "same_day_last_year"].includes(suffix)) {
                                 const operationalValue = row[`${group.key}_operational`];
+                                const sevenDaySeries = suffix === "average_last_7_days" ? row[`${group.key}_last_7_days_series`] : null;
+                                const canOpenSevenDay = suffix === "average_last_7_days" && Array.isArray(sevenDaySeries) && sevenDaySeries.length > 0;
                                 return (
-                                  <td key={`${group.key}-${suffix}`} className="text-end">
-                                    {renderValueWithDiff(value, operationalValue, "MW")}
+                                  <td
+                                    key={`${group.key}-${suffix}`}
+                                    className="text-end"
+                                    style={canOpenSevenDay ? { cursor: "pointer" } : undefined}
+                                    title={canOpenSevenDay ? `Click to view 7-day ${group.label} graph for ${row.state}` : undefined}
+                                    onClick={canOpenSevenDay ? () => setSevenDayChartModal({
+                                      state: row.state,
+                                      metricLabel: group.label,
+                                      unit: "MW",
+                                      avgValue: value,
+                                      operationalValue,
+                                      color: group.border || "#0284C7",
+                                      series: sevenDaySeries,
+                                    }) : undefined}
+                                  >
+                                    <div className={canOpenSevenDay ? "d-inline-flex align-items-center gap-1 justify-content-end" : undefined}>
+                                      {canOpenSevenDay && <TrendingUp size={12} style={{ color: group.border || "#0284C7", flexShrink: 0 }} />}
+                                      {renderValueWithDiff(value, operationalValue, "MW")}
+                                    </div>
                                   </td>
                                 );
                               }
@@ -855,12 +950,100 @@ export default function PSPReportChecking() {
                         </tr>
                       );
                     }
+                    if (isShortageCrossCheckTable) {
+                      const matched = row.matched !== false;
+                      const diffToneSc = diffTone(row.diff_mu);
+                      const hasSeries = Array.isArray(row.blockwise_series) && row.blockwise_series.length > 0;
+                      const openModal = () => {
+                        if (!hasSeries) return;
+                        setBlockwiseShortageModal({
+                          state: row.state,
+                          excelMu: row.excel_mu,
+                          pspShortage: row.psp_shortage,
+                          diffMu: row.diff_mu,
+                          matched,
+                          peakMw: row.peak_block_shortage_mw,
+                          series: row.blockwise_series,
+                        });
+                      };
+                      return (
+                        <tr key={row.state}>
+                          <td className="fw-bold text-dark">{row.state}</td>
+                          <td
+                            className="text-end"
+                            style={hasSeries ? { cursor: "pointer" } : undefined}
+                            title={hasSeries ? `Click to view 15-min blockwise shortage & demand plot for ${row.state}` : undefined}
+                            onClick={openModal}
+                          >
+                            <span
+                              className={`d-inline-flex align-items-center gap-1 fw-bold rounded-pill px-2 py-1 ${!matched ? "psp-mismatch-blink" : ""}`}
+                              style={{
+                                color: !matched ? "#B91C1C" : "#03624C",
+                                backgroundColor: !matched ? "#FEE2E2" : "#ECFDF5",
+                                fontSize: "0.75rem",
+                              }}
+                            >
+                              {hasSeries && <TrendingUp size={12} />}
+                              {formatValue(row.excel_mu, "MU")}
+                            </span>
+                          </td>
+                          <td
+                            className="text-end fw-bold"
+                            style={hasSeries ? { cursor: "pointer" } : undefined}
+                            onClick={openModal}
+                          >
+                            <span className={!matched ? "text-danger psp-mismatch-blink d-inline-block rounded px-1" : "text-dark"}>
+                              {formatValue(row.psp_shortage, "MU")}
+                            </span>
+                          </td>
+                          <td className="text-end">
+                            <span
+                              className={`fw-bold rounded-pill px-2 py-1${!matched ? " psp-mismatch-blink" : ""}`}
+                              style={{ color: diffToneSc.color, backgroundColor: diffToneSc.background, fontSize: "0.74rem" }}
+                            >
+                              {formatValue(row.diff_mu, "MU")}
+                            </span>
+                          </td>
+                          <td className="text-end fw-semibold text-secondary">
+                            {formatValue(row.peak_block_shortage_mw, "MW")}
+                          </td>
+                          <td className="text-center">
+                            <span
+                              className={`fw-bold rounded-pill px-2 py-1 ${matched ? "bg-success-subtle text-success" : "bg-danger-subtle text-danger psp-mismatch-blink"}`}
+                              style={{ fontSize: "0.72rem" }}
+                            >
+                              {matched ? "Matched" : "Mismatch"}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    }
                     return (
                       <tr key={row.state}>
                         <td className="fw-bold text-dark">{row.state}</td>
                         <td className="text-end fw-bold">{formatValue(row.operational_day, table.unit)}</td>
                         <td className="text-end">{renderValueWithDiff(row.yesterday, row.operational_day, table.unit)}</td>
-                        <td className="text-end">{renderValueWithDiff(row.average_last_7_days, row.operational_day, table.unit)}</td>
+                        <td
+                          className="text-end"
+                          style={Array.isArray(row.last_7_days_series) && row.last_7_days_series.length ? { cursor: "pointer" } : undefined}
+                          title={Array.isArray(row.last_7_days_series) && row.last_7_days_series.length ? `Click to view 7-day ${table.title} graph for ${row.state}` : undefined}
+                          onClick={Array.isArray(row.last_7_days_series) && row.last_7_days_series.length ? () => setSevenDayChartModal({
+                            state: row.state,
+                            metricLabel: table.title,
+                            unit: table.unit,
+                            avgValue: row.average_last_7_days,
+                            operationalValue: row.operational_day,
+                            color: "#03624C",
+                            series: row.last_7_days_series,
+                          }) : undefined}
+                        >
+                          <div className="d-inline-flex align-items-center gap-1 justify-content-end">
+                            {Array.isArray(row.last_7_days_series) && row.last_7_days_series.length > 0 && (
+                              <TrendingUp size={12} style={{ color: "#03624C", flexShrink: 0 }} />
+                            )}
+                            {renderValueWithDiff(row.average_last_7_days, row.operational_day, table.unit)}
+                          </div>
+                        </td>
                         <td className="text-end">{renderValueWithDiff(row.same_day_last_week, row.operational_day, table.unit)}</td>
                         <td className="text-end">{renderValueWithDiff(row.same_day_last_year, row.operational_day, table.unit)}</td>
                         {showCurveColumns && (
@@ -871,7 +1054,7 @@ export default function PSPReportChecking() {
                         {showCurveColumns && (
                           <td className="text-end">
                             <span
-                              className="fw-bold rounded-pill px-2 py-1"
+                              className={`fw-bold rounded-pill px-2 py-1${row.difference_operational_vs_curve !== null && row.difference_operational_vs_curve !== undefined && Math.abs(Number(row.difference_operational_vs_curve)) >= 0.001 ? " psp-mismatch-blink" : ""}`}
                               style={{ color: tone.color, backgroundColor: tone.background, fontSize: "0.74rem" }}
                             >
                               {formatValue(row.difference_operational_vs_curve, table.unit)}
@@ -883,6 +1066,652 @@ export default function PSPReportChecking() {
                   })}
                 </tbody>
               </table>
+            </div>
+          )}
+        </div>
+
+        {/* On-the-fly PSP Excel Deep Check (3A Gen, 3A-2A Consistency, 2A Curve/Shortage) */}
+        <div className="theme-glass-card p-3 mt-3">
+          <div className="d-flex align-items-center justify-content-between gap-2 flex-wrap">
+            <button
+              type="button"
+              className="btn btn-link text-decoration-none p-0 d-flex align-items-center gap-2 text-dark fw-bold"
+              onClick={() => setExcelDeepOpen((prev) => !prev)}
+            >
+              {excelDeepOpen ? <ChevronDown size={18} /> : <ChevronRight size={18} />}
+              <Activity size={18} style={{ color: "#1D3C96" }} />
+              <span>PSP Excel Deep Check (3A Gen, 3A-2A Consistency &amp; 2A Curve/Shortage) — On-the-Fly</span>
+            </button>
+            <div className="d-flex align-items-center gap-2">
+              {excelDeepData?.file && (
+                <span className="badge bg-light text-dark border" style={{ fontSize: "0.72rem" }}>
+                  {excelDeepData.file.filename} (R{excelDeepData.file.rev_rank})
+                </span>
+              )}
+              <button
+                type="button"
+                className="btn btn-sm theme-btn-primary d-flex align-items-center gap-1"
+                onClick={handleRunExcelDeepCheck}
+                disabled={excelDeepLoading}
+                style={{ fontSize: "0.74rem", padding: "5px 12px" }}
+              >
+                <RefreshCw size={13} className={excelDeepLoading ? "spin" : ""} />
+                <span>{excelDeepLoading ? "Checking..." : "Run Excel Deep Check"}</span>
+              </button>
+            </div>
+          </div>
+
+          {excelDeepOpen && (
+            <div className="mt-3 pt-3 border-top">
+              {!excelDeepData && !excelDeepLoading && !excelDeepError && (
+                <div className="text-muted small py-2">
+                  Click <strong>Run Excel Deep Check</strong> to validate Section 3A generation rules (with 7-day click trends &amp; CRMS outage capacity on bar), 3A-2A consistency, and 2A Curve/Shortage cross-checks on the fly (nothing is saved).
+                </div>
+              )}
+
+              {excelDeepLoading && (
+                <div className="d-flex align-items-center justify-content-center py-4">
+                  <div className="spinner-border text-primary spinner-border-sm me-2" role="status"></div>
+                  <span className="small fw-bold text-secondary">Running on-the-fly PSP Excel, Curve &amp; CRMS outage checks...</span>
+                </div>
+              )}
+
+              {excelDeepError && (
+                <div className="alert alert-warning mb-0 py-2 small">{excelDeepError}</div>
+              )}
+
+              {excelDeepData && !excelDeepLoading && (
+                <>
+                  <div className="d-flex align-items-center justify-content-between gap-2 flex-wrap mb-3 p-2 rounded-3 bg-light border">
+                    <div className="small text-secondary">
+                      <strong>PSP Excel:</strong> {excelDeepData.file?.filename} (R{excelDeepData.file?.rev_rank}){" "}
+                      <span className="ms-2"><strong>Curve File:</strong> {excelDeepData.curve_file || "Not Found"}</span>
+                      {excelDeepData.curve_error && (
+                        <span className="ms-2 text-danger">({excelDeepData.curve_error})</span>
+                      )}
+                    </div>
+                    <label className="form-check form-switch d-flex align-items-center gap-2 mb-0 small fw-semibold" style={{ cursor: "pointer" }}>
+                      <input
+                        className="form-check-input"
+                        type="checkbox"
+                        checked={excelDeepMismatchesOnly}
+                        onChange={(e) => setExcelDeepMismatchesOnly(e.target.checked)}
+                      />
+                      <span>Mismatches Only</span>
+                    </label>
+                  </div>
+
+                  <div className="d-flex gap-2 flex-wrap mb-3">
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${excelDeepTab === "3A" ? "theme-btn-primary" : "theme-btn-outline"}`}
+                      onClick={() => setExcelDeepTab("3A")}
+                      style={{ fontSize: "0.73rem", padding: "5px 11px" }}
+                    >
+                      3A State Entity Gen ({excelDeepData.summary?.["3a_total"] || 0})
+                      {(excelDeepData.summary?.["3a_mismatches"] || 0) > 0 && (
+                        <span className="badge bg-danger text-white ms-1 psp-mismatch-blink" style={{ fontSize: "0.66rem" }}>
+                          {excelDeepData.summary["3a_mismatches"]}
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${excelDeepTab === "3A_2A" ? "theme-btn-primary" : "theme-btn-outline"}`}
+                      onClick={() => setExcelDeepTab("3A_2A")}
+                      style={{ fontSize: "0.73rem", padding: "5px 11px" }}
+                    >
+                      3A vs 2A Consistency ({excelDeepData.summary?.["3a_2a_total"] || 0})
+                      {(excelDeepData.summary?.["3a_2a_mismatches"] || 0) > 0 && (
+                        <span className="badge bg-danger text-white ms-1 psp-mismatch-blink" style={{ fontSize: "0.66rem" }}>
+                          {excelDeepData.summary["3a_2a_mismatches"]}
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${excelDeepTab === "2A_CC" ? "theme-btn-primary" : "theme-btn-outline"}`}
+                      onClick={() => setExcelDeepTab("2A_CC")}
+                      style={{ fontSize: "0.73rem", padding: "5px 11px" }}
+                    >
+                      2A Curve &amp; Shortage Cross-Check ({excelDeepData.summary?.["2a_cc_total"] || 0})
+                      {(excelDeepData.summary?.["2a_cc_mismatches"] || 0) > 0 && (
+                        <span className="badge bg-danger text-white ms-1 psp-mismatch-blink" style={{ fontSize: "0.66rem" }}>
+                          {excelDeepData.summary["2a_cc_mismatches"]}
+                        </span>
+                      )}
+                    </button>
+                  </div>
+
+                  {excelDeepTab === "3A" && (
+                    <div className="table-responsive border rounded-3" style={{ maxHeight: "52vh", overflow: "auto" }}>
+                      <table className="table table-bordered table-hover align-middle theme-table mb-0" style={{ minWidth: "1260px", fontSize: "0.75rem" }}>
+                        <thead style={{ position: "sticky", top: 0, zIndex: 2 }}>
+                          <tr>
+                            <th className="text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)" }}>State</th>
+                            <th className="text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)" }}>Station</th>
+                            <th className="text-end text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)" }}>Inst. Cap</th>
+                            <th className="text-end text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)" }}>Outage (MW)</th>
+                            <th className="text-end text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)" }}>Cap on Bar</th>
+                            <th className="text-end text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)" }}>19:00 Peak</th>
+                            <th className="text-end text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)" }}>03:00 Off-Peak</th>
+                            <th className="text-end text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)" }}>Avg MW</th>
+                            <th className="text-end text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)" }}>Day Peak (7D)</th>
+                            <th className="text-end text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)" }}>Min Gen</th>
+                            <th className="text-end text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)" }}>Gross (MU)</th>
+                            <th className="text-end text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)" }}>Net (MU) (7D)</th>
+                            <th className="text-center text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)", minWidth: "180px" }}>Check Status</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {(excelDeepData.checks_3a || [])
+                            .filter((r) => !excelDeepMismatchesOnly || !r.overall_ok)
+                            .map((r, idx) => {
+                              const hasPeak7d = Array.isArray(r.day_peak_7d_series) && r.day_peak_7d_series.length > 0;
+                              const hasNet7d = Array.isArray(r.net_mu_7d_series) && r.net_mu_7d_series.length > 0;
+                              return (
+                                <tr key={`${r.state}-${r.station}-${idx}`} style={!r.overall_ok ? { backgroundColor: "#FFFBFB" } : undefined}>
+                                  <td className="fw-bold text-secondary">{r.state}</td>
+                                  <td className="fw-bold text-dark" title={r.raw_name}>{r.station}</td>
+                                  <td className="text-end">{formatValue(r.inst_cap, "MW")}</td>
+                                  <td className="text-end" title={r.outage_units || "No CRMS outage"}>{formatValue(r.outage_mw, "MW")}</td>
+                                  <td className="text-end fw-semibold">{formatValue(r.cap_on_bar, "MW")}</td>
+                                  <td className="text-end">{formatValue(r.peak_mw, "MW")}</td>
+                                  <td className="text-end">{formatValue(r.off_peak_mw, "MW")}</td>
+                                  <td className="text-end">{formatValue(r.avg_mw, "MW")}</td>
+                                  <td
+                                    className="text-end fw-bold"
+                                    style={hasPeak7d ? { cursor: "pointer", color: "#0284C7" } : undefined}
+                                    title={hasPeak7d ? `Click to view 7-day Day Peak trend for ${r.station}` : undefined}
+                                    onClick={hasPeak7d ? () => setSevenDayChartModal({
+                                      state: `${r.state} - ${r.station}`,
+                                      metricLabel: "Day Peak",
+                                      unit: "MW",
+                                      avgValue: null,
+                                      operationalValue: r.day_peak_mw,
+                                      color: "#0284C7",
+                                      series: r.day_peak_7d_series,
+                                    }) : undefined}
+                                  >
+                                    <span className="d-inline-flex align-items-center gap-1">
+                                      {hasPeak7d && <TrendingUp size={12} />}
+                                      {formatValue(r.day_peak_mw, "MW")}
+                                    </span>
+                                  </td>
+                                  <td className="text-end">{r.min_gen_mw !== null && r.min_gen_mw !== undefined ? formatValue(r.min_gen_mw, "MW") : "-"}</td>
+                                  <td className="text-end">{formatValue(r.gross_mu, "MU")}</td>
+                                  <td
+                                    className="text-end fw-bold"
+                                    style={hasNet7d ? { cursor: "pointer", color: "#03624C" } : undefined}
+                                    title={hasNet7d ? `Click to view 7-day Day Energy Net trend for ${r.station}` : undefined}
+                                    onClick={hasNet7d ? () => setSevenDayChartModal({
+                                      state: `${r.state} - ${r.station}`,
+                                      metricLabel: "Day Energy Net",
+                                      unit: "MU",
+                                      avgValue: null,
+                                      operationalValue: r.net_mu,
+                                      color: "#03624C",
+                                      series: r.net_mu_7d_series,
+                                    }) : undefined}
+                                  >
+                                    <span className="d-inline-flex align-items-center gap-1">
+                                      {hasNet7d && <TrendingUp size={12} />}
+                                      {formatValue(r.net_mu, "MU")}
+                                    </span>
+                                  </td>
+                                  <td className="text-center">
+                                    {r.overall_ok ? (
+                                      <span className="badge bg-success-subtle text-success" style={{ fontSize: "0.71rem" }}>All Checks OK</span>
+                                    ) : (
+                                      <span className="badge bg-danger-subtle text-danger psp-mismatch-blink" style={{ fontSize: "0.7rem", whiteSpace: "normal" }}>
+                                        {(r.reasons || []).join(" | ")}
+                                      </span>
+                                    )}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {excelDeepTab === "3A_2A" && (() => {
+                    const groups = [
+                      { key: "3A Total THERMAL vs 2A Thermal", label: "Thermal" },
+                      { key: "3A Total RES vs 2A Renewable", label: "RES" },
+                      { key: "3A Total HYDEL vs 2A Hydro", label: "Hydro" },
+                      { key: "3A State Total vs 2A Total", label: "State Total" },
+                      { key: "2A Total == Sum of Components", label: "2A Component Sum" },
+                    ];
+                    const byState = new Map();
+                    (excelDeepData.checks_3a_2a || []).forEach((r) => {
+                      if (!byState.has(r.state)) {
+                        byState.set(r.state, { state: r.state, hasMismatch: false, cells: {} });
+                      }
+                      const entry = byState.get(r.state);
+                      entry.cells[r.check_name] = r;
+                      if (!r.matched) entry.hasMismatch = true;
+                    });
+                    const stateRows = Array.from(byState.values())
+                      .filter((ent) => !excelDeepMismatchesOnly || ent.hasMismatch)
+                      .sort((a, b) => (b.hasMismatch ? 1 : 0) - (a.hasMismatch ? 1 : 0) || a.state.localeCompare(b.state));
+
+                    return (
+                      <div className="table-responsive border rounded-3" style={{ maxHeight: "52vh", overflow: "auto" }}>
+                        <table className="table table-bordered table-hover align-middle theme-table mb-0" style={{ minWidth: "1520px", fontSize: "0.75rem" }}>
+                          <thead style={{ position: "sticky", top: 0, zIndex: 2 }}>
+                            <tr>
+                              <th
+                                className="text-center align-middle text-white fw-bold"
+                                style={{ backgroundColor: "#047857", borderColor: "rgba(255,255,255,0.25)", minWidth: "130px" }}
+                              />
+                              {groups.map((g) => (
+                                <th
+                                  key={g.key}
+                                  colSpan={3}
+                                  className="text-center text-white fw-bold"
+                                  style={{ backgroundColor: "#047857", borderColor: "rgba(255,255,255,0.25)", padding: "7px 8px" }}
+                                >
+                                  {g.label}
+                                </th>
+                              ))}
+                            </tr>
+                            <tr>
+                              <th
+                                className="text-center align-middle text-white fw-bold"
+                                style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)" }}
+                              >
+                                State
+                              </th>
+                              {groups.flatMap((g) => [
+                                <th key={`${g.key}-3a`} className="text-end text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)" }}>
+                                  3A / Component Sum (MU)
+                                </th>,
+                                <th key={`${g.key}-2a`} className="text-end text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)" }}>
+                                  2A Value (MU)
+                                </th>,
+                                <th key={`${g.key}-diff`} className="text-center text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)" }}>
+                                  Diff (MU)
+                                </th>,
+                              ])}
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {stateRows.map((ent) => (
+                              <tr key={ent.state} style={ent.hasMismatch ? { backgroundColor: "#FFFBFB" } : undefined}>
+                                <td className="fw-bold text-dark">{ent.state}</td>
+                                {groups.flatMap((g) => {
+                                  const cell = ent.cells[g.key];
+                                  if (!cell) {
+                                    return [
+                                      <td key={`${ent.state}-${g.key}-3a`} className="text-end text-muted" />,
+                                      <td key={`${ent.state}-${g.key}-2a`} className="text-end text-muted" />,
+                                      <td key={`${ent.state}-${g.key}-diff`} className="text-center text-muted" />,
+                                    ];
+                                  }
+                                  return [
+                                    <td key={`${ent.state}-${g.key}-3a`} className="text-end fw-semibold">
+                                      {Number(cell.val_3a).toLocaleString("en-IN", { maximumFractionDigits: 3 })}
+                                    </td>,
+                                    <td key={`${ent.state}-${g.key}-2a`} className="text-end fw-semibold">
+                                      {Number(cell.val_2a).toLocaleString("en-IN", { maximumFractionDigits: 3 })}
+                                    </td>,
+                                    <td key={`${ent.state}-${g.key}-diff`} className="text-center">
+                                      <span
+                                        className={`fw-bold rounded px-1 ${cell.matched ? "text-success" : "text-danger bg-danger-subtle psp-mismatch-blink"}`}
+                                        style={{ fontSize: "0.72rem" }}
+                                      >
+                                        {Number(cell.diff).toLocaleString("en-IN", { maximumFractionDigits: 3 })} {cell.matched ? "(Match)" : "(mismatch)"}
+                                      </span>
+                                    </td>,
+                                  ];
+                                })}
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    );
+                  })()}
+
+                  {excelDeepTab === "2A_CC" && (
+                    <div className="table-responsive border rounded-3" style={{ maxHeight: "52vh", overflow: "auto" }}>
+                      <table className="table table-bordered table-hover align-middle theme-table mb-0" style={{ minWidth: "1100px", fontSize: "0.76rem" }}>
+                        <thead style={{ position: "sticky", top: 0, zIndex: 2 }}>
+                          <tr>
+                            <th rowSpan={2} className="text-center align-middle text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)" }}>
+                              State
+                            </th>
+                            <th colSpan={3} className="text-center text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)" }}>
+                              Net SCH (MU) vs Curve SCHD&amp;DC
+                            </th>
+                            <th colSpan={3} className="text-center text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)" }}>
+                              Drawal (MU) vs Curve 30SEC (AW5:BC2887)
+                            </th>
+                            <th colSpan={4} className="text-center text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)" }}>
+                              Shortage (-ve) vs Energy Shortage Excel &amp; 15-Min Blocks
+                            </th>
+                          </tr>
+                          <tr>
+                            <th className="text-center fw-bold" style={{ backgroundColor: "#F8FAFC", color: "#1E293B" }}>2A Net SCH</th>
+                            <th className="text-center fw-bold" style={{ backgroundColor: "#F8FAFC", color: "#1E293B" }}>Curve SCH</th>
+                            <th className="text-center fw-bold" style={{ backgroundColor: "#F8FAFC", color: "#1E293B" }}>Diff</th>
+                            <th className="text-center fw-bold" style={{ backgroundColor: "#F8FAFC", color: "#1E293B" }}>2A Drawal</th>
+                            <th className="text-center fw-bold" style={{ backgroundColor: "#F8FAFC", color: "#1E293B" }}>Curve Drawal</th>
+                            <th className="text-center fw-bold" style={{ backgroundColor: "#F8FAFC", color: "#1E293B" }}>Diff</th>
+                            <th className="text-center fw-bold" style={{ backgroundColor: "#F8FAFC", color: "#1E293B" }}>2A Shortage</th>
+                            <th className="text-center fw-bold" style={{ backgroundColor: "#F8FAFC", color: "#1E293B" }}>Excel MU</th>
+                            <th className="text-center fw-bold" style={{ backgroundColor: "#F8FAFC", color: "#1E293B" }}>Non-Zero Blocks</th>
+                            <th className="text-center fw-bold" style={{ backgroundColor: "#F8FAFC", color: "#1E293B" }}>Reason / Status</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {(excelDeepData.checks_2a_crosscheck || [])
+                            .filter((r) => !excelDeepMismatchesOnly || !r.overall_ok)
+                            .map((r) => (
+                              <tr key={r.state} style={!r.overall_ok ? { backgroundColor: "#FFFBFB" } : undefined}>
+                                <td className="fw-bold text-dark">{r.state}</td>
+                                <td className="text-end fw-semibold">{formatValue(r.sch_2a, "MU")}</td>
+                                <td className="text-end fw-semibold">{formatValue(r.sch_curve, "MU")}</td>
+                                <td className="text-center">
+                                  <span className={`fw-bold rounded px-1 ${r.sch_ok ? "text-success" : "text-danger bg-danger-subtle psp-mismatch-blink"}`}>
+                                    {formatValue(r.sch_diff, "MU")} {r.sch_ok ? "(Match)" : "(Mismatch)"}
+                                  </span>
+                                </td>
+                                <td className="text-end fw-semibold">{formatValue(r.drw_2a, "MU")}</td>
+                                <td className="text-end fw-semibold">{formatValue(r.drw_curve, "MU")}</td>
+                                <td className="text-center">
+                                  <span className={`fw-bold rounded px-1 ${r.drw_ok ? "text-success" : "text-danger bg-danger-subtle psp-mismatch-blink"}`}>
+                                    {formatValue(r.drw_diff, "MU")} {r.drw_ok ? "(Match)" : "(Mismatch)"}
+                                  </span>
+                                </td>
+                                <td className="text-end fw-semibold">{formatValue(r.shortage_2a, "MU")}</td>
+                                <td className="text-end fw-semibold">{formatValue(r.shortage_excel_mu, "MU")}</td>
+                                <td className="text-center fw-semibold">{r.nonzero_block_count || 0}</td>
+                                <td className="text-center">
+                                  <span className={`badge ${r.short_ok ? "bg-success-subtle text-success" : "bg-danger-subtle text-danger psp-mismatch-blink"}`} style={{ whiteSpace: "normal" }}>
+                                    {r.short_reason}
+                                  </span>
+                                </td>
+                              </tr>
+                            ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* On-the-fly PSP Excel (Latest Revision) vs API PSP Data Collapsible Section */}
+        <div className="theme-glass-card p-3 mt-3">
+          <div className="d-flex align-items-center justify-content-between gap-2 flex-wrap">
+            <button
+              type="button"
+              className="btn btn-link text-decoration-none p-0 d-flex align-items-center gap-2 text-dark fw-bold"
+              onClick={() => setExcelCompareOpen((prev) => !prev)}
+            >
+              {excelCompareOpen ? <ChevronDown size={18} /> : <ChevronRight size={18} />}
+              <FileSpreadsheet size={18} style={{ color: "#03624C" }} />
+              <span>PSP Excel (Latest Revision) vs API Data — On-the-Fly Check</span>
+            </button>
+            <div className="d-flex align-items-center gap-2">
+              {excelCompareData?.file && (
+                <span className="badge bg-light text-dark border" style={{ fontSize: "0.72rem" }}>
+                  {excelCompareData.file.filename} (R{excelCompareData.file.rev_rank})
+                </span>
+              )}
+              <button
+                type="button"
+                className="btn btn-sm theme-btn-primary d-flex align-items-center gap-1"
+                onClick={handleRunExcelCompare}
+                disabled={excelCompareLoading}
+                style={{ fontSize: "0.74rem", padding: "5px 12px" }}
+              >
+                <RefreshCw size={13} className={excelCompareLoading ? "spin" : ""} />
+                <span>{excelCompareLoading ? "Comparing..." : "Fetch & Compare Latest PSP Excel"}</span>
+              </button>
+            </div>
+          </div>
+
+          {excelCompareOpen && (
+            <div className="mt-3 pt-3 border-top">
+              {!excelCompareData && !excelCompareLoading && !excelCompareError && (
+                <div className="text-muted small py-2">
+                  Click <strong>Fetch &amp; Compare Latest PSP Excel</strong> to parse the latest revised `.xls`/`.xlsx` file on the fly and compare it with API PSP data (nothing is saved).
+                </div>
+              )}
+
+              {excelCompareLoading && (
+                <div className="d-flex align-items-center justify-content-center py-4">
+                  <div className="spinner-border text-success spinner-border-sm me-2" role="status"></div>
+                  <span className="small fw-bold text-secondary">Reading latest revised PSP Excel &amp; comparing on the fly...</span>
+                </div>
+              )}
+
+              {excelCompareError && (
+                <div className="alert alert-warning mb-0 py-2 small">{excelCompareError}</div>
+              )}
+
+              {excelCompareData && !excelCompareLoading && (
+                <>
+                  <div className="d-flex align-items-center justify-content-between gap-2 flex-wrap mb-3 p-2 rounded-3 bg-light border">
+                    <div className="small text-secondary">
+                      <strong>File:</strong> {excelCompareData.file?.filename}{" "}
+                      <span className="ms-2"><strong>Rev:</strong> R{excelCompareData.file?.rev_rank}</span>{" "}
+                      <span className="ms-2"><strong>Modified:</strong> {excelCompareData.file?.mtime}</span>{" "}
+                      <span className="ms-2"><strong>Header Date:</strong> {excelCompareData.file?.report_date}</span>{" "}
+                      <span className="ms-2"><strong>Grid:</strong> {excelCompareData.file?.nrows}×{excelCompareData.file?.ncols} ({excelCompareData.file?.layout})</span>
+                    </div>
+                    <div className="d-flex align-items-center gap-2">
+                      <span className="badge bg-success-subtle text-success" style={{ fontSize: "0.74rem" }}>
+                        Matched: {(excelCompareData.total_compared || 0) - (excelCompareData.total_mismatches || 0)} / {excelCompareData.total_compared || 0}
+                      </span>
+                      <span
+                        className={`badge ${excelCompareData.total_mismatches ? "bg-danger-subtle text-danger psp-mismatch-blink" : "bg-success-subtle text-success"}`}
+                        style={{ fontSize: "0.74rem" }}
+                      >
+                        Mismatches: {excelCompareData.total_mismatches || 0}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="d-flex align-items-center justify-content-between gap-2 flex-wrap mb-2">
+                    <div className="d-flex gap-1 flex-wrap">
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${excelCompareSection === "ALL" ? "theme-btn-primary" : "theme-btn-outline"}`}
+                        onClick={() => setExcelCompareSection("ALL")}
+                        style={{ fontSize: "0.72rem", padding: "4px 10px" }}
+                      >
+                        All ({excelCompareData.total_compared || 0})
+                      </button>
+                      {(excelCompareData.sections || []).map((sec) => (
+                        <button
+                          key={sec.key}
+                          type="button"
+                          className={`btn btn-sm ${excelCompareSection === sec.key ? "theme-btn-primary" : "theme-btn-outline"}`}
+                          onClick={() => setExcelCompareSection(sec.key)}
+                          style={{ fontSize: "0.72rem", padding: "4px 10px" }}
+                        >
+                          {sec.label}{" "}
+                          {sec.mismatches > 0 && (
+                            <span className="badge bg-danger text-white ms-1 psp-mismatch-blink" style={{ fontSize: "0.65rem" }}>
+                              {sec.mismatches}
+                            </span>
+                          )}
+                        </button>
+                      ))}
+                    </div>
+
+                    <label className="form-check form-switch d-flex align-items-center gap-2 mb-0 small fw-semibold" style={{ cursor: "pointer" }}>
+                      <input
+                        className="form-check-input"
+                        type="checkbox"
+                        checked={excelCompareMismatchesOnly}
+                        onChange={(e) => setExcelCompareMismatchesOnly(e.target.checked)}
+                      />
+                      <span>Mismatches Only</span>
+                    </label>
+                  </div>
+
+                  {(() => {
+                    const allSections = (excelCompareData.sections || [])
+                      .filter((sec) => excelCompareSection === "ALL" || sec.key === excelCompareSection)
+                      .slice()
+                      .sort((a, b) => (b.mismatches > 0 ? 1 : 0) - (a.mismatches > 0 ? 1 : 0));
+
+                    return allSections.map((sec) => {
+                      const secRows = (excelCompareData.rows || []).filter((r) => r.section === sec.key);
+                      if (!secRows.length) return null;
+
+                      const metricOrder = [];
+                      const entityMap = new Map();
+                      secRows.forEach((r) => {
+                        if (!metricOrder.includes(r.metric)) metricOrder.push(r.metric);
+                        if (!entityMap.has(r.entity)) {
+                          entityMap.set(r.entity, { section: r.section, entity: r.entity, hasMismatch: false, cells: {} });
+                        }
+                        const ent = entityMap.get(r.entity);
+                        ent.cells[r.metric] = r;
+                        if (!r.matched) ent.hasMismatch = true;
+                      });
+
+                      const pivotedEntities = Array.from(entityMap.values())
+                        .filter((ent) => !excelCompareMismatchesOnly || ent.hasMismatch)
+                        .sort((a, b) => (b.hasMismatch ? 1 : 0) - (a.hasMismatch ? 1 : 0));
+
+                      if (!pivotedEntities.length) return null;
+
+                      return (
+                        <div key={sec.key} className="mb-3">
+                          {excelCompareSection === "ALL" && (
+                            <div className="d-flex align-items-center justify-content-between mb-1">
+                              <span className="fw-bold text-dark small">{sec.label}</span>
+                              {sec.mismatches > 0 ? (
+                                <span className="badge bg-danger-subtle text-danger psp-mismatch-blink" style={{ fontSize: "0.7rem" }}>
+                                  {sec.mismatches} Mismatch{sec.mismatches > 1 ? "es" : ""}
+                                </span>
+                              ) : (
+                                <span className="badge bg-success-subtle text-success" style={{ fontSize: "0.7rem" }}>
+                                  All Matched
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          <div className="table-responsive border rounded-3" style={{ maxHeight: "52vh", overflow: "auto" }}>
+                            <table
+                              className="table table-bordered table-hover align-middle theme-table mb-0"
+                              style={{ minWidth: `${Math.max(760, 240 + metricOrder.length * 240)}px`, fontSize: "0.76rem" }}
+                            >
+                              <thead style={{ position: "sticky", top: 0, zIndex: 2 }}>
+                                <tr>
+                                  <th
+                                    rowSpan={2}
+                                    className="text-center align-middle fw-bold text-white"
+                                    style={{ width: "68px", backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)", padding: "10px 8px" }}
+                                  >
+                                    Section
+                                  </th>
+                                  <th
+                                    rowSpan={2}
+                                    className="text-center align-middle fw-bold text-white"
+                                    style={{ minWidth: "170px", backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)", padding: "10px 10px" }}
+                                  >
+                                    Entity / Station
+                                  </th>
+                                  {metricOrder.map((m) => (
+                                    <th
+                                      key={m}
+                                      colSpan={3}
+                                      className="text-center fw-bold text-white"
+                                      style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)", padding: "8px 10px", letterSpacing: "0.02em" }}
+                                    >
+                                      {m}
+                                    </th>
+                                  ))}
+                                </tr>
+                                <tr>
+                                  {metricOrder.flatMap((m) => [
+                                    <th
+                                      key={`${m}-ex`}
+                                      className="text-center fw-bold"
+                                      style={{ backgroundColor: "#F8FAFC", color: "#1E293B", borderColor: "#CBD5E1", padding: "7px 8px" }}
+                                    >
+                                      Excel
+                                    </th>,
+                                    <th
+                                      key={`${m}-api`}
+                                      className="text-center fw-bold"
+                                      style={{ backgroundColor: "#F8FAFC", color: "#1E293B", borderColor: "#CBD5E1", padding: "7px 8px" }}
+                                    >
+                                      API PSP Data
+                                    </th>,
+                                    <th
+                                      key={`${m}-diff`}
+                                      className="text-center fw-bold"
+                                      style={{ backgroundColor: "#F8FAFC", color: "#1E293B", borderColor: "#CBD5E1", padding: "7px 8px" }}
+                                    >
+                                      Diff
+                                    </th>,
+                                  ])}
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {pivotedEntities.map((ent) => (
+                                  <tr key={`${ent.section}-${ent.entity}`} style={ent.hasMismatch ? { backgroundColor: "#FFFBFB" } : undefined}>
+                                    <td className="text-center fw-bold text-secondary">{ent.section}</td>
+                                    <td className="fw-bold text-dark">{ent.entity}</td>
+                                    {metricOrder.map((m) => {
+                                      const cell = ent.cells[m];
+                                      if (!cell) {
+                                        return (
+                                          <>
+                                            <td key={`${ent.entity}-${m}-ex`} className="text-center text-muted">-</td>
+                                            <td key={`${ent.entity}-${m}-api`} className="text-center text-muted">-</td>
+                                            <td key={`${ent.entity}-${m}-diff`} className="text-center text-muted">-</td>
+                                          </>
+                                        );
+                                      }
+                                      const exDisp = typeof cell.excel_val === "number"
+                                        ? cell.excel_val.toLocaleString("en-IN", { maximumFractionDigits: 3 })
+                                        : (cell.excel_val ?? "-");
+                                      const apiDisp = typeof cell.api_val === "number"
+                                        ? cell.api_val.toLocaleString("en-IN", { maximumFractionDigits: 3 })
+                                        : (cell.api_val ?? "-");
+                                      const diffDisp = typeof cell.diff === "number"
+                                        ? cell.diff.toLocaleString("en-IN", { maximumFractionDigits: 3 })
+                                        : (cell.diff ?? "-");
+
+                                      return (
+                                        <>
+                                          <td key={`${ent.entity}-${m}-ex`} className="text-end fw-semibold">{exDisp}</td>
+                                          <td key={`${ent.entity}-${m}-api`} className="text-end fw-semibold">{apiDisp}</td>
+                                          <td key={`${ent.entity}-${m}-diff`} className="text-center">
+                                            <span
+                                              className={`fw-bold d-inline-block rounded px-1 ${cell.matched ? "text-success" : "text-danger bg-danger-subtle psp-mismatch-blink"}`}
+                                              style={{ fontSize: "0.72rem", lineHeight: 1.2 }}
+                                            >
+                                              {diffDisp} {cell.matched ? "(Match)" : "(Mismatch)"}
+                                            </span>
+                                          </td>
+                                        </>
+                                      );
+                                    })}
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      );
+                    });
+                  })()}
+                </>
+              )}
             </div>
           )}
         </div>
@@ -1065,6 +1894,170 @@ export default function PSPReportChecking() {
           </div>
         )}
 
+        {sevenDayChartModal && (
+          <div
+            className="modal fade show d-block"
+            style={{ backgroundColor: "rgba(15, 23, 42, 0.45)", backdropFilter: "blur(4px)" }}
+            onClick={() => setSevenDayChartModal(null)}
+          >
+            <div className="modal-dialog modal-lg modal-dialog-centered" onClick={(event) => event.stopPropagation()}>
+              <div className="modal-content theme-glass-card border-0 p-3" style={{ borderRadius: "18px" }}>
+                <div className="modal-header border-0 pb-2 d-flex justify-content-between align-items-start">
+                  <div>
+                    <h5 className="modal-title fw-bold text-dark d-flex align-items-center gap-2">
+                      <TrendingUp size={18} style={{ color: sevenDayChartModal.color }} />
+                      <span>{sevenDayChartModal.state} — {sevenDayChartModal.metricLabel} (7-Day Trend)</span>
+                    </h5>
+                    <p className="small text-muted mb-0">
+                      7-Day Avg: <strong>{formatValue(sevenDayChartModal.avgValue, sevenDayChartModal.unit)}</strong>
+                      {" · "}
+                      Operational Day ({formatDate(data?.date || dateStr)}): <strong>{formatValue(sevenDayChartModal.operationalValue, sevenDayChartModal.unit)}</strong>
+                    </p>
+                  </div>
+                  <button type="button" className="btn btn-sm theme-btn-outline" onClick={() => setSevenDayChartModal(null)}>
+                    <X size={16} />
+                  </button>
+                </div>
+                <div className="modal-body pt-2">
+                  <div className="rounded-3 border bg-white p-2 mb-3" style={{ height: "320px" }}>
+                    <ResponsiveContainer width="100%" height="100%">
+                      <LineChart data={sevenDayChartModal.series} margin={{ top: 14, right: 24, left: 4, bottom: 8 }}>
+                        <CartesianGrid {...CHART_GRID_PROPS} />
+                        <XAxis dataKey="date" tickFormatter={formatDate} tick={{ fontSize: 11 }} />
+                        <YAxis tick={{ fontSize: 11 }} domain={["auto", "auto"]} />
+                        <Tooltip
+                          {...CHART_TOOLTIP_PROPS}
+                          labelFormatter={formatDate}
+                          formatter={(value) => [formatValue(value, sevenDayChartModal.unit), sevenDayChartModal.metricLabel]}
+                        />
+                        <Legend />
+                        {sevenDayChartModal.avgValue !== null && sevenDayChartModal.avgValue !== undefined && (
+                          <ReferenceLine
+                            y={Number(sevenDayChartModal.avgValue)}
+                            stroke="#64748B"
+                            strokeDasharray="5 5"
+                            label={{ value: `7D Avg (${formatValue(sevenDayChartModal.avgValue, sevenDayChartModal.unit)})`, position: "insideTopRight", fontSize: 10, fill: "#475569" }}
+                          />
+                        )}
+                        {sevenDayChartModal.operationalValue !== null && sevenDayChartModal.operationalValue !== undefined && (
+                          <ReferenceLine
+                            y={Number(sevenDayChartModal.operationalValue)}
+                            stroke="#DC2626"
+                            strokeDasharray="3 3"
+                            label={{ value: `Op Day (${formatValue(sevenDayChartModal.operationalValue, sevenDayChartModal.unit)})`, position: "insideBottomRight", fontSize: 10, fill: "#DC2626" }}
+                          />
+                        )}
+                        <Line
+                          type="monotone"
+                          dataKey="value"
+                          name={`${sevenDayChartModal.metricLabel} (${sevenDayChartModal.unit})`}
+                          stroke={sevenDayChartModal.color}
+                          strokeWidth={2.5}
+                          dot={{ r: 4 }}
+                          activeDot={{ r: 6 }}
+                          connectNulls
+                        />
+                      </LineChart>
+                    </ResponsiveContainer>
+                  </div>
+                  <div className="row g-2">
+                    {sevenDayChartModal.series.map((pt) => (
+                      <div key={pt.date} className="col-6 col-sm-4 col-md">
+                        <div className="p-2 rounded-3 bg-light border text-center">
+                          <div className="small text-muted fw-bold" style={{ fontSize: "0.7rem" }}>{formatDate(pt.date)}</div>
+                          <div className="fw-bold text-dark" style={{ fontSize: "0.8rem" }}>{formatValue(pt.value, sevenDayChartModal.unit)}</div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {blockwiseShortageModal && (
+          <div
+            className="modal fade show d-block"
+            style={{ backgroundColor: "rgba(15, 23, 42, 0.45)", backdropFilter: "blur(4px)" }}
+            onClick={() => setBlockwiseShortageModal(null)}
+          >
+            <div className="modal-dialog modal-xl modal-dialog-centered modal-dialog-scrollable" onClick={(event) => event.stopPropagation()}>
+              <div className="modal-content border-0 shadow-lg" style={{ borderRadius: "16px" }}>
+                <div className="modal-header border-0 pb-2">
+                  <div>
+                    <h5 className="modal-title fw-bold text-dark d-flex align-items-center gap-2">
+                      <TrendingUp size={18} style={{ color: "#DC2626" }} />
+                      <span>{blockwiseShortageModal.state} - 15-Min Blockwise Shortage &amp; Demand ({formatDate(data?.date || dateStr)})</span>
+                    </h5>
+                    <p className="small text-muted mb-0">
+                      Excel Energy Shortage: <strong>{formatValue(blockwiseShortageModal.excelMu, "MU")}</strong> |{" "}
+                      PSP Shortage: <strong>{formatValue(blockwiseShortageModal.pspShortage, "MU")}</strong> |{" "}
+                      Peak 15-Min Shortage: <strong>{formatValue(blockwiseShortageModal.peakMw, "MW")}</strong> |{" "}
+                      Status: <strong className={blockwiseShortageModal.matched ? "text-success" : "text-danger"}>{blockwiseShortageModal.matched ? "Matched" : "Mismatch"}</strong>
+                    </p>
+                  </div>
+                  <button type="button" className="btn btn-sm theme-btn-outline" onClick={() => setBlockwiseShortageModal(null)}>
+                    Close
+                  </button>
+                </div>
+                <div className="modal-body pt-2">
+                  <div style={{ width: "100%", height: "360px" }}>
+                    <ResponsiveContainer width="100%" height="100%">
+                      <LineChart data={blockwiseShortageModal.series} margin={{ top: 14, right: 24, left: 4, bottom: 8 }}>
+                        <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
+                        <XAxis dataKey="time" tick={{ fontSize: 10 }} interval={7} />
+                        <YAxis yAxisId="left" tick={{ fontSize: 11 }} />
+                        <YAxis yAxisId="right" orientation="right" tick={{ fontSize: 11 }} />
+                        <Tooltip
+                          formatter={(value, name) => [formatValue(value, "MW"), name]}
+                          labelFormatter={(label) => `Block Time: ${label}`}
+                        />
+                        <Legend />
+                        <Line
+                          yAxisId="left"
+                          type="monotone"
+                          dataKey="shortage_mw"
+                          name="Shortage (MW)"
+                          stroke="#DC2626"
+                          strokeWidth={2.3}
+                          dot={false}
+                          activeDot={{ r: 5 }}
+                        />
+                        <Line
+                          yAxisId="right"
+                          type="monotone"
+                          dataKey="demand_mw"
+                          name="Demand (MW)"
+                          stroke="#0284C7"
+                          strokeWidth={2}
+                          dot={false}
+                          activeDot={{ r: 5 }}
+                        />
+                      </LineChart>
+                    </ResponsiveContainer>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        <style>{`
+          @keyframes pspMismatchBlink {
+            0%, 100% {
+              opacity: 1;
+              box-shadow: 0 0 0 0 rgba(220, 38, 38, 0.45);
+            }
+            50% {
+              opacity: 0.3;
+              box-shadow: 0 0 0 5px rgba(220, 38, 38, 0);
+            }
+          }
+          .psp-mismatch-blink {
+            animation: pspMismatchBlink 1.1s ease-in-out infinite;
+          }
+        `}</style>
       </div>
     </AppShell>
   );

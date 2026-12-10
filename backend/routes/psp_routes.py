@@ -2912,12 +2912,175 @@ def get_hourly_demand_lookup(db, target_date_str):
     rows = doc.get("rows", []) if doc else fetch_and_cache_loadshedding(db, date.fromisoformat(target_date_str))
     return build_hourly_demand_lookup(rows)
 
+def _norm_shortage_state(val: Any) -> str:
+    s = str(val or "").strip()
+    low = s.lower().replace("_", " ").strip()
+    mapping = {
+        "bihar": "BIHAR",
+        "dvc": "DVC",
+        "jharkhand": "JHARKHAND",
+        "odisha": "ODISHA",
+        "orissa": "ODISHA",
+        "railways er ists": "Railways_ER ISTS",
+        "railways_er ists": "Railways_ER ISTS",
+        "sikkim": "SIKKIM",
+        "west bengal": "WEST BENGAL",
+        "wb": "WEST BENGAL",
+    }
+    return mapping.get(low, s.upper())
+
+
+def _fmt_block_time(val: Any, idx: int) -> str:
+    if hasattr(val, "strftime"):
+        return val.strftime("%H:%M")
+    s = str(val or "").strip()
+    if len(s) >= 5 and ":" in s:
+        return s[:5]
+    total_mins = idx * 15
+    return f"{total_mins // 60:02d}:{total_mins % 60:02d}"
+
+
+def build_shortage_excel_crosscheck(db, target_date_str: str) -> Dict[str, Any]:
+    import os
+    import openpyxl
+
+    target_dt = date.fromisoformat(target_date_str)
+    dd_mm_yyyy = target_dt.strftime("%d_%m_%Y")
+    ddmmyyyy = target_dt.strftime("%d%m%Y")
+
+    base_dir = r"\\10.3.95.200\HTTP-Access\Control_Room_Report\Daily Load Curtailment Detail_States"
+    demand_shortage_path = os.path.join(base_dir, "Upload files", f"DemandAndShortageData_{dd_mm_yyyy}.xlsx")
+    energy_shortage_path = os.path.join(base_dir, f"Report on energy shortage_ERLDC_{ddmmyyyy}.xlsx")
+
+    ordered_states = ["BIHAR", "DVC", "JHARKHAND", "ODISHA", "Railways_ER ISTS", "SIKKIM", "WEST BENGAL"]
+    shortage_series: Dict[str, List[Optional[float]]] = {}
+    demand_series: Dict[str, List[Optional[float]]] = {}
+    block_times: List[str] = [_fmt_block_time(None, i) for i in range(96)]
+    excel_errors: List[str] = []
+
+    if os.path.exists(demand_shortage_path):
+        try:
+            wb = openpyxl.load_workbook(demand_shortage_path, data_only=True, read_only=True)
+            ws = wb.active
+            rows_cache = list(ws.iter_rows(min_row=1, max_row=27, min_col=1, max_col=97, values_only=True))
+            wb.close()
+            if len(rows_cache) >= 1 and rows_cache[0]:
+                block_times = [_fmt_block_time(rows_cache[0][c], c - 1) for c in range(1, min(97, len(rows_cache[0])))]
+            for r in rows_cache[1:8]:
+                if not r or not r[0]:
+                    continue
+                st_key = _norm_shortage_state(r[0])
+                shortage_series[st_key] = [to_float(r[c]) if c < len(r) and r[c] is not None else None for c in range(1, 97)]
+            for r in rows_cache[20:27]:
+                if not r or not r[0]:
+                    continue
+                st_key = _norm_shortage_state(r[0])
+                demand_series[st_key] = [to_float(r[c]) if c < len(r) and r[c] is not None else None for c in range(1, 97)]
+        except Exception as exc:
+            excel_errors.append(f"DemandAndShortageData read error: {exc}")
+    else:
+        excel_errors.append(f"File not found: {demand_shortage_path}")
+
+    excel_mu_by_state: Dict[str, Optional[float]] = {}
+    if os.path.exists(energy_shortage_path):
+        try:
+            wb2 = openpyxl.load_workbook(energy_shortage_path, data_only=True, read_only=True)
+            ws2 = wb2["ER"] if "ER" in wb2.sheetnames else wb2.active
+            missing_formula_states = []
+            for r in ws2.iter_rows(min_row=1, max_row=ws2.max_row or 60, min_col=1, max_col=16, values_only=True):
+                if not r or len(r) < 5 or not r[1]:
+                    continue
+                st_key = _norm_shortage_state(r[1])
+                if st_key in ordered_states:
+                    if r[4] is not None:
+                        excel_mu_by_state[st_key] = to_float(r[4])
+                    elif len(r) >= 16 and r[15] is not None:
+                        excel_mu_by_state[st_key] = to_float(r[15]) / 1000.0
+                    else:
+                        missing_formula_states.append(st_key)
+            wb2.close()
+            if missing_formula_states:
+                wb2_f = openpyxl.load_workbook(energy_shortage_path, data_only=False, read_only=True)
+                ws2_f = wb2_f["ER"] if "ER" in wb2_f.sheetnames else wb2_f.active
+                for r in ws2_f.iter_rows(min_row=1, max_row=ws2_f.max_row or 60, min_col=1, max_col=16, values_only=True):
+                    if not r or len(r) < 16 or not r[1]:
+                        continue
+                    st_key = _norm_shortage_state(r[1])
+                    if st_key in missing_formula_states and r[15] is not None:
+                        val_p = to_float(r[15])
+                        if val_p is not None:
+                            excel_mu_by_state[st_key] = val_p / 1000.0
+                wb2_f.close()
+        except Exception as exc:
+            excel_errors.append(f"Report on energy shortage read error: {exc}")
+    else:
+        excel_errors.append(f"File not found: {energy_shortage_path}")
+
+    psp_doc = db.psp_collection.find_one({"date": target_date_str}, {"_id": 0, "pspstateloaddetailsER": 1}) or {}
+    psp_shortage_by_state: Dict[str, Optional[float]] = {}
+    for item in psp_doc.get("pspstateloaddetailsER") or []:
+        st_key = _norm_shortage_state(item.get("STATE_NAME") or item.get("CONSTITUENT") or "")
+        if st_key in ordered_states:
+            val = item.get("SHORTAGE")
+            psp_shortage_by_state[st_key] = to_float(val) if val is not None else None
+
+    out_rows = []
+    for st in ordered_states:
+        ex_mu = excel_mu_by_state.get(st)
+        psp_val = psp_shortage_by_state.get(st)
+        abs_ex = round(abs(ex_mu), 3) if ex_mu is not None else None
+        abs_psp = round(abs(psp_val), 3) if psp_val is not None else None
+        diff_mu = round(abs_ex - abs_psp, 4) if (abs_ex is not None and abs_psp is not None) else None
+        matched = (abs(diff_mu) <= 0.002) if diff_mu is not None else False
+        s_arr = shortage_series.get(st) or []
+        d_arr = demand_series.get(st) or []
+        blockwise = [
+            {
+                "time": block_times[i] if i < len(block_times) else _fmt_block_time(None, i),
+                "shortage_mw": s_arr[i] if i < len(s_arr) else None,
+                "demand_mw": d_arr[i] if i < len(d_arr) else None,
+            }
+            for i in range(max(len(block_times), len(s_arr), len(d_arr)))
+        ]
+        s_vals = [v for v in s_arr if v is not None]
+        out_rows.append({
+            "state": st,
+            "excel_mu": round(ex_mu, 3) if ex_mu is not None else None,
+            "psp_shortage": round(psp_val, 3) if psp_val is not None else None,
+            "abs_psp_shortage": abs_psp,
+            "diff_mu": diff_mu,
+            "matched": matched,
+            "peak_block_shortage_mw": round(max(s_vals), 2) if s_vals else None,
+            "blockwise_series": blockwise,
+        })
+
+    return {
+        "key": "shortage_crosscheck",
+        "title": "Shortage Excel Cross-Check",
+        "unit": "MU",
+        "table_type": "shortage_crosscheck",
+        "include_curve_columns": False,
+        "source_key": "Cross-checks Excel Energy Shortage MU (Report on energy shortage_ERLDC) vs PSP pspstateloaddetailsER.SHORTAGE, with 15-min Demand & Shortage blockwise plot.",
+        "files": {
+            "demand_shortage_file": demand_shortage_path,
+            "energy_shortage_file": energy_shortage_path,
+            "errors": excel_errors,
+        },
+        "rows": out_rows,
+    }
+
+
 def build_report_checking_rows(db, target_date_str: str, curve_metrics: dict):
     target_dt = date.fromisoformat(target_date_str)
     target_values = get_operational_check_values(db, target_date_str)
     yesterday_str = (target_dt - timedelta(days=1)).strftime("%Y-%m-%d")
     yesterday_values = get_operational_check_values(db, yesterday_str)
     last_7_dates = [target_dt - timedelta(days=i) for i in range(1, 8)]
+    last_7_chronological = sorted(last_7_dates)
+    last_7_by_date = {
+        d.strftime("%Y-%m-%d"): get_operational_check_values(db, d.strftime("%Y-%m-%d"))
+        for d in last_7_chronological
+    }
     last_week_str = (target_dt - timedelta(days=7)).strftime("%Y-%m-%d")
     last_year_str = target_dt.replace(year=target_dt.year - 1).strftime("%Y-%m-%d")
     last_week_values = get_operational_check_values(db, last_week_str)
@@ -2938,6 +3101,10 @@ def build_report_checking_rows(db, target_date_str: str, curve_metrics: dict):
                 "operational_day": target_values.get(state, {}).get(metric_key),
                 "yesterday": yesterday_values.get(state, {}).get(metric_key),
                 "average_last_7_days": average_metric_over_dates(db, last_7_dates, metric_key, state),
+                "last_7_days_series": [
+                    {"date": d_str, "value": last_7_by_date[d_str].get(state, {}).get(metric_key)}
+                    for d_str in sorted(last_7_by_date.keys())
+                ],
                 "same_day_last_week": last_week_values.get(state, {}).get(metric_key),
                 "same_day_last_year": last_year_values.get(state, {}).get(metric_key),
                 "curve_file": curve_value,
@@ -2987,6 +3154,11 @@ def build_report_checking_rows(db, target_date_str: str, curve_metrics: dict):
             row[f"{metric_key}_yesterday"] = yesterday_values.get(state, {}).get(metric_key)
             row[f"{metric_key}_time"] = time_value
             row[f"{metric_key}_average_last_7_days"] = average_metric_over_dates(db, last_7_dates, metric_key, state)
+            if metric_key in {"max_demand", "peak_demand", "off_peak_demand"}:
+                row[f"{metric_key}_last_7_days_series"] = [
+                    {"date": d_str, "value": last_7_by_date[d_str].get(state, {}).get(metric_key)}
+                    for d_str in sorted(last_7_by_date.keys())
+                ]
             row[f"{metric_key}_same_day_last_week"] = last_week_values.get(state, {}).get(metric_key)
             row[f"{metric_key}_same_day_last_year"] = last_year_values.get(state, {}).get(metric_key)
             row[f"{metric_key}_hourly_api"] = hourly_value
@@ -3064,6 +3236,7 @@ def build_report_checking_rows(db, target_date_str: str, curve_metrics: dict):
         {"_id": 0, "date": 1, "pspTransnationalExchangeState": 1, "pspTransnationalExchangeLine": 1}
     )
     tables.append(build_transnational_exchange_check(exchange_doc))
+    tables.append(build_shortage_excel_crosscheck(db, target_date_str))
     return tables
 
 def get_power_system_base_rows(db, target_date_str: str):
@@ -3383,6 +3556,55 @@ async def get_psp_report_checking(date_str: str = None, include_curve: bool = Fa
     except Exception as exc:
         traceback.print_exc()
         return {"success": False, "message": str(exc)}
+
+
+@router.get("/report-checking/excel-compare")
+async def get_psp_excel_compare(date_str: str = None):
+    """On-the-fly comparison between latest revised PSP Excel and API PSP data (no DB writes)."""
+    try:
+        from services.psp_excel_parser import compare_psp_excel_with_api
+
+        db = MongoService()
+        if not date_str:
+            latest_doc = db.psp_collection.find_one(
+                {"pspstateloaddetailsER": {"$exists": True, "$ne": []}},
+                {"date": 1},
+                sort=[("date", -1)]
+            )
+            date_str = latest_doc["date"] if latest_doc else date.today().strftime("%Y-%m-%d")
+        date.fromisoformat(date_str)
+        result = compare_psp_excel_with_api(db, date_str)
+        return {"success": True, **result}
+    except ValueError:
+        return {"success": False, "message": "Invalid date_str. Use YYYY-MM-DD."}
+    except Exception as exc:
+        traceback.print_exc()
+        return {"success": False, "message": str(exc)}
+
+
+@router.get("/report-checking/excel-deep-check")
+async def get_psp_excel_deep_check(date_str: str = None):
+    """On-the-fly deep check of PSP Excel (3A Gen, 3A-2A Consistency, 2A Curve/Shortage). Saves nothing."""
+    try:
+        from services.psp_excel_parser import run_psp_excel_deep_check
+
+        db = MongoService()
+        if not date_str:
+            latest_doc = db.psp_collection.find_one(
+                {"pspstateloaddetailsER": {"$exists": True, "$ne": []}},
+                {"date": 1},
+                sort=[("date", -1)]
+            )
+            date_str = latest_doc["date"] if latest_doc else date.today().strftime("%Y-%m-%d")
+        date.fromisoformat(date_str)
+        result = run_psp_excel_deep_check(db, date_str)
+        return {"success": True, **result}
+    except ValueError:
+        return {"success": False, "message": "Invalid date_str. Use YYYY-MM-DD."}
+    except Exception as exc:
+        traceback.print_exc()
+        return {"success": False, "message": str(exc)}
+
 
 @router.get("/report-checking/frequency-trend")
 async def get_psp_frequency_trend(start_date: str = None, end_date: str = None):

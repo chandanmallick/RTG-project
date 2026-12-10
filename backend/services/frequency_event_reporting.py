@@ -140,7 +140,7 @@ def event_entities(db, event):
     mappings = list(db.map_collection.find({}, {"_id": 0}))
     unit_types = defaultdict(set)
     if hasattr(db, 'unit_collection'):
-        for unit in db.unit_collection.find({}, {'_id':0,'plant_id':1,'rtg_plant_id':1,'STAGE_ID':1,'utility_type':1}):
+        for unit in db.unit_collection.find({'ACTIVE': 1}, {'_id':0,'plant_id':1,'rtg_plant_id':1,'STAGE_ID':1,'utility_type':1}):
             if unit.get('utility_type'):
                 for plant in {str(unit.get('plant_id') or ''),str(unit.get('rtg_plant_id') or '')} - {''}:
                     unit_types[(plant,str(unit.get('STAGE_ID') or ''))].add(unit['utility_type'])

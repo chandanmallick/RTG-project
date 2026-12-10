@@ -52,6 +52,7 @@ import {
   HelpCircle,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Shield,
   ShieldAlert,
@@ -401,6 +402,7 @@ export default function SpecialRosterMatrix({
   const [sicCandidatesLoading, setSicCandidatesLoading] = useState(false);
   const [selectedSIC, setSelectedSIC] = useState("");
   const [sicScope, setSicScope] = useState("shift");
+  const [actingSICShift, setActingSICShift] = useState("Evening");
   const [sicSaving, setSicSaving] = useState(false);
 
   // Temporary Acting SIC Assignment Modal state for SIC-less shift or after SIC dragged
@@ -862,7 +864,7 @@ export default function SpecialRosterMatrix({
           setDeniedDutiesList(res.data.deniedDuties);
         }
       })
-      .catch(() => {})
+      .catch(() => { })
       .finally(() => {
         if (isMounted) setLoadingDenied(false);
       });
@@ -884,7 +886,7 @@ export default function SpecialRosterMatrix({
           setSelectedEventId(eventId);
         }
       })
-      .catch(() => {});
+      .catch(() => { });
   }, [eventId]);
 
   // Load Matrix Data
@@ -1082,7 +1084,7 @@ export default function SpecialRosterMatrix({
       await api.put("/replacement/duty-switch", {
         date: targetDate,
         employeeId: payload.employeeId,
-        assignedDuty: targetShift,
+        assignedDuty: targetShift === "Off" ? "OFF" : targetShift,
         reason: `Drag & drop matrix rearrangement from ${payload.sourceDuty} to ${targetShift}`,
       });
       setNotice({
@@ -1106,6 +1108,59 @@ export default function SpecialRosterMatrix({
     } finally {
       setLoading(false);
       setDraggedItem(null);
+    }
+  };
+
+  const handleSetOff = async (dateStr, person, currentShift) => {
+    if (!person?.employeeId) return;
+    if (!window.confirm(`Give OFF to ${person.name || person.employeeId} on ${dayjs(dateStr).format("DD-MMM-YYYY")} and remove ${currentShift} duty?`)) return;
+    setLoading(true);
+    try {
+      await api.put("/replacement/duty-switch", {
+        date: dateStr,
+        employeeId: person.employeeId,
+        assignedDuty: "OFF",
+        reason: `Set OFF / removed ${currentShift} duty via Special Roster Matrix`,
+      });
+      setNotice({
+        severity: "success",
+        text: `${person.name || person.employeeId} set to OFF on ${dayjs(dateStr).format("DD-MMM-YYYY")}.`,
+      });
+      await loadMatrix();
+    } catch (err) {
+      setNotice({
+        severity: "error",
+        text: err.response?.data?.detail || "Failed to set employee OFF.",
+      });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRestoreDuty = async (dateStr, person) => {
+    if (!person?.employeeId || !person?.previousDuty) return;
+    if (!window.confirm(`Restore ${person.name || person.employeeId} back to ${person.previousDuty} on ${dayjs(dateStr).format("DD-MMM-YYYY")}?`)) return;
+    setLoading(true);
+    try {
+      await api.put("/replacement/duty-switch", {
+        date: dateStr,
+        employeeId: person.employeeId,
+        assignedDuty: person.previousDuty,
+        groupName: person.previousGroup || person.groupName || undefined,
+        reason: `Restored previous duty (${person.previousDuty}) from OFF via Special Roster Matrix`,
+      });
+      setNotice({
+        severity: "success",
+        text: `Restored ${person.name || person.employeeId} to ${person.previousDuty} on ${dayjs(dateStr).format("DD-MMM-YYYY")}.`,
+      });
+      await loadMatrix();
+    } catch (err) {
+      setNotice({
+        severity: "error",
+        text: err.response?.data?.detail || "Failed to restore previous duty.",
+      });
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -1167,9 +1222,11 @@ export default function SpecialRosterMatrix({
     try {
       await api.put(`/replacement/assign/${leaveId}`, {
         replacementEmployeeId: deployCandidate.employeeId,
+        date: deploySlot.date,
         mode: deployMode,
         halfDuty: deployHalfDuty,
         assignedDuty: deploySlot.shift,
+        overrideCategory: true,
         reason: deployReason || `Replacement duty for ${deployLeave.name} (${deploySlot.shift})`,
         autoApprove: true,
       });
@@ -1197,6 +1254,7 @@ export default function SpecialRosterMatrix({
   const openAssignSicDialog = async (leaveItem, scope = "shift") => {
     setSelectedSicLeave(leaveItem);
     setSicScope(scope);
+    setActingSICShift(leaveItem?.actingSIC?.shift || leaveItem?.assignedDuty || "Evening");
     setSelectedSIC(leaveItem?.actingSIC?.employeeId || "");
     setSicDialogOpen(true);
     setSicCandidatesLoading(true);
@@ -1229,6 +1287,7 @@ export default function SpecialRosterMatrix({
       await api.put(`/replacement/assign-sic/${leaveId}`, {
         sicEmployeeId: selectedSIC,
         scope: sicScope,
+        actingSICShift,
         source: "Special Event Matrix Drag & Drop SIC assignment",
       });
       setNotice({
@@ -1493,18 +1552,18 @@ export default function SpecialRosterMatrix({
           borderColor: person.isSimulated
             ? "#8B5CF6"
             : person.onLeave
-            ? "#FCA5A5"
-            : person.replacementDuty
-            ? "#86EFAC"
-            : (grp.borderColor || "#CBD5E1"),
+              ? "#FCA5A5"
+              : person.replacementDuty
+                ? "#86EFAC"
+                : (grp.borderColor || "#CBD5E1"),
           borderLeft: `4px solid ${person.isSimulated ? "#7C3AED" : (person.onLeave ? "#DC2626" : grp.accent)}`,
           bgcolor: person.isSimulated
             ? "#FAF5FF"
             : person.onLeave
-            ? "#FEF2F2"
-            : person.replacementDuty
-            ? "#F0FDF4"
-            : (grp.cardBg || "#FFFFFF"),
+              ? "#FEF2F2"
+              : person.replacementDuty
+                ? "#F0FDF4"
+                : (grp.cardBg || "#FFFFFF"),
           cursor: person.onLeave ? "default" : "grab",
           opacity: isCurrentDrag ? 0.35 : (!isGroupMatch ? 0.22 : 1),
           transform: !isGroupMatch ? "none" : (selectedGroupFilter !== "all" ? "scale(1.02)" : "none"),
@@ -1644,6 +1703,69 @@ export default function SpecialRosterMatrix({
                     <ArrowLeftRight size={10} />
                   </IconButton>
                 </Tooltip>
+                {!person.onLeave && shiftKey !== "Off" && (
+                  <Tooltip title={`Give OFF / Remove ${person.name} from ${shiftKey} shift`}>
+                    <IconButton
+                      size="small"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleSetOff(dateStr, person, shiftKey);
+                      }}
+                      sx={{
+                        p: 0.15,
+                        color: "#B45309",
+                        bgcolor: "#FFFBEB",
+                        border: "1px solid #FDE68A",
+                        borderRadius: 1,
+                        "&:hover": { bgcolor: "#FEF3C7" },
+                      }}
+                    >
+                      <Coffee size={10} />
+                    </IconButton>
+                  </Tooltip>
+                )}
+                {!person.onLeave && shiftKey === "Off" && person.previousDuty && person.previousDuty.toUpperCase() !== "OFF" && (
+                  <Tooltip title={`Restore ${person.name} back to ${person.previousDuty}`}>
+                    <IconButton
+                      size="small"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleRestoreDuty(dateStr, person);
+                      }}
+                      sx={{
+                        p: 0.15,
+                        color: "#047857",
+                        bgcolor: "#ECFDF5",
+                        border: "1px solid #A7F3D0",
+                        borderRadius: 1,
+                        "&:hover": { bgcolor: "#D1FAE5" },
+                      }}
+                    >
+                      <RotateCcw size={10} />
+                    </IconButton>
+                  </Tooltip>
+                )}
+                {!person.onLeave && !person.replacementDuty && !person.additionalManpower && (person.hasDutySwitch || person.isActingSIC) && (
+                  <Tooltip title={`Revert / delete ${person.name}'s switched duty`}>
+                    <IconButton
+                      size="small"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleDeleteDutyAssignment(dateStr, person.employeeId, person.name, shiftKey);
+                      }}
+                      sx={{
+                        p: 0.15,
+                        color: "#DC2626",
+                        bgcolor: "#FEE2E2",
+                        border: "1px solid #FCA5A5",
+                        borderRadius: 1,
+                        "&:hover": { bgcolor: "#FECACA", color: "#991B1B" },
+                      }}
+                    >
+                      <Trash2 size={10} />
+                    </IconButton>
+                  </Tooltip>
+                )}
                 <Tooltip title={`Group: ${personGroup}`}>
                   <Chip
                     size="small"
@@ -1834,8 +1956,8 @@ export default function SpecialRosterMatrix({
           isCovered
             ? `Replacement Duty: ${l.replacement?.name || "Assigned"} · For ${l.name} (${l.leaveType || "Leave"})`
             : isMandatory
-            ? `Mandatory Replacement Required for ${l.name} (${l.leaveType || "Leave"}) · Drag & Drop or Click to Assign`
-            : `Leave: ${l.name} (${l.leaveType || "Leave"}) · Optional Replacement: Drag & Drop or Click to Assign`
+              ? `Mandatory Replacement Required for ${l.name} (${l.leaveType || "Leave"}) · Drag & Drop or Click to Assign`
+              : `Leave: ${l.name} (${l.leaveType || "Leave"}) · Optional Replacement: Drag & Drop or Click to Assign`
         }
         arrow
         placement="top"
@@ -1866,28 +1988,28 @@ export default function SpecialRosterMatrix({
             border: isCovered
               ? "1px solid #86EFAC"
               : isMandatory
-              ? "1.5px solid #FCA5A5"
-              : "1px solid #CBD5E1",
+                ? "1.5px solid #FCA5A5"
+                : "1px solid #CBD5E1",
             borderLeft: isCovered
               ? "4px solid #16A34A"
               : isMandatory
-              ? "4px solid #DC2626"
-              : "4px solid #94A3B8",
+                ? "4px solid #DC2626"
+                : "4px solid #94A3B8",
             bgcolor: isCovered
               ? "#F0FDF4"
               : isMandatory
-              ? "#FFF5F5"
-              : "#F8FAFC",
+                ? "#FFF5F5"
+                : "#F8FAFC",
             cursor: isCovered ? "default" : "pointer",
             transition: "all 0.15s ease",
             "&:hover": isCovered
               ? {}
               : {
-                  bgcolor: isMandatory ? "#FEF2F2" : "#FEF3C7",
-                  borderColor: isMandatory ? "#DC2626" : "#D97706",
-                  transform: "translateY(-1px)",
-                  boxShadow: "0 2px 8px rgba(0,0,0,0.08)",
-                },
+                bgcolor: isMandatory ? "#FEF2F2" : "#FEF3C7",
+                borderColor: isMandatory ? "#DC2626" : "#D97706",
+                transform: "translateY(-1px)",
+                boxShadow: "0 2px 8px rgba(0,0,0,0.08)",
+              },
           }}
         >
           <Stack spacing={0.35}>
@@ -2638,22 +2760,22 @@ export default function SpecialRosterMatrix({
 
                         const shiftLeaves = (shiftKey !== "Leave" && shiftKey !== "Off")
                           ? (activeGrid?.[dateStr]?.["Leave"] || []).filter((l) => {
-                              // USER REQUIREMENT: Only shift/Control Room person. Remove cover for general shift persons.
-                              if (l.isShiftPerson === false) return false;
-                              const grp = (l.groupName || "").toLowerCase();
-                              if (grp === "general" || grp.startsWith("gen")) return false;
-                              const d = (l.assignedDuty || "").toLowerCase();
-                              if (d === "general" || d === "gen" || d === "off" || d.includes("off") || d === "rest") return false;
+                            // USER REQUIREMENT: Only shift/Control Room person. Remove cover for general shift persons.
+                            if (l.isShiftPerson === false) return false;
+                            const grp = (l.groupName || "").toLowerCase();
+                            if (grp === "general" || grp.startsWith("gen")) return false;
+                            const d = (l.assignedDuty || "").toLowerCase();
+                            if (d === "general" || d === "gen" || d === "off" || d.includes("off") || d === "rest") return false;
 
-                              const sk = shiftKey.toLowerCase();
-                              const normDuty = (l.assignedDuty || "").toUpperCase();
-                              const isMatch = (
-                                (sk === "morning" && ["MORNING", "M1", "M2"].includes(normDuty)) ||
-                                (sk === "evening" && ["EVENING", "E1", "E2"].includes(normDuty)) ||
-                                (sk === "night" && ["NIGHT", "N1", "N2"].includes(normDuty))
-                              );
-                              return isMatch;
-                            })
+                            const sk = shiftKey.toLowerCase();
+                            const normDuty = (l.assignedDuty || "").toUpperCase();
+                            const isMatch = (
+                              (sk === "morning" && ["MORNING", "M1", "M2"].includes(normDuty)) ||
+                              (sk === "evening" && ["EVENING", "E1", "E2"].includes(normDuty)) ||
+                              (sk === "night" && ["NIGHT", "N1", "N2"].includes(normDuty))
+                            );
+                            return isMatch;
+                          })
                           : [];
 
                         // USER REQUIREMENT: If one person given as SIC/leave replacement, their name shouldn't be shown twice!
@@ -4057,14 +4179,14 @@ export default function SpecialRosterMatrix({
                                             a.shift === "Morning"
                                               ? "#FEF3C7"
                                               : a.shift === "Evening"
-                                              ? "#EDE9FE"
-                                              : "#DBEAFE",
+                                                ? "#EDE9FE"
+                                                : "#DBEAFE",
                                           color:
                                             a.shift === "Morning"
                                               ? "#92400E"
                                               : a.shift === "Evening"
-                                              ? "#6D28D9"
-                                              : "#1E40AF",
+                                                ? "#6D28D9"
+                                                : "#1E40AF",
                                         }}
                                       />
                                     </TableCell>
@@ -4278,7 +4400,7 @@ export default function SpecialRosterMatrix({
                     </Box>
                   </Box>
                 </Grid>
-              </Grid>            )}
+              </Grid>)}
           </Stack>
         </DialogContent>
 
@@ -4299,8 +4421,8 @@ export default function SpecialRosterMatrix({
             {seqRunning
               ? "Running Algorithm..."
               : previewOnly
-              ? "Simulate Allocation"
-              : "Commit Live Allocation"}
+                ? "Simulate Allocation"
+                : "Commit Live Allocation"}
           </Button>
         </DialogActions>
       </Dialog>
@@ -4673,6 +4795,15 @@ export default function SpecialRosterMatrix({
                 <MenuItem value="fleet">Entire fleet (not on leave)</MenuItem>
               </Select>
             </FormControl>
+            <FormControl fullWidth size="small">
+              <InputLabel id="sic-shift-label">Shift for Acting SIC</InputLabel>
+              <Select labelId="sic-shift-label" label="Shift for Acting SIC" value={actingSICShift} onChange={(e) => setActingSICShift(e.target.value)} sx={{ bgcolor: "#FFFFFF", borderRadius: 2 }}>
+                <MenuItem value="Morning">Morning shift only</MenuItem>
+                <MenuItem value="Evening">Evening shift only</MenuItem>
+                <MenuItem value="Night">Night shift only</MenuItem>
+                <MenuItem value="All">All shifts (Both)</MenuItem>
+              </Select>
+            </FormControl>
 
             {/* Acting SIC Candidate Selector */}
             <FormControl fullWidth size="small">
@@ -4870,7 +5001,7 @@ export default function SpecialRosterMatrix({
           </Button>
         </DialogActions>
       </Dialog>
-    
+
       {/* Admin Cancel / Deny Replacement Duty with Remarks Dialog */}
       <Dialog
         open={cancelDenyDialog.open}
@@ -4929,6 +5060,6 @@ export default function SpecialRosterMatrix({
         startDate={startDate}
         endDate={endDate}
       />
-</Box>
+    </Box>
   );
 }

@@ -213,6 +213,35 @@ export default function TrainingCalendarReview({ requestId, onChanged, onReplace
           </Stack>
         </Box>
       )}
+      {!adjacent && record.beforeAfterSummary && (
+        <Box sx={{ p: 1.5, borderRadius: 2, bgcolor: "#F0FDF4", border: "1px solid #BBF7D0" }}>
+          <Typography sx={{ fontSize: 12.5, fontWeight: 900, color: "#065F46", mb: 0.8 }}>
+            Travel OFF & Replacement (Before / After Training)
+          </Typography>
+          <Stack spacing={0.6}>
+            {["before", "after"].map((side) => {
+              const info = record.beforeAfterSummary?.[side];
+              if (!info) return null;
+              const repName = info.replacementEmployee?.name
+                ? `${info.replacementEmployee.name} (${info.replacementEmployee.employeeId || ""})`
+                : info.replacementRequired
+                ? "Replacement Required (Pending)"
+                : "No Replacement";
+              return (
+                <Stack key={side} direction={{ xs: "column", sm: "row" }} justifyContent="space-between" alignItems={{ sm: "center" }} spacing={0.5} sx={{ p: 0.8, bgcolor: "#FFFFFF", borderRadius: 1.5, border: "1px solid #DCFCE7" }}>
+                  <Typography sx={{ fontSize: 12, fontWeight: 800, color: "#0F172A" }}>
+                    {side === "before" ? "Day Before" : "Day After"} ({info.date}) · Duty: {info.duty}
+                  </Typography>
+                  <Stack direction="row" spacing={0.8} alignItems="center" flexWrap="wrap">
+                    <Chip size="small" label={`OFF: ${info.offStatus}`} color={info.offStatus === "Approved" ? "success" : info.offRequested ? "warning" : "default"} sx={{ height: 20, fontSize: 11, fontWeight: 750 }} />
+                    <Chip size="small" label={`Replacement: ${repName}`} color={info.replacementEmployee?.name ? "success" : info.replacementRequired ? "warning" : "default"} variant="outlined" sx={{ height: 20, fontSize: 11, fontWeight: 750 }} />
+                  </Stack>
+                </Stack>
+              );
+            })}
+          </Stack>
+        </Box>
+      )}
       {record.adjacentOffRequest && <Alert severity="info">OFF request: {record.adjacentOffRequest.status}{record.adjacentOffRequest.currentApproverName ? ` · awaiting ${record.adjacentOffRequest.currentApproverName}` : ""}</Alert>}
       {record.canRequestAdjacentOff && <Box>
         <Typography sx={{ fontWeight: 800 }} >Request OFF beside this training</Typography>

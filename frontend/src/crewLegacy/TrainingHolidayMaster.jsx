@@ -128,6 +128,11 @@ const [requestSaving,setRequestSaving]=useState(false)
 const [calendarOpen,setCalendarOpen]=useState(false)
 const [calendarData,setCalendarData]=useState({})
 const [calendarDates,setCalendarDates]=useState([])
+const [trainingDenials,setTrainingDenials]=useState([])
+const [denialDialog,setDenialDialog]=useState(null)
+const [denialReason,setDenialReason]=useState("")
+const [denialFile,setDenialFile]=useState(null)
+const [denialSaving,setDenialSaving]=useState(false)
 
 const [selectedEmployees,setSelectedEmployees]=useState([])
 const [employeeTypeFilter,setEmployeeTypeFilter]=useState("All")
@@ -433,11 +438,75 @@ const res = await api.get(
 setCalendarData(res.data)
 setCalendarDates(generateDates(trainingObj.startDate,trainingObj.endDate))
 setSelectedEmployees([])
+try{
+const dRes=await api.get("/training-assign/denials",{params:{trainingName}})
+setTrainingDenials(Array.isArray(dRes.data) ? dRes.data : [])
+}catch{
+setTrainingDenials([])
+}
 setEmployeeTypeFilter("All")
 setDepartmentFilter("All")
 
 if(openDialog) setCalendarOpen(true)
 
+}
+
+/* ================= TRAINING DENIAL & PROOF ================= */
+
+const openDenialDialog=(emp)=>{
+setDenialDialog(emp)
+setDenialReason("")
+setDenialFile(null)
+}
+
+const submitTrainingDenial=async()=>{
+if(!denialDialog || !denialReason.trim()){
+setNotice({severity:"warning",text:"Please enter the denial reason."})
+return
+}
+const trainingObj=trainingList.find((t)=>t.trainingName===selectedTraining) || {}
+setDenialSaving(true)
+try{
+const fd=new FormData()
+fd.append("employeeId",denialDialog.employeeId)
+fd.append("trainingName",selectedTraining)
+fd.append("trainingId",trainingObj.id || trainingObj._id || "")
+fd.append("startDate",trainingObj.startDate || calendarDates[0] || "")
+fd.append("endDate",trainingObj.endDate || calendarDates[calendarDates.length-1] || "")
+fd.append("financialYear",selectedFY || "")
+fd.append("reason",denialReason.trim())
+if(denialFile) fd.append("file",denialFile)
+await api.post("/training-assign/denial",fd,{headers:{"Content-Type":"multipart/form-data"}})
+setNotice({severity:"success",text:`Training denial registered for ${denialDialog.name || denialDialog.employeeId}.`})
+setDenialDialog(null)
+const dRes=await api.get("/training-assign/denials",{params:{trainingName:selectedTraining}})
+setTrainingDenials(Array.isArray(dRes.data) ? dRes.data : [])
+}catch(err){
+setNotice({severity:"error",text:err?.response?.data?.detail || "Could not register training denial."})
+}finally{
+setDenialSaving(false)
+}
+}
+
+const openDenialProof=async(denialId)=>{
+try{
+const res=await api.get(`/training-assign/denials/proof/${denialId}`,{responseType:"blob"})
+const blobUrl=URL.createObjectURL(res.data)
+window.open(blobUrl,"_blank","noopener,noreferrer")
+}catch(err){
+setNotice({severity:"error",text:err?.response?.data?.detail || "Could not open supporting document."})
+}
+}
+
+const removeTrainingDenial=async(denialId)=>{
+if(!window.confirm("Remove this training denial record?")) return
+try{
+await api.delete(`/training-assign/denials/${denialId}`)
+setTrainingDenials((prev)=>prev.filter((d)=>d.id!==denialId))
+setNotice({severity:"success",text:"Training denial record removed."})
+}catch(err){
+setNotice({severity:"error",text:err?.response?.data?.detail || "Could not remove denial record."})
+}
 }
 
 /* ================= NOMINATE ================= */
@@ -1574,31 +1643,35 @@ minWidth:118
 })}
 
 <TableCell>
-
+<Box sx={{display:"flex",alignItems:"center",gap:.8,flexWrap:"wrap"}}>
 <Checkbox
 checked={selectedEmployees.includes(emp.employeeId)}
 onChange={(e)=>{
-
 if(e.target.checked){
-
-setSelectedEmployees([
-...selectedEmployees,
-emp.employeeId
-])
-
+setSelectedEmployees([...selectedEmployees,emp.employeeId])
 }else{
-
-setSelectedEmployees(
-selectedEmployees.filter(
-id => id !== emp.employeeId
-)
-)
-
+setSelectedEmployees(selectedEmployees.filter(id => id !== emp.employeeId))
 }
-
 }}
 />
-
+{(()=>{
+const existingDenial=trainingDenials.find((d)=>d.employeeId===emp.employeeId)
+return <>
+<Button
+size="small"
+variant="outlined"
+color="error"
+onClick={()=>openDenialDialog(emp)}
+sx={{textTransform:"none",fontSize:10.5,fontWeight:800,py:.25,px:.9,minWidth:0,borderRadius:1.5}}
+>
+{existingDenial ? "Deny Again" : "Deny / Proof"}
+</Button>
+{existingDenial && <Tooltip title={`Denied: ${existingDenial.reason}${existingDenial.proofFile ? ` · Proof: ${existingDenial.proofFile.name}` : ""}`} arrow>
+<Chip size="small" color="error" variant="outlined" label="Denied" sx={{height:20,fontSize:10,fontWeight:800}} />
+</Tooltip>}
+</>
+})()}
+</Box>
 </TableCell>
 
 </TableRow>
@@ -1612,6 +1685,38 @@ id => id !== emp.employeeId
 </Box>
 
 ))}
+
+{trainingDenials.length>0 && <Paper variant="outlined" sx={{mt:2.5,p:1.8,borderRadius:2,borderColor:"#FCA5A5",background:"#FEF2F2"}}>
+<Typography sx={{fontWeight:900,fontSize:13,color:"#991B1B",mb:1}}>
+Registered Training Denials &amp; Supporting Proofs ({trainingDenials.length})
+</Typography>
+<Table size="small">
+<TableHead>
+<TableRow>
+<TableCell><b>Employee</b></TableCell>
+<TableCell><b>Reason</b></TableCell>
+<TableCell><b>Supporting Doc (Image / PDF)</b></TableCell>
+<TableCell><b>Recorded By</b></TableCell>
+<TableCell align="right"><b>Action</b></TableCell>
+</TableRow>
+</TableHead>
+<TableBody>
+{trainingDenials.map((d)=><TableRow key={d.id}>
+<TableCell sx={{fontWeight:800}}>{d.employeeName || d.employeeId} ({d.employeeId})</TableCell>
+<TableCell>{d.reason}</TableCell>
+<TableCell>
+{d.proofFile ? <Button size="small" variant="outlined" onClick={()=>openDenialProof(d.id)} sx={{textTransform:"none",fontSize:11,fontWeight:800}}>
+View {d.proofFile.isImage ? "Image" : "PDF"} ({d.proofFile.name})
+</Button> : <Typography variant="caption" color="text.secondary">No file attached</Typography>}
+</TableCell>
+<TableCell sx={{fontSize:11.5,color:"#475569"}}>{d.recordedByName || d.recordedBy || "-"}</TableCell>
+<TableCell align="right">
+<Button size="small" color="error" onClick={()=>removeTrainingDenial(d.id)} sx={{textTransform:"none",fontSize:11,fontWeight:800}}>Remove</Button>
+</TableCell>
+</TableRow>)}
+</TableBody>
+</Table>
+</Paper>}
 
 </DialogContent>
 
@@ -1631,6 +1736,46 @@ Nominate Selected
 
 </DialogActions>
 
+</Dialog>
+
+<Dialog open={Boolean(denialDialog)} onClose={()=>!denialSaving && setDenialDialog(null)} maxWidth="sm" fullWidth>
+<DialogTitle sx={{fontWeight:900,color:"#991B1B"}}>Register Training Denial &amp; Supporting Proof</DialogTitle>
+<DialogContent dividers>
+{denialDialog && <Stack spacing={2} sx={{mt:.5}}>
+<Alert severity="info" sx={{py:.5}}>
+<strong>{denialDialog.name || denialDialog.employeeId}</strong> ({denialDialog.employeeId}) · <strong>{selectedTraining}</strong>
+</Alert>
+<TextField
+label="Denial Reason"
+placeholder="Enter reason why employee is denying / unable to attend training..."
+multiline
+minRows={2}
+fullWidth
+required
+value={denialReason}
+onChange={(e)=>setDenialReason(e.target.value)}
+/>
+<Box>
+<Typography sx={{fontSize:12,fontWeight:800,mb:.7,color:"#334155"}}>
+Attach Supporting Document (Image or PDF proof)
+</Typography>
+<input
+type="file"
+accept="image/*,.pdf,application/pdf"
+onChange={(e)=>setDenialFile(e.target.files?.[0] || null)}
+/>
+{denialFile && <Typography variant="caption" sx={{display:"block",mt:.6,color:"#047857",fontWeight:700}}>
+Selected: {denialFile.name} ({Math.round(denialFile.size / 1024)} KB)
+</Typography>}
+</Box>
+</Stack>}
+</DialogContent>
+<DialogActions>
+<Button onClick={()=>setDenialDialog(null)} disabled={denialSaving}>Cancel</Button>
+<Button variant="contained" color="error" onClick={submitTrainingDenial} disabled={denialSaving || !denialReason.trim()}>
+{denialSaving ? "Saving..." : "Register Denial"}
+</Button>
+</DialogActions>
 </Dialog>
 
 {/* ########## Approved employee training / adjacent OFF */}

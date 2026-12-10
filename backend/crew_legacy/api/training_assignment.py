@@ -1,7 +1,8 @@
 from datetime import datetime, timedelta
 
 from bson import ObjectId
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse
 from pymongo import UpdateOne
 
 from crew_legacy.admin_logic.auth_utils import get_authenticated_user
@@ -586,7 +587,7 @@ def serialize_nomination(
     }
 
 
-def finalize_daily_records(record: dict):
+def finalize_daily_records(record: dict, target_dates: list[str] | None = None):
     employee = employee_collection.find_one({
         "$or": [
             {"userId": record.get("employeeId")},
@@ -602,7 +603,12 @@ def finalize_daily_records(record: dict):
         record.get("startDate") or record.get("trainingDate"),
         record.get("endDate") or record.get("trainingDate"),
     )
+    if target_dates:
+        target_set = {str(d).strip() for d in target_dates if str(d).strip()}
+        training_dates = [d for d in training_dates if d in target_set]
     for date in training_dates:
+        date_replacement = (record.get("replacementByDate") or {}).get(date) or replacement
+        date_replacement_id = clean_id(date_replacement.get("employeeId"))
         trainee_daily = employee_daily_collection.find_one({
             "employeeId": record.get("employeeId"),
             "date": date,
@@ -710,17 +716,17 @@ def finalize_daily_records(record: dict):
             },
             upsert=True,
         ))
-        if is_off_day and replacement_id:
+        if is_off_day and date_replacement_id:
             # Trainee is OFF on this date -> NEVER assign a replacement for an OFF day! Clean up if any exists
             employee_daily_collection.delete_one({
-                "employeeId": replacement_id,
+                "employeeId": date_replacement_id,
                 "date": date,
                 "replacementDuty": True,
                 "assignedDuty": "OFF",
             })
-        if date_rep_required and replacement_id and not is_off_day:
+        if date_rep_required and date_replacement_id and not is_off_day:
             replacement_daily = employee_daily_collection.find_one({
-                "employeeId": replacement_id,
+                "employeeId": date_replacement_id,
                 "date": date,
             }) or {}
             previous_replacement_assignment = (
@@ -731,12 +737,13 @@ def finalize_daily_records(record: dict):
                     "groupName": replacement_daily.get("groupName"),
                 }
             )
+            duty_override = (record.get("replacementAssignedDutyByDate") or {}).get(date) or original_duty
             operations.append(UpdateOne(
-                {"employeeId": replacement_id, "date": date},
+                {"employeeId": date_replacement_id, "date": date},
                 {
                     "$set": {
-                        "assignedDuty": original_duty,
-                        "actualStatus": original_duty,
+                        "assignedDuty": duty_override,
+                        "actualStatus": duty_override,
                         "groupName": group_name,
                         "replacementDuty": True,
                         "replacementMode": record.get("replacementMode") or "normal",
@@ -755,9 +762,9 @@ def finalize_daily_records(record: dict):
                         "updatedOn": datetime.utcnow(),
                     },
                     "$setOnInsert": {
-                        "employeeId": replacement_id,
-                        "name": replacement.get("name"),
-                        "designation": replacement.get("designation"),
+                        "employeeId": date_replacement_id,
+                        "name": date_replacement.get("name"),
+                        "designation": date_replacement.get("designation"),
                         "date": date,
                         "year": int(date[:4]),
                         "month": int(date[5:7]),
@@ -935,14 +942,22 @@ def finalize_daily_records(record: dict):
             )
 
 
-def release_training_replacement(record: dict, replacement: dict | None = None):
+def release_training_replacement(
+    record: dict,
+    replacement: dict | None = None,
+    target_dates: list[str] | None = None,
+):
     """Restore a prior training replacement's roster entries before reassignment."""
     replacement = replacement or record.get("replacementEmployee") or {}
     replacement_id = clean_id(replacement.get("employeeId"))
     if not replacement_id:
         return
     nomination_id = str(record.get("_id") or "")
-    for date in training_record_dates(record):
+    dates_to_release = training_record_dates(record)
+    if target_dates:
+        target_set = {str(d).strip() for d in target_dates if str(d).strip()}
+        dates_to_release = [d for d in dates_to_release if d in target_set]
+    for date in dates_to_release:
         daily = employee_daily_collection.find_one({
             "employeeId": replacement_id,
             "date": date,
@@ -1319,7 +1334,48 @@ def get_calendar_training(nomination_id: str, user=Depends(get_authenticated_use
         "status": {"$nin": ["Rejected", "Cancelled"]},
     })
     result["adjacentOffRequest"] = serialize_nomination(linked, actor_id, is_admin, is_hr) if linked else None
-    result["canRequestAdjacentOff"] = bool(is_owner and record.get("status") == "Approved" and record.get("workflowKind") != "Adjacent OFF" and not linked)
+    result["canRequestAdjacentOff"] = bool((is_owner or is_admin) and record.get("status") == "Approved" and record.get("workflowKind") != "Adjacent OFF" and not linked)
+
+    if record.get("workflowKind") != "Adjacent OFF":
+        st_str = str(record.get("startDate") or record.get("trainingDate") or "").strip()
+        en_str = str(record.get("endDate") or record.get("trainingDate") or st_str).strip()
+        emp_id = clean_id(record.get("employeeId"))
+        before_summary = None
+        after_summary = None
+        linked_adj = (linked or {}).get("adjacentOff") or {}
+        linked_rep = (linked or {}).get("replacementEmployee") or {}
+        linked_req_dates = set((linked or {}).get("replacementRequiredDates") or [])
+        linked_rep_req = bool((linked or {}).get("replacementRequired"))
+        try:
+            if st_str:
+                b_date = (datetime.strptime(st_str, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+                b_rec = employee_daily_collection.find_one({"employeeId": emp_id, "date": b_date}) or {}
+                b_orig = b_rec.get("trainingAdjacentOffOriginalAssignment") or b_rec.get("trainingOriginalAssignment") or {}
+                b_rep = (b_rec.get("trainingReplacement") or {}).get("replacementEmployee") or (linked_rep if linked_adj.get("before") else None)
+                before_summary = {
+                    "date": b_date,
+                    "duty": b_orig.get("assignedDuty") or b_rec.get("assignedDuty") or "Not set",
+                    "offRequested": bool(linked_adj.get("before")),
+                    "offStatus": (linked or {}).get("status") if linked_adj.get("before") else "Not requested",
+                    "replacementRequired": bool(b_date in linked_req_dates or (linked_adj.get("before") and linked_rep_req)),
+                    "replacementEmployee": b_rep,
+                }
+            if en_str:
+                a_date = (datetime.strptime(en_str, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+                a_rec = employee_daily_collection.find_one({"employeeId": emp_id, "date": a_date}) or {}
+                a_orig = a_rec.get("trainingAdjacentOffOriginalAssignment") or a_rec.get("trainingOriginalAssignment") or {}
+                a_rep = (a_rec.get("trainingReplacement") or {}).get("replacementEmployee") or (linked_rep if linked_adj.get("after") else None)
+                after_summary = {
+                    "date": a_date,
+                    "duty": a_orig.get("assignedDuty") or a_rec.get("assignedDuty") or "Not set",
+                    "offRequested": bool(linked_adj.get("after")),
+                    "offStatus": (linked or {}).get("status") if linked_adj.get("after") else "Not requested",
+                    "replacementRequired": bool(a_date in linked_req_dates or (linked_adj.get("after") and linked_rep_req)),
+                    "replacementEmployee": a_rep,
+                }
+        except ValueError:
+            pass
+        result["beforeAfterSummary"] = {"before": before_summary, "after": after_summary}
     return result
 
 
@@ -1485,14 +1541,16 @@ def request_training_adjacent_off(
     if not ObjectId.is_valid(nomination_id):
         raise HTTPException(400, "Invalid training nomination")
     actor_id = clean_id(user.get("employeeId"))
+    is_admin = str(user.get("role") or "").lower() == "admin"
+    can_manage = is_admin or has_training_permission(user, "write") or is_hr_training_officer(user)
     parent = training_nomination_history_collection.find_one({
         "_id": ObjectId(nomination_id),
-        "employeeId": actor_id,
         "status": "Approved",
         "workflowKind": {"$ne": "Adjacent OFF"},
     })
-    if not parent:
+    if not parent or (not is_admin and clean_id(parent.get("employeeId")) != actor_id):
         raise HTTPException(404, "Approved training was not found for this employee")
+    target_emp_id = clean_id(parent.get("employeeId"))
     adjacent_off = {
         "before": bool(data.get("before")),
         "after": bool(data.get("after")),
@@ -1507,7 +1565,7 @@ def request_training_adjacent_off(
     if existing:
         raise HTTPException(409, "An adjacent OFF request already exists for this training")
     employee = employee_collection.find_one({
-        "$or": [{"userId": actor_id}, {"employeeId": actor_id}],
+        "$or": [{"userId": target_emp_id}, {"employeeId": target_emp_id}],
     }) or {}
     chain = approval_chain(employee)
     if not chain:
@@ -1725,9 +1783,22 @@ def assign_training_replacement(
     if mode not in {"normal", "double"}:
         raise HTTPException(400, "Invalid replacement mode")
 
-    previous_replacement = record.get("replacementEmployee") or {}
+    target_date = str(data.get("date") or "").strip()
+    assigned_duty_override = str(data.get("assignedDuty") or "").strip()
+    all_nom_dates = training_record_dates(record)
+    is_single_date_override = bool(target_date and len(all_nom_dates) > 1)
+
+    previous_replacement = (
+        (record.get("replacementByDate") or {}).get(target_date)
+        if target_date
+        else None
+    ) or (record.get("replacementEmployee") or {})
     if clean_id(previous_replacement.get("employeeId")) and clean_id(previous_replacement.get("employeeId")) != replacement_id:
-        release_training_replacement(record, previous_replacement)
+        release_training_replacement(
+            record,
+            previous_replacement,
+            target_dates=[target_date] if target_date else None,
+        )
 
     now = datetime.utcnow()
     replacement_snapshot = employee_snapshot(replacement_employee)
@@ -1739,6 +1810,7 @@ def assign_training_replacement(
         "replacementEmployee": replacement_snapshot,
         "actingSICEmployee": record.get("actingSICEmployee"),
         "replacementMode": mode,
+        "targetDate": target_date or None,
         "actedBy": actor_id,
         "actedByName": user.get("name"),
         "approvalLevel": "Post-approval administrator assignment",
@@ -1746,16 +1818,38 @@ def assign_training_replacement(
     }
     update = {
         "replacementRequired": True,
-        "replacementEmployee": replacement_snapshot,
         "replacementMode": mode,
         "updatedOn": now,
     }
+    if target_date:
+        update[f"replacementByDate.{target_date}"] = replacement_snapshot
+        if assigned_duty_override:
+            update[f"replacementAssignedDutyByDate.{target_date}"] = assigned_duty_override
+        if not is_single_date_override:
+            update["replacementEmployee"] = replacement_snapshot
+    else:
+        update["replacementEmployee"] = replacement_snapshot
+
     training_nomination_history_collection.update_one(
         {"_id": record["_id"]},
         {"$set": update, "$push": {"replacementDecisionHistory": audit}},
     )
-    approved_record = {**record, **update}
-    finalize_daily_records(approved_record)
+    merged_by_date = dict(record.get("replacementByDate") or {})
+    merged_duty_by_date = dict(record.get("replacementAssignedDutyByDate") or {})
+    if target_date:
+        merged_by_date[target_date] = replacement_snapshot
+        if assigned_duty_override:
+            merged_duty_by_date[target_date] = assigned_duty_override
+    approved_record = {
+        **record,
+        **update,
+        "replacementByDate": merged_by_date,
+        "replacementAssignedDutyByDate": merged_duty_by_date,
+    }
+    finalize_daily_records(
+        approved_record,
+        target_dates=[target_date] if target_date else None,
+    )
 
     group_context = shift_group_context(record.get("employeeId"))
     chain_ids = [
@@ -1782,9 +1876,12 @@ def assign_training_replacement(
     )
 
     # Build exact duty dates and shifts string
-    rep_dates = record.get("replacementRequiredDates") or []
-    if not rep_dates:
-        rep_dates = date_range(record.get("startDate") or record.get("trainingDate"), record.get("endDate") or record.get("trainingDate"))
+    if target_date:
+        rep_dates = [target_date]
+    else:
+        rep_dates = record.get("replacementRequiredDates") or []
+        if not rep_dates:
+            rep_dates = date_range(record.get("startDate") or record.get("trainingDate"), record.get("endDate") or record.get("trainingDate"))
     duty_labels = []
     for d in sorted(rep_dates):
         try:
@@ -2538,3 +2635,180 @@ def set_training_replacement_required(nomination_id: str, data: dict, user=Depen
         "replacementRequired": replacement_required,
         "replacementEmployee": update_fields.get("replacementEmployee")
     }
+
+
+# =========================================================
+# TRAINING DENIAL & SUPPORTING PROOF (IMAGE / PDF)
+# =========================================================
+
+import os
+import re
+import uuid
+from pathlib import Path
+
+_TRAINING_DENIAL_UPLOAD_DIR = (Path(__file__).resolve().parents[2] / "uploads" / "training_denials").resolve()
+_ALLOWED_DENIAL_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".pdf"}
+_MAX_DENIAL_BYTES = 10 * 1024 * 1024  # 10 MB
+
+
+def _training_denial_collection():
+    return employee_collection.database["training_denial_records"]
+
+
+@router.get("/denials")
+def list_training_denials(
+    trainingName: str = Query(""),
+    financialYear: str = Query(""),
+    employeeId: str = Query(""),
+    user=Depends(get_authenticated_user),
+):
+    query = {}
+    if trainingName.strip():
+        query["trainingName"] = trainingName.strip()
+    if financialYear.strip():
+        query["financialYear"] = financialYear.strip()
+    if employeeId.strip():
+        query["employeeId"] = clean_id(employeeId)
+
+    rows = []
+    for doc in _training_denial_collection().find(query).sort("recordedAt", -1):
+        proof = doc.get("proofFile")
+        rows.append({
+            "id": str(doc["_id"]),
+            "employeeId": doc.get("employeeId"),
+            "employeeName": doc.get("employeeName"),
+            "designation": doc.get("designation"),
+            "groupName": doc.get("groupName"),
+            "trainingName": doc.get("trainingName"),
+            "trainingId": doc.get("trainingId"),
+            "startDate": doc.get("startDate"),
+            "endDate": doc.get("endDate"),
+            "financialYear": doc.get("financialYear"),
+            "reason": doc.get("reason"),
+            "proofFile": {
+                "name": proof.get("name"),
+                "contentType": proof.get("contentType"),
+                "size": proof.get("size"),
+                "isImage": bool(proof.get("isImage")),
+                "extension": proof.get("extension"),
+                "downloadUrl": f"/api/crew/training-assign/denials/proof/{doc['_id']}",
+            } if proof else None,
+            "recordedBy": doc.get("recordedBy"),
+            "recordedByName": doc.get("recordedByName"),
+            "recordedAt": doc.get("recordedAt").isoformat() if doc.get("recordedAt") else None,
+        })
+    return rows
+
+
+@router.post("/denial")
+async def register_training_denial(
+    employeeId: str = Form(...),
+    trainingName: str = Form(...),
+    reason: str = Form(...),
+    trainingId: str = Form(""),
+    startDate: str = Form(""),
+    endDate: str = Form(""),
+    financialYear: str = Form(""),
+    file: UploadFile = File(None),
+    user=Depends(get_authenticated_user),
+):
+    emp_id = clean_id(employeeId)
+    tr_name = str(trainingName or "").strip()
+    reason_clean = str(reason or "").strip()
+    if not emp_id or not tr_name or not reason_clean:
+        raise HTTPException(400, "Employee, training name, and denial reason are required.")
+
+    emp = employee_collection.find_one({"$or": [{"userId": emp_id}, {"employeeId": emp_id}]}) or {}
+    emp_name = str(emp.get("name") or emp_id)
+    emp_desig = str(emp.get("designation") or "Staff")
+    emp_group = str(emp.get("groupName") or shift_group_context(emp_id).get("groupName") or "")
+
+    proof_meta = None
+    if file and file.filename:
+        orig_name = Path(file.filename).name
+        ext = os.path.splitext(orig_name)[1].lower()
+        if ext not in _ALLOWED_DENIAL_EXTS:
+            raise HTTPException(400, "Only Image (.png, .jpg, .jpeg, .webp) or PDF (.pdf) supporting documents are allowed.")
+        content = await file.read()
+        if len(content) > _MAX_DENIAL_BYTES:
+            raise HTTPException(400, "Supporting document exceeds 10 MB limit.")
+        _TRAINING_DENIAL_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        safe_stem = re.sub(r"[^A-Za-z0-9._ -]+", "_", Path(orig_name).stem).strip(" .") or "proof"
+        stored_name = f"{uuid.uuid4().hex}_{safe_stem}{ext}"
+        dest = (_TRAINING_DENIAL_UPLOAD_DIR / stored_name).resolve()
+        if dest.parent != _TRAINING_DENIAL_UPLOAD_DIR:
+            raise HTTPException(400, "Invalid filename.")
+        dest.write_bytes(content)
+        proof_meta = {
+            "name": orig_name,
+            "storedName": stored_name,
+            "contentType": file.content_type or ("application/pdf" if ext == ".pdf" else "image/png"),
+            "extension": ext,
+            "size": len(content),
+            "isImage": ext in {".png", ".jpg", ".jpeg", ".webp"},
+        }
+
+    actor_id = clean_id(user.get("employeeId") or user.get("userId"))
+    actor_name = str(user.get("name") or actor_id or "System")
+    now = datetime.utcnow()
+    doc = {
+        "employeeId": emp_id,
+        "employeeName": emp_name,
+        "designation": emp_desig,
+        "groupName": emp_group,
+        "trainingName": tr_name,
+        "trainingId": str(trainingId or "").strip(),
+        "startDate": str(startDate or "").strip(),
+        "endDate": str(endDate or startDate or "").strip(),
+        "financialYear": str(financialYear or "").strip(),
+        "reason": reason_clean,
+        "proofFile": proof_meta,
+        "recordedBy": actor_id,
+        "recordedByName": actor_name,
+        "recordedAt": now,
+    }
+    res = _training_denial_collection().insert_one(doc)
+    return {
+        "id": str(res.inserted_id),
+        "message": f"Training denial registered for {emp_name}.",
+        "proofAttached": bool(proof_meta),
+    }
+
+
+@router.get("/denials/proof/{denial_id}")
+def get_training_denial_proof(denial_id: str, user=Depends(get_authenticated_user)):
+    if not ObjectId.is_valid(denial_id):
+        raise HTTPException(400, "Invalid denial ID")
+    doc = _training_denial_collection().find_one({"_id": ObjectId(denial_id)})
+    if not doc or not doc.get("proofFile"):
+        raise HTTPException(404, "Supporting document not found")
+    proof = doc["proofFile"]
+    stored = str(proof.get("storedName") or "")
+    candidate = (_TRAINING_DENIAL_UPLOAD_DIR / stored).resolve()
+    if candidate.parent != _TRAINING_DENIAL_UPLOAD_DIR or not candidate.is_file():
+        raise HTTPException(404, "Supporting file is unavailable on disk")
+    safe_name = re.sub(r"[^A-Za-z0-9._ -]+", "_", str(proof.get("name") or "proof")).strip() or "proof"
+    return FileResponse(
+        path=str(candidate),
+        media_type=proof.get("contentType") or "application/octet-stream",
+        headers={"Content-Disposition": f'inline; filename="{safe_name}"'},
+    )
+
+
+@router.delete("/denials/{denial_id}")
+def delete_training_denial(denial_id: str, user=Depends(get_authenticated_user)):
+    if not ObjectId.is_valid(denial_id):
+        raise HTTPException(400, "Invalid denial ID")
+    doc = _training_denial_collection().find_one({"_id": ObjectId(denial_id)})
+    if not doc:
+        raise HTTPException(404, "Denial record not found")
+    proof = doc.get("proofFile")
+    if proof and proof.get("storedName"):
+        candidate = (_TRAINING_DENIAL_UPLOAD_DIR / str(proof["storedName"])).resolve()
+        if candidate.parent == _TRAINING_DENIAL_UPLOAD_DIR and candidate.is_file():
+            try:
+                candidate.unlink()
+            except OSError:
+                pass
+    _training_denial_collection().delete_one({"_id": ObjectId(denial_id)})
+    return {"message": "Denial record removed"}

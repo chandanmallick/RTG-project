@@ -320,9 +320,9 @@ export default function DashTest({ demo = false }) {
     }
     return sum + Number(actions[key]?.pending || 0);
   }, 0);
-  const clubRecords = rows => [...groupLeaveApplications(rows.filter(row => row.kind === "Leave")).map(application => ({ ...application.anchor, ...application, kind: "Leave" })), ...rows.filter(row => row.kind !== "Leave")];
+  const clubRecords = rows => [...groupLeaveApplications(rows.filter(row => row.kind === "Leave")).map(application => { const activeRows = (application.rows || []).filter(r => !["Rejected", "Cancelled", "Canceled", "Withdrawn"].includes(r.finalStatus)); const anchor = activeRows[0] || application.anchor; return { ...anchor, ...application, anchor, finalStatus: anchor?.finalStatus || application.finalStatus, kind: "Leave" }; }), ...rows.filter(row => row.kind !== "Leave")];
   const pendingMine = clubRecords(records.filter(row => owns(row) && isPending(statusOf(row)) && endOf(row) >= dayjs(today).subtract(2, "day").format("YYYY-MM-DD"))).length;
-  const visibleRecords = clubRecords(records.filter(row => (kind === "All" || row.kind === kind) && (recordStatus === "All" || (recordStatus === "Pending" ? isPending(statusOf(row)) : statusOf(row) === recordStatus)) && (scope === "all" || owns(row)) && (popup !== "tracking" || endOf(row) >= dayjs(today).subtract(2, "day").format("YYYY-MM-DD")) && `${row.employeeName || row.name || ""} ${row.kind} ${row.trainingName || row.sportsName || row.eventName || row.leaveType || ""} ${dateOf(row)} ${statusOf(row)}`.toLowerCase().includes(search.toLowerCase()))).filter(row => popup !== "history" || ((!historyFrom || endOf(row) >= historyFrom) && (!historyTo || dateOf(row) <= historyTo))).sort((a, b) => dateOf(b).localeCompare(dateOf(a)));
+  const visibleRecords = clubRecords(records.filter(row => (kind === "All" || row.kind === kind) && (recordStatus === "All" || (recordStatus === "Pending" ? isPending(statusOf(row)) : statusOf(row) === recordStatus)) && (scope === "all" || owns(row)) && (popup !== "tracking" || (!["Rejected", "Cancelled", "Canceled", "Withdrawn"].includes(statusOf(row)) && endOf(row) >= dayjs(today).subtract(2, "day").format("YYYY-MM-DD"))) && `${row.employeeName || row.name || ""} ${row.kind} ${row.trainingName || row.sportsName || row.eventName || row.leaveType || ""} ${dateOf(row)} ${statusOf(row)}`.toLowerCase().includes(search.toLowerCase()))).filter(row => popup !== "history" || ((!historyFrom || endOf(row) >= historyFrom) && (!historyTo || dateOf(row) <= historyTo))).sort((a, b) => dateOf(b).localeCompare(dateOf(a)));
   const openRecords = type => { setKind("All"); setSearch(""); setScope("mine"); setRecordStatus("All"); setPopup(type); };
   const requestMutation = (action, row, dates = []) => { setMutationError(""); setMutation({ action, row, dates }); };
   const performMutation = async () => {
@@ -496,18 +496,18 @@ export default function DashTest({ demo = false }) {
                             size="small"
                             variant="outlined"
                             onClick={(e) => { e.stopPropagation(); setDutyFullListOpen(true); }}
-                          sx={{
-                            fontSize: 11,
-                            fontWeight: 850,
-                            textTransform: "none",
-                            color: "#991B1B",
-                            borderColor: "#FCA5A5",
-                            bgcolor: "#FFF",
-                            "&:hover": { bgcolor: "#FEE2E2" },
-                          }}
-                        >
-                          View Full List (Pop-up) ↗
-                        </Button>
+                            sx={{
+                              fontSize: 11,
+                              fontWeight: 850,
+                              textTransform: "none",
+                              color: "#991B1B",
+                              borderColor: "#FCA5A5",
+                              bgcolor: "#FFF",
+                              "&:hover": { bgcolor: "#FEE2E2" },
+                            }}
+                          >
+                            View Full List (Pop-up) ↗
+                          </Button>
                         </Stack>
                       </Stack>
 
@@ -738,53 +738,53 @@ export default function DashTest({ demo = false }) {
     {!demo && popup === "apply" && <CrewCalendar applicationOnly onApplicationClose={() => { setPopup(""); refresh(); }} />}
     <Dialog PaperProps={{ sx: popupPaper }} open={popup === "replacement"} onClose={() => setPopup("")} fullWidth maxWidth="lg"><DialogTitle sx={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>Replacement<IconButton aria-label="Close replacement" onClick={() => setPopup("")}><X size={18} /></IconButton></DialogTitle><DialogContent dividers><Tabs aria-label="Replacement options" value={replacementTab} onChange={(_, value) => setReplacementTab(value)} variant="scrollable" scrollButtons="auto" sx={{ mb: 2 }}><Tab value="roster" label="Sequential Roster & Matrix" /><Tab value="duty" label="Exchange" /><Tab value="leave" label="Replacement by other employees" /></Tabs>{popup === "replacement" && (demo ? <DashDemoWorkspace key={replacementTab} workspace={replacementTab === "duty" ? "apply-exchange" : "replacement"} groups={groups} records={records} events={events} onSubmit={row => setRecords(rows => [{ ...row, id: `demo-${Date.now()}`, employeeId: demoEmployeeId, employeeName: "Anil Sharma", status: "Pending" }, ...rows])} /> : <ReplacementManagement key={replacementTab} initialWorkflow={replacementTab} />)}</DialogContent></Dialog>
     <Dialog PaperProps={{ sx: popupPaper }} open={popup === "approval"} onClose={() => setPopup("")} fullWidth maxWidth="sm"><DialogTitle sx={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>Approval options<IconButton aria-label="Close approval options" onClick={() => setPopup("")}><X size={18} /></IconButton></DialogTitle><DialogContent dividers><Box sx={{ textAlign: "center", mb: 3 }}><Box sx={{ width: 78, height: 78, mx: "auto", mb: 1.8, borderRadius: "50%", bgcolor: "#FFF2A1", color: "#F63B78", border: "4px solid #FF5D89", display: "grid", placeItems: "center", boxShadow: "0 0 0 10px #FFF7D8" }}><CheckCheck size={40} /></Box><Typography sx={{ fontSize: 23, fontWeight: 850 }}>Ready for your review</Typography><Typography sx={{ color: "#7F7881", mt: .7 }}>Choose the approval or assignment you want to manage.</Typography></Box><Stack spacing={1.3}>
-          {approvalOptions.map(option => {
-            const count = option.key === "leaveReplacement"
-              ? Math.max(Number(actions[option.key]?.pending || 0), dutyNotifs.filter(n => n.status === "Pending" && (n.canAccept || n.canDeny)).length)
-              : Number(actions[option.key]?.pending || 0);
-            return (
-              <Button
-                key={option.path}
-                variant="outlined"
-                endIcon={<ArrowUpRight size={18} />}
-                onClick={() => {
-                  setPopup("");
-                  if (option.key === "leaveReplacement") {
-                    setDutyFullListOpen(true);
-                  } else {
-                    navigate(option.path);
-                  }
-                }}
+      {approvalOptions.map(option => {
+        const count = option.key === "leaveReplacement"
+          ? Math.max(Number(actions[option.key]?.pending || 0), dutyNotifs.filter(n => n.status === "Pending" && (n.canAccept || n.canDeny)).length)
+          : Number(actions[option.key]?.pending || 0);
+        return (
+          <Button
+            key={option.path}
+            variant="outlined"
+            endIcon={<ArrowUpRight size={18} />}
+            onClick={() => {
+              setPopup("");
+              if (option.key === "leaveReplacement") {
+                setDutyFullListOpen(true);
+              } else {
+                navigate(option.path);
+              }
+            }}
+            sx={{
+              justifyContent: "space-between",
+              textTransform: "none",
+              fontSize: 15,
+              p: 1.8,
+              color: "#A82B58",
+              borderColor: count > 0 ? "#FF5D89" : "#F5C9D6",
+              bgcolor: count > 0 ? "#FFF0F4" : "#FFF4F7",
+              "&:hover": { bgcolor: "#FFE6EE", borderColor: "#F63B78" }
+            }}
+          >
+            <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+              <Typography sx={{ fontSize: 15, fontWeight: count > 0 ? 850 : 700 }}>
+                {option.title}
+              </Typography>
+              <Typography
+                component="span"
                 sx={{
-                  justifyContent: "space-between",
-                  textTransform: "none",
-                  fontSize: 15,
-                  p: 1.8,
-                  color: "#A82B58",
-                  borderColor: count > 0 ? "#FF5D89" : "#F5C9D6",
-                  bgcolor: count > 0 ? "#FFF0F4" : "#FFF4F7",
-                  "&:hover": { bgcolor: "#FFE6EE", borderColor: "#F63B78" }
+                  fontSize: 14,
+                  fontWeight: 900,
+                  color: count > 0 ? "#DC2626" : "#64748B",
                 }}
               >
-                <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
-                  <Typography sx={{ fontSize: 15, fontWeight: count > 0 ? 850 : 700 }}>
-                    {option.title}
-                  </Typography>
-                  <Typography
-                    component="span"
-                    sx={{
-                      fontSize: 14,
-                      fontWeight: 900,
-                      color: count > 0 ? "#DC2626" : "#64748B",
-                    }}
-                  >
-                    ({count})
-                  </Typography>
-                </Box>
-              </Button>
-            );
-          })}
-        </Stack></DialogContent></Dialog>
+                ({count})
+              </Typography>
+            </Box>
+          </Button>
+        );
+      })}
+    </Stack></DialogContent></Dialog>
     <Dialog PaperProps={{ sx: { ...popupPaper, "& .MuiDialogTitle-root": { px: 3, py: 2.5, background: "linear-gradient(120deg,#EBF5FB,#EFF6FF)", fontWeight: 850 } } }} open={popup === "replacement-options"} onClose={() => setPopup("")} fullWidth maxWidth="sm"><DialogTitle sx={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>Replacement & Rostering<IconButton aria-label="Close replacement options" onClick={() => setPopup("")}><X size={18} /></IconButton></DialogTitle><DialogContent dividers><Box sx={{ textAlign: "center", mb: 3 }}><Box sx={{ width: 78, height: 78, mx: "auto", mb: 1.8, borderRadius: "50%", bgcolor: "#E0F2FE", color: "#0284C7", border: "4px solid #38BDF8", display: "grid", placeItems: "center", boxShadow: "0 0 0 10px #F0F9FF" }}><ArrowLeftRight size={38} /></Box><Typography sx={{ fontSize: 23, fontWeight: 850, color: "#0F172A" }}>Replacement & Rostering</Typography><Typography sx={{ color: "#64748B", mt: .7 }}>Choose the duty replacement, exchange, or special event rostering module.</Typography></Box><Stack spacing={1.3}>{replacementOptions.map(option => <Button key={option.path} variant="outlined" endIcon={<ArrowUpRight size={18} />} onClick={() => { setPopup(""); navigate(option.path); }} sx={{ justifyContent: "space-between", textTransform: "none", textAlign: "left", p: 1.8, borderRadius: "16px !important", color: "#0369A1", borderColor: "#BAE6FD", bgcolor: "#F0F9FF", "&:hover": { bgcolor: "#E0F2FE", borderColor: "#0284C7" } }}><Box><Stack direction="row" alignItems="center" spacing={1}><Typography fontSize={14.5} fontWeight={850}>{option.title}</Typography>{option.badge && <Chip size="small" label={option.badge} sx={{ height: 20, fontSize: 10.5, fontWeight: 800, bgcolor: "#E0F2FE", color: "#0369A1" }} />}</Stack>{option.subtitle && <Typography fontSize={11.5} color="#64748B" sx={{ mt: .3 }}>{option.subtitle}</Typography>}</Box></Button>)}</Stack></DialogContent></Dialog>
     <Dialog PaperProps={{ sx: popupPaper }} open={popup === "restricted"} onClose={() => setPopup("")}><DialogTitle>Access Restricted</DialogTitle><DialogContent><Typography>Approval is available to reporting officers and employees with delegated approval power.</Typography><Button onClick={() => setPopup("")} sx={{ mt: 2 }}>Close</Button></DialogContent></Dialog>
     <Dialog PaperProps={{ sx: popupPaper }} open={["tracking", "history"].includes(popup)} onClose={() => setPopup("")} fullWidth maxWidth="lg"><DialogTitle sx={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}><Box>{popup === "tracking" ? "Application Tracking" : "Application History"}<Typography sx={{ fontSize: 11, color: "#83909E" }}>{popup === "tracking" ? "From D−2 through all future applications. Pending rows are amber." : "Leave, training, sports, exchange and replacement records."}</Typography></Box><IconButton aria-label="Close applications" onClick={() => setPopup("")}><X size={18} /></IconButton></DialogTitle><DialogContent dividers><Tabs value={kind} onChange={(_, value) => setKind(value)} variant="scrollable" scrollButtons="auto">{["All", ...Object.keys(destinations)].map(value => <Tab key={value} value={value} label={value} sx={{ textTransform: "none" }} />)}</Tabs><Stack direction={{ xs: "column", sm: "row" }} spacing={1} sx={{ my: 2 }}><TextField label="Search applications" size="small" value={search} onChange={event => setSearch(event.target.value)} sx={{ flex: 1 }} /><TextField select label="Application status" size="small" value={recordStatus} onChange={event => setRecordStatus(event.target.value)} sx={{ minWidth: 160 }}>{["All", "Pending", "Approved", "Cancelled", "Rejected", "Withdrawn"].map(value => <MenuItem key={value} value={value}>{value === "All" ? "All statuses" : value}</MenuItem>)}</TextField><Button variant={recordStatus === "Approved" && kind === "Leave" ? "contained" : "outlined"} onClick={() => { setKind("Leave"); setRecordStatus("Approved"); }}>Approved leave</Button><Button variant={scope === "mine" ? "contained" : "outlined"} onClick={() => setScope("mine")}>My applications</Button><Button variant={scope === "all" ? "contained" : "outlined"} onClick={() => setScope("all")}>Authorised records</Button></Stack>{popup === "history" && <Stack direction={{ xs: "column", sm: "row" }} spacing={1.5} sx={{ mb: 2, p: 2, bgcolor: "#FFF1F4", borderRadius: 3 }}><TextField label="History from" type="date" size="small" value={historyFrom} onChange={event => setHistoryFrom(event.target.value)} InputLabelProps={{ shrink: true }} /><TextField label="History to" type="date" size="small" value={historyTo} onChange={event => setHistoryTo(event.target.value)} InputLabelProps={{ shrink: true }} error={Boolean(historyFrom && historyTo && historyTo < historyFrom)} helperText={historyFrom && historyTo && historyTo < historyFrom ? "End date must follow start date" : ""} /><Button onClick={() => { setHistoryFrom(""); setHistoryTo(""); }}>All dates</Button><Typography sx={{ alignSelf: "center", fontSize: 12, color: "#786B74" }}>{visibleRecords.length} matching applications</Typography></Stack>}{errors.some(error => Object.keys(destinations).includes(error)) && <Alert severity="warning" sx={{ mb: 2 }}>Some application records could not be loaded. Use Refresh on the dashboard to retry.</Alert>}<Stack spacing={1}>{visibleRecords.map((row, index) => <Paper variant="outlined" key={`${row.kind}-${row.id || row._id || index}`} sx={{ p: 1.6, borderRadius: 2, background: isPending(statusOf(row)) ? "#FFF8E5" : "#FAFCFD", borderColor: isPending(statusOf(row)) ? "#EED28D" : "#E5EAF0" }}><Stack direction={{ xs: "column", sm: "row" }} spacing={1} alignItems={{ sm: "center" }}><Box sx={{ flex: 1 }}><Typography sx={{ fontSize: 13, fontWeight: 800 }}>{row.employeeName || row.name || row.employeeId || row.firstEmployee?.name || row.requesterName || "Application"} · {row.kind}</Typography><Typography sx={{ fontSize: 11, color: "#788493", mt: .4 }}>{row.leaveType || row.trainingName || row.sportsName || row.eventName || row.assignedDuty || "Duty application"} · {dateOf(row) || "Date unavailable"}{endOf(row) !== dateOf(row) ? ` → ${endOf(row)}` : ""}</Typography></Box><Chip size="small" label={statusOf(row)} color={isPending(statusOf(row)) ? "warning" : "default"} /><ApplicationActions row={row} saving={saving} selectedDatesOnly={popup === "tracking" && (recordStatus === "Approved" || row.finalStatus === "Approved")} allowReapply={popup === "history"} onReapply={record => demo ? setDemoWorkspace("apply") : navigate(`/crew/leave?${new URLSearchParams({ section: "apply", employeeId: record.employeeId, from: record.startDate || record.date, to: record.endDate || record.date, reviseLeaveId: (record.anchor || record).id })}`)} demo={demo} onUpdated={refresh} onDemoDelete={ids => setRecords(current => current.filter(item => !ids.includes(item.id)))} onDemoEdit={(leave, originals, applications, reason) => setRecords(current => [...current.filter(item => !originals.some(original => original.id === item.id)), ...applications.map((application, i) => ({ ...leave, ...application, reason, kind: "Leave", id: `demo-edit-${Date.now()}-${i}`, leaveGroupId: leave.leaveGroupId || `demo-group-${Date.now()}`, finalStatus: "Applied" }))])} onMutation={requestMutation} onTrainingReview={record => demo ? setDemoWorkspace(destinations.Training) : setTrainingReview(record.id)} /><Button size="small" onClick={() => navigate(destinations[row.kind])} endIcon={<ArrowUpRight size={13} />} sx={{ textTransform: "none" }}>{destinationLabels[row.kind]}</Button></Stack><Box sx={{ mt: 1.3, borderTop: "1px solid #E6E6EF", pt: .5 }}><LeaveProgress leave={row.kind === "Leave" ? row.anchor || row : { ...row, finalStatus: statusOf(row), approvalChain: [{ name: `${row.kind} review`, status: /^(approved|accepted|completed)$/i.test(statusOf(row)) ? "Approved" : "Pending" }] }} compact /></Box></Paper>)}</Stack>{!visibleRecords.length && <Empty loading={loading} text="No applications match this view." />}</DialogContent></Dialog>
@@ -855,7 +855,7 @@ export default function DashTest({ demo = false }) {
                 >
                   Mark Read ✓
                 </Button>
-              {isAdmin && (<>
+                {isAdmin && (<>
                   <Button
                     size="small"
                     variant="outlined"
@@ -891,7 +891,7 @@ export default function DashTest({ demo = false }) {
                     {reallocatingId === n._id ? "Allocating..." : "Auto Sequential Allocate ⚡"}
                   </Button>
                 </>)}
-                </Stack>
+              </Stack>
             </Box>
           ))}
 

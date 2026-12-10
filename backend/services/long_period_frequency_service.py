@@ -276,12 +276,79 @@ def _norm_station_token(val: Any) -> str:
     return "".join(ch for ch in s if ch.isalnum())
 
 
+def _load_installed_capacities(db: MongoService, rtg_ids: List[str]) -> Dict[str, float]:
+    """Fetch effective_capacity (fallback installed_capacity) from RTG generator/get_details API with MongoDB caching."""
+    from routes.frequency_routes import get_legacy_session_no_verify
+    from services.token_service import TokenService
+
+    caps: Dict[str, float] = {}
+    if not rtg_ids:
+        return caps
+
+    cache_col = db.db["rtg_generator_details"]
+    for doc in cache_col.find({"plant_id": {"$in": rtg_ids}}, {"_id": 0, "plant_id": 1, "effective_capacity": 1, "installed_capacity": 1, "raw": 1}):
+        raw_d = doc.get("raw") or {}
+        val = _to_float(doc.get("effective_capacity") or raw_d.get("effective_capacity") or doc.get("installed_capacity"))
+        if val is not None and val > 0:
+            caps[_clean(doc.get("plant_id"))] = val
+
+    missing = [pid for pid in rtg_ids if pid not in caps]
+    if not missing:
+        return caps
+
+    rtg_cfg = db.pipeline_config_collection.find_one({"config_type": "RTG"})
+    if not rtg_cfg:
+        return caps
+    try:
+        token = TokenService.get_token(rtg_cfg["rtg_token_url"], rtg_cfg["rtg_username"], rtg_cfg["rtg_password"])
+    except Exception:
+        return caps
+
+    headers = {"Authorization": f"Token {token}"}
+    session = get_legacy_session_no_verify()
+
+    def _fetch_one_cap(pid: str):
+        try:
+            url = f"https://rtgapi.grid-india.in/sendData/generator/get_details/{pid}/"
+            r = session.get(url, headers=headers, timeout=10)
+            if r.status_code == 200:
+                data = r.json() or {}
+                ec = _to_float(data.get("effective_capacity") or data.get("installed_capacity"))
+                if ec is not None and ec > 0:
+                    return pid, ec, data
+        except Exception:
+            pass
+        return pid, None, None
+
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        for pid, ec, raw in pool.map(_fetch_one_cap, missing):
+            if ec is not None:
+                caps[pid] = ec
+                try:
+                    cache_col.update_one(
+                        {"plant_id": pid},
+                        {"$set": {
+                            "plant_id": pid,
+                            "effective_capacity": ec,
+                            "installed_capacity": _to_float((raw or {}).get("installed_capacity")) or ec,
+                            "raw": raw,
+                            "updated_at": datetime.utcnow().isoformat(),
+                        }},
+                        upsert=True,
+                    )
+                except Exception:
+                    pass
+    return caps
+
+
 def _load_crms_unit_outages(db: MongoService, days: List[str], start_dt: datetime, end_dt: datetime) -> List[Dict[str, Any]]:
     from routes.pipeline_routes import fetch_generation_outage_history_rows
 
     rows: List[Dict[str, Any]] = []
+    seen_keys = set()
+    lookback_start = (date.fromisoformat(days[0]) - timedelta(days=30)).isoformat()
     try:
-        hist_rows, _, _ = fetch_generation_outage_history_rows(db, days[0], days[-1])
+        hist_rows, _, _ = fetch_generation_outage_history_rows(db, lookback_start, days[-1])
         for r in hist_rows or []:
             elem = _clean(r.get("ELEMENT_NAME"))
             if not elem:
@@ -293,6 +360,10 @@ def _load_crms_unit_outages(db: MongoService, days: List[str], start_dt: datetim
                 continue
             if t_end and t_end < start_dt:
                 continue
+            key = (_norm_header(elem), _clean(r.get("Tripped_Time")))
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
             rows.append({
                 "station_token": _norm_station_token(station),
                 "station_raw": _norm_header(station),
@@ -302,50 +373,116 @@ def _load_crms_unit_outages(db: MongoService, days: List[str], start_dt: datetim
                 "reason": _clean(r.get("OUT_REASON")),
                 "outage_time": _clean(r.get("Tripped_Time") or f"{r.get('OUTAGE_DATE', '')} {r.get('OUTAGE_TIME', '')}".strip()),
                 "revival_time": _clean(r.get("Synchronization_Time") or r.get("exprecteTimeOfRestoration") or "Continuing"),
+                "_t_start": t_start,
+                "_t_end": t_end,
             })
     except Exception:
         pass
 
-    if not rows:
-        try:
-            cur_doc = db.db["rtg_current_crms_outages"].find_one({}, {"_id": 0, "groups": 1}) or {}
-            for grp in (cur_doc.get("groups") or {}).values():
-                for r in grp or []:
-                    station = _clean(r.get("station_name") or r.get("unit_name"))
-                    if not station:
-                        continue
-                    rows.append({
-                        "station_token": _norm_station_token(station),
-                        "station_raw": _norm_header(station),
-                        "unit_name": _clean(r.get("unit_name") or station),
-                        "capacity_mw": _to_float(r.get("capacity_mw")),
-                        "outage_type": _clean(r.get("outage_type")),
-                        "reason": _clean(r.get("reason")),
-                        "outage_time": _clean(f"{r.get('outage_date', '')} {r.get('outage_time', '')}".strip() or "Active"),
-                        "revival_time": _clean(r.get("expected_revival") or "Continuing"),
-                    })
-        except Exception:
-            pass
+    try:
+        cur_doc = db.db["rtg_current_crms_outages"].find_one({}, {"_id": 0, "groups": 1}) or {}
+        existing_units = {_norm_header(x["unit_name"]) for x in rows}
+        for grp in (cur_doc.get("groups") or {}).values():
+            for r in grp or []:
+                station = _clean(r.get("station_name") or r.get("unit_name"))
+                unit_nm = _clean(r.get("unit_name") or station)
+                if not station or _norm_header(unit_nm) in existing_units:
+                    continue
+                t_start = _parse_outage_dt(f"{r.get('outage_date', '')} {r.get('outage_time', '')}".strip())
+                t_end = _parse_outage_dt(r.get("expected_revival"))
+                if t_start and t_start > end_dt:
+                    continue
+                if t_end and t_end < start_dt:
+                    continue
+                existing_units.add(_norm_header(unit_nm))
+                rows.append({
+                    "station_token": _norm_station_token(station),
+                    "station_raw": _norm_header(station),
+                    "unit_name": unit_nm,
+                    "capacity_mw": _to_float(r.get("capacity_mw")),
+                    "outage_type": _clean(r.get("outage_type")),
+                    "reason": _clean(r.get("reason")),
+                    "outage_time": _clean(f"{r.get('outage_date', '')} {r.get('outage_time', '')}".strip() or "Active"),
+                    "revival_time": _clean(r.get("expected_revival") or "Continuing"),
+                    "_t_start": t_start,
+                    "_t_end": t_end,
+                })
+    except Exception:
+        pass
     return rows
 
 
-def _match_gen_outages(g: Dict[str, Any], outage_rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    candidates = [
+def _compute_capacity_on_bar_series(
+    installed_cap: Optional[float],
+    matched_outages: List[Dict[str, Any]],
+    timeline_dts: List[datetime],
+) -> List[Optional[float]]:
+    if installed_cap is None or installed_cap <= 0:
+        return [None] * len(timeline_dts)
+    if not matched_outages:
+        return [round(installed_cap, 2)] * len(timeline_dts)
+    out: List[Optional[float]] = []
+    for dt_pt in timeline_dts:
+        out_mw = 0.0
+        for o in matched_outages:
+            cap = o.get("capacity_mw") or 0.0
+            ts_s = o.get("_t_start")
+            ts_e = o.get("_t_end")
+            if (ts_s is None or ts_s <= dt_pt) and (ts_e is None or dt_pt <= ts_e):
+                out_mw += float(cap)
+        out.append(max(0.0, round(installed_cap - out_mw, 2)))
+    return out
+
+
+def _norm_unit_key(val: Any) -> str:
+    return "".join(ch for ch in _norm_header(val) if ch.isalnum())
+
+
+def _match_gen_outages(
+    g: Dict[str, Any],
+    outage_rows: List[Dict[str, Any]],
+    unit_to_plant_ids: Optional[Dict[str, set]] = None,
+) -> List[Dict[str, Any]]:
+    import re
+
+    gen_ids = {x for x in (_clean(g.get("plant_id")), _clean(g.get("rtg_plant_id"))) if x}
+    primary_tokens = {
         _norm_station_token(g.get("plant_name")),
-        _norm_station_token(g.get("scada_header")),
         _norm_station_token(g.get("wbes_name")),
         _norm_station_token(g.get("rtg_plant_name")),
-    ]
-    tokens = {c for c in candidates if len(c) >= 3}
-    if not tokens:
+    }
+    primary_tokens = {c for c in primary_tokens if len(c) >= 3}
+    scada_token = _norm_station_token(g.get("scada_header"))
+    all_tokens = set(primary_tokens)
+    if len(scada_token) >= 3:
+        all_tokens.add(scada_token)
+    if not all_tokens and not gen_ids:
         return []
+
     matched: List[Dict[str, Any]] = []
     seen_units = set()
+    u_map = unit_to_plant_ids or {}
     for o in outage_rows:
+        ukey = _norm_unit_key(o.get("unit_name"))
+        if ukey and ukey in u_map:
+            if not (gen_ids & u_map[ukey]):
+                continue
+            if o["unit_name"] not in seen_units:
+                seen_units.add(o["unit_name"])
+                matched.append({k: v for k, v in o.items() if k not in {"station_token", "station_raw"}})
+            continue
+
         st = o["station_token"]
+        raw_st = o.get("station_raw") or ""
         if not st:
             continue
-        if any(t == st or (len(t) >= 4 and len(st) >= 4 and (t in st or st in t)) for t in tokens):
+        paren_m = re.search(r"\(([^)]+)\)", raw_st)
+        if paren_m:
+            qual = _norm_station_token(paren_m.group(1))
+            if qual and not any(t == qual or (len(t) >= 4 and len(qual) >= 4 and (t in qual or qual in t)) for t in primary_tokens):
+                continue
+
+        if any(t == st or (len(t) >= 4 and len(st) >= 4 and (t in st or st in t)) for t in all_tokens):
             if o["unit_name"] not in seen_units:
                 seen_units.add(o["unit_name"])
                 matched.append({k: v for k, v in o.items() if k not in {"station_token", "station_raw"}})
@@ -394,8 +531,16 @@ async def compute_long_period_plots(
     db = MongoService()
     mappings = list(db.map_collection.find({}, {"_id": 0}))
     units_meta: Dict[str, Dict[str, str]] = {}
-    for u in db.db["units_data"].find({}, {"_id": 0, "plant_id": 1, "state_name": 1, "owner_name": 1, "utility_type": 1, "fuel_type": 1, "FuelName": 1}):
+    unit_to_plant_ids: Dict[str, set] = defaultdict(set)
+    for u in db.db["units_data"].find({"ACTIVE": 1}, {"_id": 0, "plant_id": 1, "rtg_plant_id": 1, "Unit_Name": 1, "state_name": 1, "owner_name": 1, "utility_type": 1, "fuel_type": 1, "FuelName": 1}):
         pid = _clean(u.get("plant_id"))
+        rpid = _clean(u.get("rtg_plant_id"))
+        ukey = _norm_unit_key(u.get("Unit_Name"))
+        if ukey:
+            if pid:
+                unit_to_plant_ids[ukey].add(pid)
+            if rpid:
+                unit_to_plant_ids[ukey].add(rpid)
         if pid and pid not in units_meta:
             units_meta[pid] = {
                 "state_name": _normalize_state_key(u.get("state_name") or u.get("owner_name") or ""),
@@ -516,6 +661,8 @@ async def compute_long_period_plots(
         crms_messages = []
 
     crms_outages = await asyncio.to_thread(_load_crms_unit_outages, db, days, start_dt, end_dt)
+    installed_caps = await asyncio.to_thread(_load_installed_capacities, db, rtg_ids)
+    timeline_dts = [datetime.fromisoformat(f"{ts}:00") for ts in timeline]
 
     # 6. Assemble State, State-Generator, IPP, ISGS datasets
     state_gens_by_state: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
@@ -547,6 +694,11 @@ async def compute_long_period_plots(
         if not has_any:
             continue
 
+        matched_outages = _match_gen_outages(g, crms_outages, unit_to_plant_ids)
+        inst_cap = installed_caps.get(pid)
+        cap_on_bar_arr = _compute_capacity_on_bar_series(inst_cap, matched_outages, timeline_dts)
+        clean_outages = [{k: v for k, v in o.items() if not k.startswith("_")} for o in matched_outages]
+
         gen_obj = {
             "id": _clean(g.get("plant_id")) or pid,
             "name": _clean(g.get("plant_name")) or pid,
@@ -556,15 +708,17 @@ async def compute_long_period_plots(
             "utility_type": u_type,
             "gen_type": gen_type,
             "state_name": state_key,
+            "installed_capacity": inst_cap,
             "actual_points": sum(1 for v in act_arr if v is not None),
             "schedule_points": sum(1 for v in sched_arr if v is not None),
             "dc": dc_arr,
             "dc55": dc55_arr,
+            "capacity_on_bar": cap_on_bar_arr,
             "schedule": sched_arr,
             "actual": act_arr,
             "deviation": dev_arr,
             "crms_messages": _match_crms_messages(g, crms_messages),
-            "outages": _match_gen_outages(g, crms_outages),
+            "outages": clean_outages,
         }
 
         if "STATE" in u_type and state_key:

@@ -1789,20 +1789,43 @@ def deploy_additional_manpower(
         upsert=True,
     )
 
-    # Rule 5: Award C-OFF if deployed on an OFF day; for Night, only if next-day duty is NOT exempted
-
+    # Rule 5: Award C-OFF if deployed on an OFF day, or if deployed as Double Duty (additional shift on a working day)
     comp_off_id = None
-
     night_next_day_exempted = (
-
         normalized_duty(assigned_duty) in NIGHT_DUTIES
-
         and is_next_day_duty_exempted(employee_id, duty_date)
-
     )
-
-    if norm_prev in OFF_DUTIES and not night_next_day_exempted:
-
+    is_double_duty = (mode == "double" and norm_prev in SHIFT_DUTIES)
+    if is_double_duty:
+        existing_co = compensatory_off_collection.find_one({
+            "employeeId": employee_id,
+            "earnedDate": duty_date,
+            "status": {"$in": ["Available", "Reserved", "Used"]},
+        })
+        if existing_co:
+            comp_off_id = str(existing_co["_id"])
+        else:
+            inserted_co = compensatory_off_collection.insert_one({
+                "employeeId": employee_id,
+                "employeeName": emp_name,
+                "designation": emp_desig,
+                "earnedDate": duty_date,
+                "expiryDate": calculate_expiry(duty_date),
+                "status": "Available",
+                "reason": "Double Duty",
+                "dutyType": emp.get("dutyType") or "Shift",
+                "reference": {
+                    "type": "AdditionalManpower",
+                    "switchId": switch_id,
+                    "previousDuty": previous_duty,
+                    "assignedDuty": assigned_duty,
+                    "groupName": emp_group,
+                    **({"eventId": event_id} if event_id else {}),
+                },
+                "createdOn": datetime.utcnow(),
+            })
+            comp_off_id = str(inserted_co.inserted_id)
+    elif norm_prev in OFF_DUTIES and not night_next_day_exempted:
         comp_off_id = award_off_day_comp_off(
             employee_id=employee_id,
             duty_date=duty_date,
@@ -1814,15 +1837,16 @@ def deploy_additional_manpower(
             reference_type="AdditionalManpower",
             reference_extra={"eventId": event_id} if event_id else {},
         )
-        if comp_off_id:
-            duty_switch_collection.update_one(
-                {"_id": inserted_audit.inserted_id},
-                {"$set": {"compOffAwarded": True, "compOffId": comp_off_id}},
-            )
-            employee_daily_collection.update_one(
-                {"employeeId": employee_id_filter(employee_id), "date": duty_date},
-                {"$set": {"lastDutySwitch.compOffAwarded": True, "lastDutySwitch.compOffId": comp_off_id}},
-            )
+
+    if comp_off_id:
+        duty_switch_collection.update_one(
+            {"_id": inserted_audit.inserted_id},
+            {"$set": {"compOffAwarded": True, "compOffId": comp_off_id}},
+        )
+        employee_daily_collection.update_one(
+            {"employeeId": employee_id_filter(employee_id), "date": duty_date},
+            {"$set": {"lastDutySwitch.compOffAwarded": True, "lastDutySwitch.compOffId": comp_off_id}},
+        )
 
     notify_all(
         employee_ids=[employee_id],
@@ -4203,7 +4227,9 @@ def assign_replacement(leave_id: str, payload: dict, user=Depends(get_authentica
     sic_place_vacant, he_is_sic, has_acting_sic = is_sic_place_vacant(leave)
 
     rep_category = normalized_categories(replacement_emp.get("category"))
-    allow_override = bool(payload.get("force") or payload.get("overrideCategory"))
+    existing_replacement = leave.get("replacement") or {}
+    is_swap_reassignment = bool(existing_replacement.get("employeeId") or payload.get("isSwap"))
+    allow_override = bool(payload.get("force") or payload.get("overrideCategory") or is_swap_reassignment)
     if not allow_override:
         if sic_place_vacant and not category_matches(rep_category, "sic"):
             cat_disp = ", ".join(rep_category) if rep_category else "None"
@@ -4338,7 +4364,29 @@ def assign_replacement(leave_id: str, payload: dict, user=Depends(get_authentica
 
     roster_id = leave_daily.get("rosterId") if leave_daily else None
 
-    update_data["assignedDuty"] = assigned_duty
+    prev_shift_val = (existing_daily or {}).get("assignedDuty")
+    if mode == "double" and normalized_duty(prev_shift_val) in SHIFT_DUTIES:
+        update_data["assignedDuty"] = prev_shift_val
+        update_data["hasAdditionalDuty"] = True
+        update_data["additionalManpower"] = True
+        existing_additional = list((existing_daily or {}).get("additionalDuties") or [])
+        existing_additional = [
+            item for item in existing_additional
+            if str(item.get("leaveId") or "") != str(leave["_id"])
+        ]
+        existing_additional.append({
+            "shift": assigned_duty,
+            "groupName": leave.get("groupName"),
+            "type": "AdditionalManpower",
+            "leaveId": str(leave["_id"]),
+            "replacedEmployeeId": leave.get("employeeId"),
+            "replacedEmployeeName": leave.get("name"),
+            "reason": str(payload.get("reason") or f"Double duty replacement for {leave.get('name') or leave.get('employeeId')}").strip(),
+            "assignedOn": datetime.utcnow(),
+        })
+        update_data["additionalDuties"] = existing_additional
+    else:
+        update_data["assignedDuty"] = assigned_duty
     if roster_id:
         update_data["rosterId"] = roster_id
 
@@ -4891,7 +4939,13 @@ def delete_replacement_assignment(
     # 2. TRAINING NOMINATION REPLACEMENT RELEASE
     # =========================================================
     if nom:
-        replacement = nom.get("replacementEmployee") or nom.get("actingSICEmployee") or {}
+        date_rep_map = nom.get("replacementByDate") or {}
+        replacement = (
+            (date_rep_map.get(date) if date else None)
+            or nom.get("replacementEmployee")
+            or nom.get("actingSICEmployee")
+            or {}
+        )
         replacement_id = str(replacement.get("employeeId") or "").strip()
         if not replacement_id:
             notif = duty_notification_collection.find_one(
@@ -4900,10 +4954,22 @@ def delete_replacement_assignment(
             if notif:
                 replacement_id = str(notif.get("employeeId") or "").strip()
                 replacement = {"employeeId": replacement_id, "name": notif.get("employeeName")}
+        if not replacement_id and date:
+            fallback_rep_daily = employee_daily_collection.find_one({
+                "date": date,
+                "trainingReplacement.nominationId": str(nom["_id"]),
+            })
+            if fallback_rep_daily:
+                replacement_id = str(fallback_rep_daily.get("employeeId") or "").strip()
+                replacement = {"employeeId": replacement_id, "name": fallback_rep_daily.get("name")}
 
         trainee_id = str(nom.get("employeeId") or "").strip()
         from crew_legacy.api.training_assignment import training_record_dates, release_training_replacement
-        release_training_replacement(nom, replacement)
+        release_training_replacement(
+            nom,
+            replacement,
+            target_dates=[date] if date else None,
+        )
 
         target_dates = [date] if date else list(set(
             (nom.get("replacementRequiredDates") or []) +
@@ -4918,6 +4984,10 @@ def delete_replacement_assignment(
             **({"date": {"$ne": date}} if date else {})
         })
         nom_update = {"updatedOn": now}
+        nom_unset = {}
+        if date:
+            nom_unset[f"replacementByDate.{date}"] = ""
+            nom_unset[f"replacementAssignedDutyByDate.{date}"] = ""
         if not active_remaining:
             nom_update.update({
                 "replacementEmployee": None,
@@ -4925,7 +4995,10 @@ def delete_replacement_assignment(
                 "replacementMode": None,
             })
         from crew_legacy.database.database_mongo import training_nomination_history_collection
-        training_nomination_history_collection.update_one({"_id": nom["_id"]}, {"$set": nom_update})
+        tr_update_op = {"$set": nom_update}
+        if nom_unset:
+            tr_update_op["$unset"] = nom_unset
+        training_nomination_history_collection.update_one({"_id": nom["_id"]}, tr_update_op)
 
         for d_str in target_dates:
             if trainee_id:
@@ -4946,7 +5019,7 @@ def delete_replacement_assignment(
                     "employeeId": replacement_id,
                     "date": d_str,
                 })
-                if rep_daily:
+                if rep_daily and (rep_daily.get("replacementDuty") or rep_daily.get("trainingReplacement")):
                     prev = rep_daily.get("trainingReplacementPreviousAssignment") or {}
                     if rep_daily.get("replacementCreatedDaily") and not prev.get("assignedDuty"):
                         employee_daily_collection.delete_one({"_id": rep_daily["_id"]})
@@ -5299,7 +5372,11 @@ def assign_sic(
     if scope not in {"shift", "fleet"}:
         raise HTTPException(400, "Invalid SIC candidate scope")
 
-    if scope == "shift" and sic_daily.get("groupName") != group_name:
+    in_target_group = (
+        sic_daily.get("groupName") == group_name
+        or any((ad or {}).get("groupName") == group_name for ad in (sic_daily.get("additionalDuties") or []))
+    )
+    if scope == "shift" and not in_target_group:
         raise HTTPException(400, "SIC must be from same group")
 
     # if sic_daily.get("assignedDuty") not in ["Morning", "Evening", "Night"]:
@@ -5326,49 +5403,99 @@ def assign_sic(
     # 1ï¸âƒ£ REMOVE OLD SIC
     # =============================
 
-    employee_daily_collection.update_many(
-        {
-            "date": leave_date,
-            "$or": [{"actingSICGroup": group_name}, {"groupName": group_name, "actingSICGroup": {"$in": [None, ""]}}]
-        },
-        {
-            "$unset": {
-                "sic": "",
-                "isActingSIC": "",
-                "actingSICGroup": "",
-                "actingSICFor": "",
-                "actingSICAssignedBy": "",
-                "actingSICAssignedOn": "",
-            }
-        }
-    )
+    leave_daily = employee_daily_collection.find_one({
+        "employeeId": leave.get("employeeId"),
+        "date": leave_date,
+    }) or {}
+    raw_target_shift = str(
+        payload.get("actingSICShift")
+        or payload.get("shift")
+        or leave_daily.get("assignedDuty")
+        or leave.get("assignedDuty")
+        or ""
+    ).strip()
+    norm_target = normalized_duty(raw_target_shift)
+    if raw_target_shift.lower() in {"all", "both", "all shifts"}:
+        target_shift = "All"
+        shift_duties = None
+    elif norm_target in {"M", "M1", "M2", "MORNING"}:
+        target_shift = "Morning"
+        shift_duties = ["Morning", "M", "M1", "M2"]
+    elif norm_target in {"E", "E1", "E2", "EVENING"}:
+        target_shift = "Evening"
+        shift_duties = ["Evening", "E", "E1", "E2"]
+    elif norm_target in {"N", "N1", "N2", "NIGHT"}:
+        target_shift = "Night"
+        shift_duties = ["Night", "N", "N1", "N2"]
+    else:
+        target_shift = raw_target_shift or "All"
+        shift_duties = None
 
-    # =============================
-    # 2ï¸âƒ£ APPLY SIC TO SHIFT STAFF ONLY
-    # =============================
+    unset_sic_fields = {
+        "sic": "",
+        "isActingSIC": "",
+        "actingSICGroup": "",
+        "actingSICShift": "",
+        "actingSICFor": "",
+        "actingSICAssignedBy": "",
+        "actingSICAssignedOn": "",
+    }
+    if shift_duties:
+        employee_daily_collection.update_many(
+            {
+                "date": leave_date,
+                "groupName": group_name,
+                "assignedDuty": {"$in": shift_duties},
+            },
+            {"$unset": {"sic": ""}},
+        )
+        employee_daily_collection.update_many(
+            {
+                "date": leave_date,
+                "isActingSIC": True,
+                "$or": [{"actingSICGroup": group_name}, {"groupName": group_name, "actingSICGroup": {"$in": [None, ""]}}],
+                "$or_shift": None,
+            } if False else {
+                "date": leave_date,
+                "isActingSIC": True,
+                "$and": [
+                    {"$or": [{"actingSICGroup": group_name}, {"groupName": group_name, "actingSICGroup": {"$in": [None, ""]}}]},
+                    {"$or": [{"actingSICShift": target_shift}, {"actingSICShift": {"$in": [None, ""]}, "assignedDuty": {"$in": shift_duties}}]},
+                ],
+            },
+            {"$unset": {k: v for k, v in unset_sic_fields.items() if k != "sic"}},
+        )
+    else:
+        employee_daily_collection.update_many(
+            {
+                "date": leave_date,
+                "$or": [{"actingSICGroup": group_name}, {"groupName": group_name, "actingSICGroup": {"$in": [None, ""]}}]
+            },
+            {"$unset": unset_sic_fields},
+        )
+
+    staff_filter = {
+        "date": leave_date,
+        "groupName": group_name,
+        "leaveStatus": {"$nin": list(ACTIVE_LEAVE_STATUSES)},
+    }
+    if shift_duties:
+        staff_filter["assignedDuty"] = {"$in": shift_duties}
 
     employee_daily_collection.update_many(
-        {
-            "date": leave_date,
-            "groupName": group_name,
-            # "assignedDuty": {"$in": ["Morning", "Evening", "Night"]},
-            "leaveStatus": {"$nin": list(ACTIVE_LEAVE_STATUSES)}
-        },
+        staff_filter,
         {
             "$set": {
                 "sic": {
                     "employeeId": sic_emp["userId"],
                     "name": sic_emp["name"],
                     "designation": sic_emp["designation"],
-                    "type": "temporary"
+                    "shift": target_shift,
+                    "type": "temporary",
                 }
             }
         }
     )
-
-    # =============================
-    # 3ï¸âƒ£ MARK ACTING SIC
-    # =============================
 
     employee_daily_collection.update_one(
         {
@@ -5379,6 +5506,7 @@ def assign_sic(
             "$set": {
                 "isActingSIC": True,
                 "actingSICGroup": group_name,
+                "actingSICShift": target_shift,
                 "actingSICFor": {
                     "employeeId": leave.get("employeeId"),
                     "name": leave.get("name"),
@@ -5395,6 +5523,7 @@ def assign_sic(
         "name": sic_emp.get("name"),
         "designation": sic_emp.get("designation"),
         "groupName": group_name,
+        "shift": target_shift,
         "date": leave_date,
         "assignedBy": str(user.get("employeeId") or user.get("userId") or ""),
         "assignedOn": datetime.utcnow(),
@@ -5516,7 +5645,7 @@ def get_sic_candidates(leave_id: str, user=Depends(get_current_user), scope: str
 
     shift_people = list(employee_daily_collection.find({
         "date": leave_date,
-        **({"groupName": group_name} if scope == "shift" else {}),
+        **({"$or": [{"groupName": group_name}, {"additionalDuties.groupName": group_name}]} if scope == "shift" else {}),
 
         # âœ… only active shift
         # "assignedDuty": {"$in": ["Morning", "Evening", "Night"]},
@@ -5550,13 +5679,23 @@ def get_sic_candidates(leave_id: str, user=Depends(get_current_user), scope: str
         if s.get("isActingSIC") and (s.get("actingSICGroup") or s.get("groupName")) != group_name:
             continue
         duty = shift_family(s.get("assignedDuty"))
-        if scope == "shift" and (not duty or (shift and duty != shift)):
+        additional_duties = s.get("additionalDuties") or []
+        matching_additional = [
+            ad for ad in additional_duties
+            if (not shift or shift_family((ad or {}).get("shift")) == shift)
+            and (scope != "shift" or (ad or {}).get("groupName") == group_name or s.get("groupName") == group_name or str((ad or {}).get("leaveId") or "") == str(leave.get("_id")))
+        ]
+        if scope == "shift" and not matching_additional and (not duty or (shift and duty != shift)):
             continue
+        extra_shifts = [str((ad or {}).get("shift") or "").strip() for ad in additional_duties if str((ad or {}).get("shift") or "").strip()]
+        display_duty = s.get("assignedDuty") or "-"
+        if extra_shifts:
+            display_duty = f"{display_duty} + {', '.join(dict.fromkeys(extra_shifts))} (Double Duty)"
         result.append({
             "employeeId": s.get("employeeId"),
             "name": s.get("name"),
             "designation": s.get("designation"),
-            "assignedDuty": s.get("assignedDuty"),
+            "assignedDuty": display_duty,
             "groupName": s.get("groupName"),
             "isReplacement": s.get("replacementDuty", False)
         })

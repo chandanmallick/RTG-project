@@ -405,11 +405,15 @@ def get_special_roster_matrix(
 
     # Shift-In-Charge employee IDs from roster groups
     sic_emp_ids = set()
-    for grp in roster_group_collection.find({"isActive": True}, {"shiftInCharge": 1}):
+    group_sic_map = {}
+    for grp in roster_group_collection.find({"isActive": True}, {"groupName": 1, "name": 1, "shiftInCharge": 1}):
         sic = grp.get("shiftInCharge") or {}
         sid = str(sic.get("employeeId") or "").strip()
         if sid:
             sic_emp_ids.add(sid)
+            gname = str(grp.get("groupName") or grp.get("name") or "").strip()
+            if gname:
+                group_sic_map[gname] = sid
 
     for l in leaves:
         ldate = str(l.get("date") or "").strip()
@@ -819,6 +823,23 @@ def get_special_roster_matrix(
 
         assigned_duty = str(r.get("assignedDuty") or "General").strip()
         norm = normalized_duty(assigned_duty)
+        if norm in ["MORNING", "M1", "M2"]:
+            shift_bucket = "Morning"
+        elif norm in ["EVENING", "E1", "E2"]:
+            shift_bucket = "Evening"
+        elif norm in ["NIGHT", "N1", "N2"]:
+            shift_bucket = "Night"
+        elif norm in OFF_DUTIES or norm in ["OFF", "C-OFF", "REST", "W-OFF"]:
+            shift_bucket = "Off"
+        else:
+            shift_bucket = "General"
+
+        acting_sic_shift = str(r.get("actingSICShift") or "").strip()
+        is_acting_for_bucket = bool(r.get("isActingSIC")) and (
+            not acting_sic_shift
+            or acting_sic_shift.lower() in {"all", "both"}
+            or acting_sic_shift.lower() == shift_bucket.lower()
+        )
         is_sic = bool(r.get("isSIC")) or eid in sic_emp_ids
         entry = {
             "employeeId": eid,
@@ -831,20 +852,52 @@ def get_special_roster_matrix(
             "replacementDuty": bool(r.get("replacementDuty")),
             "additionalManpower": bool(r.get("additionalManpower")),
             "isSIC": is_sic,
-            "isActingSIC": bool(r.get("isActingSIC")),
+            "isActingSIC": is_acting_for_bucket,
             "actingSICGroup": str(r.get("actingSICGroup") or ""),
+            "actingSICShift": acting_sic_shift,
             "actingSICFor": r.get("actingSICFor"),
+            "hasDutySwitch": bool(r.get("lastDutySwitch")),
+            "previousDuty": str(
+                ((r.get("lastDutySwitch") or {}).get("previous") or {}).get("assignedDuty")
+                or (r.get("trainingReplacementPreviousAssignment") or {}).get("assignedDuty")
+                or r.get("dutyAsPerLogbook")
+                or ""
+            ).strip(),
+            "previousGroup": str(
+                ((r.get("lastDutySwitch") or {}).get("previous") or {}).get("groupName")
+                or ""
+            ).strip(),
         }
-        if norm in ["MORNING", "M1", "M2"]:
-            grid[rdate]["Morning"].append(entry)
-        elif norm in ["EVENING", "E1", "E2"]:
-            grid[rdate]["Evening"].append(entry)
-        elif norm in ["NIGHT", "N1", "N2"]:
-            grid[rdate]["Night"].append(entry)
-        elif norm in OFF_DUTIES or norm in ["OFF", "C-OFF", "REST", "W-OFF"]:
-            grid[rdate]["Off"].append(entry)
-        else:
-            grid[rdate]["General"].append(entry)
+        grid[rdate][shift_bucket].append(entry)
+
+        seen_buckets = {shift_bucket}
+        for ad in (r.get("additionalDuties") or []):
+            ad_shift = str((ad or {}).get("shift") or "").strip()
+            ad_norm = normalized_duty(ad_shift)
+            if ad_norm in ["MORNING", "M1", "M2"]:
+                ad_bucket = "Morning"
+            elif ad_norm in ["EVENING", "E1", "E2"]:
+                ad_bucket = "Evening"
+            elif ad_norm in ["NIGHT", "N1", "N2"]:
+                ad_bucket = "Night"
+            else:
+                continue
+            if ad_bucket in seen_buckets:
+                continue
+            seen_buckets.add(ad_bucket)
+            is_acting_ad = bool(r.get("isActingSIC")) and (
+                not acting_sic_shift
+                or acting_sic_shift.lower() in {"all", "both"}
+                or acting_sic_shift.lower() == ad_bucket.lower()
+            )
+            ad_entry = dict(entry)
+            ad_entry["assignedDuty"] = ad_shift or ad_bucket
+            ad_entry["normalizedDuty"] = ad_norm
+            ad_entry["groupName"] = str((ad or {}).get("groupName") or entry["groupName"])
+            ad_entry["additionalManpower"] = True
+            ad_entry["isAdditionalDuty"] = True
+            ad_entry["isActingSIC"] = is_acting_ad
+            grid[rdate][ad_bucket].append(ad_entry)
 
     event_summary = None
     if event_item:
@@ -1544,11 +1597,15 @@ def sequential_allocate_department_manpower(
 
     # Shift-In-Charge employee IDs from roster groups
     sic_emp_ids = set()
-    for grp in roster_group_collection.find({"isActive": True}, {"shiftInCharge": 1}):
+    group_sic_map = {}
+    for grp in roster_group_collection.find({"isActive": True}, {"groupName": 1, "name": 1, "shiftInCharge": 1}):
         sic = grp.get("shiftInCharge") or {}
         sid = str(sic.get("employeeId") or "").strip()
         if sid:
             sic_emp_ids.add(sid)
+            gname = str(grp.get("groupName") or grp.get("name") or "").strip()
+            if gname:
+                group_sic_map[gname] = sid
 
     slots_to_fill = []
     if allocation_type in ["leave", "both"]:
@@ -2722,6 +2779,7 @@ def delete_daily_assignment(
     tr_replaced = list(training_nomination_history_collection.find({
         "$or": [
             {"replacementEmployee.employeeId": emp_id},
+            {f"replacementByDate.{d_date}.employeeId": emp_id},
             {"actingSICEmployee.employeeId": emp_id},
         ],
         "$and": [
@@ -2734,22 +2792,27 @@ def delete_daily_assignment(
         ]
     }))
     for tr in tr_replaced:
+        date_rep_obj = (tr.get("replacementByDate") or {}).get(d_date)
+        rep_to_release = date_rep_obj or tr.get("replacementEmployee") or {"employeeId": emp_id}
         try:
             from crew_legacy.api.training_assignment import release_training_replacement
-            release_training_replacement(tr, tr.get("replacementEmployee") or {})
+            release_training_replacement(tr, rep_to_release, target_dates=[d_date])
         except Exception:
             pass
-        training_nomination_history_collection.update_one(
-            {"_id": tr["_id"]},
-            {
-                "$set": {
-                    "replacementEmployee": None,
-                    "actingSICEmployee": None,
-                    "replacementMode": None,
-                    "updatedOn": datetime.utcnow(),
-                }
-            }
-        )
+        tr_set = {"updatedOn": datetime.utcnow()}
+        tr_unset = {}
+        if str((tr.get("replacementEmployee") or {}).get("employeeId") or "") == emp_id:
+            tr_set["replacementEmployee"] = None
+            tr_set["replacementMode"] = None
+        if str((tr.get("actingSICEmployee") or {}).get("employeeId") or "") == emp_id:
+            tr_set["actingSICEmployee"] = None
+        if date_rep_obj:
+            tr_unset[f"replacementByDate.{d_date}"] = ""
+            tr_unset[f"replacementAssignedDutyByDate.{d_date}"] = ""
+        update_doc = {"$set": tr_set}
+        if tr_unset:
+            update_doc["$unset"] = tr_unset
+        training_nomination_history_collection.update_one({"_id": tr["_id"]}, update_doc)
 
     # 3. If assigned as sports replacement or acting SIC:
     sp_replaced = list(sports_application_collection.find({
@@ -2824,6 +2887,7 @@ def delete_daily_assignment(
             daily.get("sportsReplacementPreviousAssignment")
             or daily.get("trainingReplacementPreviousAssignment")
             or daily.get("previousAssignment")
+            or (daily.get("lastDutySwitch") or {}).get("previous")
             or {}
         )
         prev_duty = prev.get("assignedDuty") or daily.get("dutyAsPerLogbook")
