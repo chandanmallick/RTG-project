@@ -147,3 +147,10 @@ The OD vs Frequency analysis module (`od_frequency_report.py`, `frequency_analys
 - **Training Assignment & Mail Routing (`training_assignment.py`):** Department-scoped Reporting Officer / DIC lookup (`hr_only_recipient_ids`), Admin auto-approval with intimation to Reporting Officer, DIC & HR, and normalized Training Master programme matching.
 - **Old Logbook — CRMS Deviation Matrix (`OldLogbook.jsx`, `CrmsDeviationMatrix.jsx`):** Daily entity-wise CRMS deviation matrix (`GET /api/frequency/crms-deviation-matrix`) with date-range selection and CSV export.
 - **Security & Dependency Upgrades:** Security headers and restricted CORS in `backend/main.py` and `frontend/server.cjs`; upgraded `vite` (`8.4.0`, 0 npm vulnerabilities), `fastapi` (`0.165.0`), `starlette` (`1.10.0`), `uvicorn` (`0.55.0`), `bcrypt` (`5.0.0`), `pydantic` (`2.14.4`), `pymongo` (`4.20.2`), `pillow` (`13.0.0`), `pypdf` (`7.2.0`), and `reportlab` (`5.1.2`).
+
+
+### Historical Daily Frequency Statistics (`1998-01-01` – Present)
+
+- **Reference Spec:** See [`docs/HISTORICAL_FREQUENCY_STATS.md`](docs/HISTORICAL_FREQUENCY_STATS.md) for full schema, backup CSV (`backend/data/historical_frequency_1998_2019.csv`), idempotent importer (`backend/scripts/import_historical_frequency_1998_2019.py`), and mandatory future-proof integration rules.
+- **Database Storage:** `1998-01-01` to `2019-12-31` (`8,035` daily records) stored in both `psp_data.pspFrequencyProfileMaxMin` (`$setOnInsert` safe) and `historical_frequency_stats` (`RTG_DB`), seamlessly extending `2020+` PSP frequency records (`MAX_FREQ`, `MIN_FREQ`, `AVERAGE_FREQUENCY`, `FREQ_VARIATION_INDEX` / `fvi`, `STANDARD_DEVIATION` / `standard_deviation`).
+- **API & UI:** `GET /api/psp/report-checking/frequency-trend` (`backend/routes/psp_routes.py`) merges `psp_data` and `historical_frequency_stats` and exposes `max_freq`, `min_freq`, `average_frequency`, `fvi`, and `standard_deviation`; [`PSPFrequencyTrendModal.jsx`](frontend/src/components/ui/PSPFrequencyTrendModal.jsx) lets users switch between `Max / Min / Avg (Hz)`, `FVI`, and `Standard Deviation (SD)`.

@@ -174,11 +174,14 @@ function DutyNotificationItems({ notifications, loading, error, refresh, limit =
     setWorkingId(selected._id);
     setActionError("");
     try {
-      await axios.put(
+      const { data: denyData } = await axios.put(
         `${BASE_URL}/crew/replacement/notifications/deny/${selected._id}`,
         { reason: reason.trim() },
         authConfig(),
       );
+      if (denyData?.threeRejectionAlert) {
+        window.alert(denyData.alertMessage || "Alert: Employee has reached 3 rejections in this cycle and will be deferred for 4 iterations.");
+      }
       setSelected(null);
       setReason("");
       await refresh(true);

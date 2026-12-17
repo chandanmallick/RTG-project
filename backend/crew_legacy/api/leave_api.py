@@ -582,8 +582,16 @@ def delegation_actor_metadata(user: dict, step: dict) -> dict:
     return {"delegatedBy": delegator_id, "delegatedByName": person.get("name") or delegator_id}
 
 
-def migrate_pending_nonshift_leave_workflows() -> int:
+_workflow_sync_timestamps = {"migrate": 0.0, "refresh": 0.0}
+
+
+def migrate_pending_nonshift_leave_workflows(force: bool = False) -> int:
     """Lazily convert legacy General-duty requests that were incorrectly waiting for SIC."""
+    import time as _time
+    now_ts = _time.monotonic()
+    if not force and (now_ts - _workflow_sync_timestamps["migrate"]) < 30.0:
+        return 0
+    _workflow_sync_timestamps["migrate"] = now_ts
     migrated = 0
     records = leave_request_collection.find({
         "finalStatus": "Applied",
@@ -612,12 +620,17 @@ def migrate_pending_nonshift_leave_workflows() -> int:
     return migrated
 
 
-def refresh_unacted_organization_leave_workflows() -> int:
+def refresh_unacted_organization_leave_workflows(force: bool = False) -> int:
     """Redirect every unacted approval stage to the employee's live hierarchy.
 
     Completed steps remain immutable audit evidence. The current and future
     pending stages are rebuilt whenever Organization Master changes.
     """
+    import time as _time
+    now_ts = _time.monotonic()
+    if not force and (now_ts - _workflow_sync_timestamps["refresh"]) < 30.0:
+        return 0
+    _workflow_sync_timestamps["refresh"] = now_ts
     refreshed = 0
     records = leave_request_collection.find({
         "finalStatus": "Applied",
@@ -2512,7 +2525,8 @@ def sic_forward_bulk(data: dict, user=Depends(get_authenticated_user)):
                 f"Employee ID: {first_leave.get('employeeId')}\n"
                 f"Dates: {date_text}\n"
                 f"Total Days: {len(grouped_leaves)}\n"
-                f"Type: {leave_type_text}"
+                f"Type: {leave_type_text}\n"
+                f"Remarks: {comment or 'No comment provided'}"
             ),
             ref_id=first_leave.get("leaveGroupId") or str(first_leave["_id"]),
             action="VIEW_LEAVE",
@@ -2526,6 +2540,7 @@ def sic_forward_bulk(data: dict, user=Depends(get_authenticated_user)):
                 "leave_count": len(grouped_leaves),
                 "leave_type": leave_type_text,
                 "reason": first_leave.get("reason") or "Not specified",
+                "comment": comment or "No comment provided",
             },
         )
 
@@ -2731,10 +2746,10 @@ def approve_leave_bulk(data: dict, user=Depends(get_authenticated_user)):
                 notify_all(
                     email_list=recipient_emails(next_ids), employee_ids=next_ids,
                     subject=f"Leave awaiting {chain[next_index].get('level') or 'organization'} approval",
-                    message=f"{leave.get('name')} ({leave.get('employeeId')}) leave for {leave.get('date')} awaits your approval.",
+                    message=f"{leave.get('name')} ({leave.get('employeeId')}) leave for {leave.get('date')} awaits your approval.\nRemarks: {comment or 'No comment provided'}",
                     ref_id=leave.get("leaveGroupId") or str(leave["_id"]), action="VIEW_LEAVE", type="LEAVE",
                     template_key="leave_reporting_forwarded",
-                    template_values={"employee_name": leave.get("name"), "employee_id": leave.get("employeeId"), "leave_date": leave.get("date"), "leave_dates": leave.get("date"), "leave_count": 1, "leave_type": leave.get("leaveType"), "reason": leave.get("reason") or "Not specified",},
+                    template_values={"employee_name": leave.get("name"), "employee_id": leave.get("employeeId"), "leave_date": leave.get("date"), "leave_dates": leave.get("date"), "leave_count": 1, "leave_type": leave.get("leaveType"), "reason": leave.get("reason") or "Not specified", "comment": comment or "No comment provided"},
                 )
                 advanced_count += 1
                 continue
@@ -2865,7 +2880,8 @@ def approve_leave_bulk(data: dict, user=Depends(get_authenticated_user)):
                 f"Employee ID: {first_leave.get('employeeId')}\n"
                 f"Dates: {date_text}\n"
                 f"Total Days: {len(grouped_leaves)}\n"
-                f"Type: {leave_type_text}"
+                f"Type: {leave_type_text}\n"
+                f"Remarks: {comment or 'No comment provided'}"
             ),
             ref_id=first_leave.get("leaveGroupId") or str(first_leave["_id"]),
             action="VIEW_LEAVE",
@@ -2879,6 +2895,7 @@ def approve_leave_bulk(data: dict, user=Depends(get_authenticated_user)):
                 "leave_count": len(grouped_leaves),
                 "leave_type": leave_type_text,
                 "reason": first_leave.get("reason") or "Not specified",
+                "comment": comment or "No comment provided",
             },
         )
 
@@ -3200,43 +3217,108 @@ def get_leave_list(
     query = focus_filter or status_query
     records = list(leave_request_collection.find(query).sort([("date", -1), ("createdOn", -1)]).limit(2000))
 
+    # Batch-warm employee cache + daily records to avoid N+1 MongoDB queries
+    global _emp_cache, _emp_cache_time
+    import time as _time
+    _now_emp = _time.time()
+    if _now_emp - _emp_cache_time > 60 or not _emp_cache:
+        _new_emp_cache = {}
+        for _e in employee_collection.find({}):
+            _uid = clean_id(_e.get("userId"))
+            _eid = clean_id(_e.get("employeeId"))
+            if _uid:
+                _new_emp_cache[_uid] = _e
+            if _eid:
+                _new_emp_cache[_eid] = _e
+        _emp_cache = _new_emp_cache
+        _emp_cache_time = _now_emp
+
+    _dates = list({r.get("date") for r in records if r.get("date")})
+    _daily_by_emp_date = {}
+    _others_by_date_group = {}
+    _replacement_by_for_date = {}
+    _sic_by_date_group = {}
+    _leave_statuses_other = {
+        "Applied",
+        "Forwarded by SIC",
+        "Forwarded by Reporting Officer",
+        "Forwarded to Intermediary Reporting Officer",
+        "Forwarded to HOD",
+        "Approved",
+    }
+    if _dates:
+        for _d in employee_daily_collection.find(
+            {"date": {"$in": _dates}},
+            {
+                "employeeId": 1,
+                "name": 1,
+                "date": 1,
+                "groupName": 1,
+                "leaveStatus": 1,
+                "assignedDuty": 1,
+                "isSIC": 1,
+                "isActingSIC": 1,
+                "actingSICGroup": 1,
+                "replacementDuty": 1,
+                "replacementFor": 1,
+            },
+        ):
+            _d_date = _d.get("date")
+            _d_emp = clean_id(_d.get("employeeId"))
+            _d_grp = _d.get("groupName")
+            if _d_emp and _d_date:
+                _daily_by_emp_date[(_d_emp, _d_date)] = _d
+            if _d.get("leaveStatus") in _leave_statuses_other and _d_date and _d_grp:
+                _others_by_date_group.setdefault((_d_date, _d_grp), []).append(_d)
+            if _d.get("replacementDuty") and _d_date:
+                _rf_emp = clean_id((_d.get("replacementFor") or {}).get("employeeId"))
+                if _rf_emp:
+                    _replacement_by_for_date.setdefault((_rf_emp, _d_date), _d)
+            if _d_date and _d_emp:
+                if _d.get("isSIC") and _d_grp:
+                    _sic_by_date_group.setdefault((_d_date, _d_grp), [])
+                    if _d_emp not in _sic_by_date_group[(_d_date, _d_grp)]:
+                        _sic_by_date_group[(_d_date, _d_grp)].append(_d_emp)
+                if _d.get("isActingSIC"):
+                    for _ag in (_d_grp, _d.get("actingSICGroup")):
+                        if _ag:
+                            _sic_by_date_group.setdefault((_d_date, _ag), [])
+                            if _d_emp not in _sic_by_date_group[(_d_date, _ag)]:
+                                _sic_by_date_group[(_d_date, _ag)].append(_d_emp)
+
+    _view_all = can_view_all_leaves(user)
     result = []
 
     for r in records:
 
-        owner = clean_id(r.get("employeeId")) == actor
+        _r_emp = clean_id(r.get("employeeId"))
+        _r_date = r.get("date")
+        _r_grp = r.get("groupName")
+        owner = _r_emp == actor
         sic_allowed = can_sic_act(user, r)
         authority_allowed = can_authority_act(user, r)
-        employee = employee_by_id(r.get("employeeId"))
+        employee = employee_by_id(_r_emp)
         department_values = employee.get("departments") or employee.get("department") or []
         if not isinstance(department_values, list):
             department_values = [department_values]
         departments = [clean_id(value) for value in department_values if clean_id(value)]
-        organization_observer = clean_id(r.get("employeeId")) in visible_employee_ids and not owner
-        if not (can_view_all_leaves(user) or delete_allowed or owner or sic_allowed or authority_allowed or organization_observer):
+        organization_observer = _r_emp in visible_employee_ids and not owner
+        if not (_view_all or delete_allowed or owner or sic_allowed or authority_allowed or organization_observer):
             continue
 
-        others = list(employee_daily_collection.find({
-            "date": r.get("date"),
-            "groupName": r.get("groupName"),
-            "leaveStatus": {
-                "$in": ["Applied", "Forwarded by SIC", "Forwarded by Reporting Officer", "Forwarded to Intermediary Reporting Officer", "Forwarded to HOD", "Approved"]
-            },
-            "employeeId": {"$ne": r.get("employeeId")}
-        }))
-        duty = daily_record(r.get("employeeId"), r.get("date")) or {}
+        others = [
+            o for o in _others_by_date_group.get((_r_date, _r_grp), [])
+            if clean_id(o.get("employeeId")) != _r_emp
+        ]
+        duty = _daily_by_emp_date.get((_r_emp, _r_date)) or {}
         assigned_duty = clean_id(duty.get("assignedDuty"))
-        replacement = r.get("replacement") or employee_daily_collection.find_one({
-            "date": r.get("date"),
-            "replacementDuty": True,
-            "replacementFor.employeeId": employee_id_filter(r.get("employeeId")),
-        }) or {}
+        replacement = r.get("replacement") or _replacement_by_for_date.get((_r_emp, _r_date)) or {}
         organization_route = is_organization_leave(r)
         approval_index, approval_step = current_organization_approval(r) if organization_route else (None, None)
         first_approver_ids = (
             step_approver_ids((r.get("approvalChain") or [{}])[0])
             if organization_route and (r.get("approvalChain") or [])
-            else group_sic_ids(r.get("date"), r.get("groupName"))
+            else _sic_by_date_group.get((_r_date, _r_grp), [])
         )
         final_approver_ids = (
             [
@@ -3535,8 +3617,10 @@ def add_manual_comp_off(data: dict, user=Depends(get_authenticated_user)):
             if member_id:
                 shift_members[member_id] = clean_id(group.get("groupName")) or "Shift group"
 
-    invalid_ids = [employee_id for employee_id in employee_ids if employee_id not in shift_members and not employee_by_id(employee_id)]
-    if invalid_ids:
+    invalid_ids = [employee_id for employee_id in employee_ids if employee_id not in shift_members and not employee_by_id(employee_id)]
+
+    if invalid_ids:
+
         raise HTTPException(400, f"Employee(s) not found: {', '.join(invalid_ids)}")
 
     actor_id = clean_id(user.get("employeeId") or user.get("userId"))
@@ -3556,23 +3640,40 @@ def add_manual_comp_off(data: dict, user=Depends(get_authenticated_user)):
             })
             continue
 
-        employee = employee_by_id(employee_id)
-        group_name = shift_members.get(employee_id) or clean_id(employee.get("groupName")) or clean_id(employee.get("department")) or "Replacement / Other"
-        duty_type = clean_id(employee.get("dutyType")) or ("Shift" if employee_id in shift_members else "Replacement")
-        credit = {
-            "employeeId": employee_id,
-            "employeeName": employee.get("name") or employee_id,
-            "designation": employee.get("designation"),
-            "earnedDate": earned_date,
-            "expiryDate": calculate_expiry(earned_date),
-            "status": "Available",
-            "reason": reason,
-            "dutyType": duty_type,
-            "reference": {
-                "type": "ManualAdmin",
-                "source": "Roster Setup",
-                "groupName": group_name,
-                "reason": reason,
+        employee = employee_by_id(employee_id)
+
+        group_name = shift_members.get(employee_id) or clean_id(employee.get("groupName")) or clean_id(employee.get("department")) or "Replacement / Other"
+
+        duty_type = clean_id(employee.get("dutyType")) or ("Shift" if employee_id in shift_members else "Replacement")
+
+        credit = {
+
+            "employeeId": employee_id,
+
+            "employeeName": employee.get("name") or employee_id,
+
+            "designation": employee.get("designation"),
+
+            "earnedDate": earned_date,
+
+            "expiryDate": calculate_expiry(earned_date),
+
+            "status": "Available",
+
+            "reason": reason,
+
+            "dutyType": duty_type,
+
+            "reference": {
+
+                "type": "ManualAdmin",
+
+                "source": "Roster Setup",
+
+                "groupName": group_name,
+
+                "reason": reason,
+
             },
             "createdBy": actor_id,
             "createdByName": actor.get("name") or user.get("name") or actor_id,
@@ -3609,18 +3710,30 @@ def manual_comp_off_shift_members() -> dict[str, str]:
     return members
 
 
-def resolve_manual_employee_id(raw_value, shift_members: dict[str, str]) -> str:
-    """Resolve numeric Excel IDs without losing stored leading zeroes."""
-    supplied = str(int(raw_value)) if isinstance(raw_value, float) and raw_value.is_integer() else clean_id(raw_value)
-    if supplied in shift_members:
-        return supplied
-    normalized = supplied.lstrip("0") or "0"
-    matches = [value for value in shift_members if (value.lstrip("0") or "0") == normalized]
-    if len(matches) == 1:
-        return matches[0]
-    emp = employee_by_id(supplied)
-    if emp:
-        return clean_id(emp.get("userId") or emp.get("employeeId")) or supplied
+def resolve_manual_employee_id(raw_value, shift_members: dict[str, str]) -> str:
+
+    """Resolve numeric Excel IDs without losing stored leading zeroes."""
+
+    supplied = str(int(raw_value)) if isinstance(raw_value, float) and raw_value.is_integer() else clean_id(raw_value)
+
+    if supplied in shift_members:
+
+        return supplied
+
+    normalized = supplied.lstrip("0") or "0"
+
+    matches = [value for value in shift_members if (value.lstrip("0") or "0") == normalized]
+
+    if len(matches) == 1:
+
+        return matches[0]
+
+    emp = employee_by_id(supplied)
+
+    if emp:
+
+        return clean_id(emp.get("userId") or emp.get("employeeId")) or supplied
+
     return supplied
 
 
@@ -3743,9 +3856,12 @@ def import_manual_comp_off_excel(file: UploadFile = File(...), user=Depends(get_
         if datetime.strptime(earned_date, "%Y-%m-%d").date() >= datetime.now().date():
             errors.append({"row": row_number, "employeeId": employee_id, "reason": "Earned Date must be before today"})
             continue
-        employee = employee_by_id(employee_id)
-        if employee_id not in shift_members and not employee:
-            errors.append({"row": row_number, "employeeId": employee_id, "reason": "Employee not found"})
+        employee = employee_by_id(employee_id)
+
+        if employee_id not in shift_members and not employee:
+
+            errors.append({"row": row_number, "employeeId": employee_id, "reason": "Employee not found"})
+
             continue
         if len(reason) < 3:
             errors.append({"row": row_number, "employeeId": employee_id, "reason": "Reason / Holiday is required"})
@@ -3759,18 +3875,30 @@ def import_manual_comp_off_excel(file: UploadFile = File(...), user=Depends(get_
         if existing:
             skipped.append({"row": row_number, "employeeId": employee_id, "earnedDate": earned_date, "reason": f"Credit already exists with status {existing.get('status') or 'Available'}"})
             continue
-        employee = employee or employee_by_id(employee_id)
-        group_name = shift_members.get(employee_id) or clean_id(employee.get("groupName")) or clean_id(employee.get("department")) or "Replacement / Other"
-        duty_type = clean_id(employee.get("dutyType")) or ("Shift" if employee_id in shift_members else "Replacement")
-        credit = {
-            "employeeId": employee_id,
-            "employeeName": employee.get("name") or employee_id,
-            "designation": employee.get("designation"),
-            "earnedDate": earned_date,
-            "expiryDate": calculate_expiry(earned_date),
-            "status": "Available",
-            "reason": reason,
-            "dutyType": duty_type,
+        employee = employee or employee_by_id(employee_id)
+
+        group_name = shift_members.get(employee_id) or clean_id(employee.get("groupName")) or clean_id(employee.get("department")) or "Replacement / Other"
+
+        duty_type = clean_id(employee.get("dutyType")) or ("Shift" if employee_id in shift_members else "Replacement")
+
+        credit = {
+
+            "employeeId": employee_id,
+
+            "employeeName": employee.get("name") or employee_id,
+
+            "designation": employee.get("designation"),
+
+            "earnedDate": earned_date,
+
+            "expiryDate": calculate_expiry(earned_date),
+
+            "status": "Available",
+
+            "reason": reason,
+
+            "dutyType": duty_type,
+
             "reference": {"type": "ManualAdmin", "source": "Admin Excel import", "groupName": group_name, "reason": reason},
             "createdBy": actor_id,
             "createdByName": actor.get("name") or user.get("name") or actor_id,

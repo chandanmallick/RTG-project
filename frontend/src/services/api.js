@@ -683,6 +683,18 @@ const API = {
     return res.data;
   },
 
+  getPspDemandShortageRange: async (state, startDate, endDate) => {
+    const params = new URLSearchParams();
+    if (state) params.append("state", state);
+    if (startDate) params.append("start_date", startDate);
+    if (endDate) params.append("end_date", endDate);
+    const query = params.toString();
+    const res = await axios.get(
+      `${BASE_URL}/psp/report-checking/demand-shortage-range${query ? `?${query}` : ""}`
+    );
+    return res.data;
+  },
+
   getPspCurveHeaders: async (dateStr) => {
     const params = dateStr ? `?date_str=${dateStr}` : '';
     const res = await axios.get(

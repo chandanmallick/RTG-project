@@ -13,6 +13,7 @@ import {
   Button,
   ButtonGroup,
   Divider,
+  Autocomplete,
   Dialog,
   DialogTitle,
   DialogContent,
@@ -60,6 +61,7 @@ import {
   UserCheck,
   ChevronRight,
   Zap,
+  ExternalLink,
 } from "lucide-react";
 
 const BASE_5_DEPARTMENTS = [
@@ -78,7 +80,109 @@ export default function ReplacementRosterPanel({ onRefreshReplacements }) {
   const [rejections, setRejections] = useState([]);
   const [longLeaves, setLongLeaves] = useState([]);
   const [selectedMonth, setSelectedMonth] = useState("");
-  const [activeTab, setActiveTab] = useState(0); // 0: Matrix, 1: SIC Pool, 2: Shift Engineer Pool, 3: Long Duration Policy
+  const [activeTab, setActiveTab] = useState(0); // 0: Matrix, 1: SIC Pool, 2: Shift Engineer Pool, 3: Long Duration Policies, 4: Period Exclusions (Admin)
+  const localEmpId = String(localStorage.getItem("crewEmployeeId") || localStorage.getItem("employeeId") || "").trim();
+  const localRole = String(localStorage.getItem("crewRole") || localStorage.getItem("role") || "").trim().toLowerCase();
+  const isAdminPanel = Boolean(localRole === "admin" || localEmpId === "50041");
+  const [exclusions, setExclusions] = useState([]);
+  const [poolEmployeeOptions, setPoolEmployeeOptions] = useState([]);
+  const [exclusionsLoading, setExclusionsLoading] = useState(false);
+  const [exclSaving, setExclSaving] = useState(false);
+  const [exclEmployees, setExclEmployees] = useState([]);
+  const [exclStartDate, setExclStartDate] = useState(dayjs().format("YYYY-MM-DD"));
+  const [exclEndDate, setExclEndDate] = useState(dayjs().add(7, "day").format("YYYY-MM-DD"));
+  const [exclReason, setExclReason] = useState("");
+  const [exclFile, setExclFile] = useState(null);
+  const [exclPreviewUrl, setExclPreviewUrl] = useState("");
+  const [exclMessage, setExclMessage] = useState(null);
+
+  const loadPoolExclusions = useCallback(async () => {
+    if (!isAdminPanel) return;
+    setExclusionsLoading(true);
+    try {
+      const res = await api.get("/replacement/pool-exclusions");
+      setExclusions(res.data?.exclusions || []);
+      setPoolEmployeeOptions(res.data?.employees || []);
+    } catch {
+      // ignore if non-admin
+    } finally {
+      setExclusionsLoading(false);
+    }
+  }, [isAdminPanel]);
+
+  useEffect(() => {
+    if (isAdminPanel) loadPoolExclusions();
+  }, [isAdminPanel, loadPoolExclusions]);
+
+  const handleExclFileSelect = (file) => {
+    if (!file) return;
+    if (exclPreviewUrl) URL.revokeObjectURL(exclPreviewUrl);
+    const isImg = file.type && file.type.startsWith("image/");
+    setExclFile(file);
+    setExclPreviewUrl(isImg ? URL.createObjectURL(file) : "");
+  };
+
+  const handleExclPaste = (e) => {
+    const items = e.clipboardData?.items || [];
+    for (let i = 0; i < items.length; i += 1) {
+      const it = items[i];
+      if (it.type && it.type.startsWith("image/")) {
+        const blob = it.getAsFile();
+        if (blob) {
+          const ext = blob.type.split("/")[1] || "png";
+          handleExclFileSelect(new File([blob], `dept_mail_snapshot_${Date.now()}.${ext}`, { type: blob.type }));
+          e.preventDefault();
+          break;
+        }
+      }
+    }
+  };
+
+  const handleCreatePoolExclusion = async () => {
+    if (!exclEmployees.length) {
+      setExclMessage({ severity: "warning", text: "Please select at least one employee to exclude." });
+      return;
+    }
+    if (!exclStartDate || !exclEndDate || exclEndDate < exclStartDate) {
+      setExclMessage({ severity: "warning", text: "Please select a valid From and To date." });
+      return;
+    }
+    setExclSaving(true);
+    setExclMessage(null);
+    try {
+      const fd = new FormData();
+      fd.append("employeeIds", exclEmployees.map((e) => e.employeeId).join(","));
+      fd.append("startDate", exclStartDate);
+      fd.append("endDate", exclEndDate);
+      fd.append("reason", exclReason.trim());
+      if (exclFile) fd.append("file", exclFile);
+      const res = await api.post("/replacement/pool-exclusions", fd, {
+        headers: { "Content-Type": "multipart/form-data" },
+      });
+      setExclMessage({ severity: "success", text: res.data?.message || "Exclusion added." });
+      setExclEmployees([]);
+      setExclReason("");
+      if (exclPreviewUrl) URL.revokeObjectURL(exclPreviewUrl);
+      setExclFile(null);
+      setExclPreviewUrl("");
+      await loadPoolExclusions();
+    } catch (err) {
+      setExclMessage({ severity: "error", text: err?.response?.data?.detail || "Failed to save exclusion." });
+    } finally {
+      setExclSaving(false);
+    }
+  };
+
+  const handleRevokeExclusion = async (id) => {
+    if (!window.confirm("Revoke this sequential pool exclusion so the employee is considered again?")) return;
+    try {
+      await api.delete(`/replacement/pool-exclusions/${id}`);
+      setExclMessage({ severity: "success", text: "Exclusion revoked." });
+      await loadPoolExclusions();
+    } catch (err) {
+      setExclMessage({ severity: "error", text: err?.response?.data?.detail || "Failed to revoke exclusion." });
+    }
+  };
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedPoolFilter, setSelectedPoolFilter] = useState("ALL");
   const [dutySortAsc, setDutySortAsc] = useState(true);
@@ -687,6 +791,25 @@ export default function ReplacementRosterPanel({ onRefreshReplacements }) {
               </Stack>
             }
           />
+          {isAdminPanel && (
+            <Tab
+              icon={<Shield size={17} />}
+              iconPosition="start"
+              label={
+                <Stack direction="row" spacing={0.8} alignItems="center">
+                  <span>Period Exclusions (Admin)</span>
+                  {exclusions.filter((x) => x.active).length > 0 && (
+                    <Chip
+                      size="small"
+                      label={exclusions.filter((x) => x.active).length}
+                      color="error"
+                      sx={{ height: 20, fontSize: 11, fontWeight: 800 }}
+                    />
+                  )}
+                </Stack>
+              }
+            />
+          )}
         </Tabs>
 
         {/* ========================================================= */}
@@ -1654,6 +1777,215 @@ export default function ReplacementRosterPanel({ onRefreshReplacements }) {
                 ))}
               </Grid>
             )}
+          </Box>
+        )}
+
+        {/* ========================================================= */}
+        {/* TAB 4: ADMIN SEQUENTIAL POOL PERIOD EXCLUSIONS */}
+        {/* ========================================================= */}
+        {activeTab === 4 && isAdminPanel && (
+          <Box sx={{ p: 2.5 }} onPaste={handleExclPaste}>
+            <Typography variant="h6" sx={{ fontWeight: 900, color: "#0F172A", mb: 0.5 }}>
+              Exclude Employees from Sequential Pool for a Period (Departmental Mail Proof)
+            </Typography>
+            <Typography variant="body2" sx={{ color: "#64748B", mb: 2 }}>
+              Temporarily hold selected employees out of sequential replacement allocation during the specified dates based on departmental mail. Upload supporting mail/PDF/image or press Ctrl+V to paste a screenshot.
+            </Typography>
+
+            {exclMessage && (
+              <Alert severity={exclMessage.severity} sx={{ mb: 2 }} onClose={() => setExclMessage(null)}>
+                {exclMessage.text}
+              </Alert>
+            )}
+
+            <Paper elevation={0} sx={{ p: 2, borderRadius: 2.5, border: "1px solid #CBD5E1", bgcolor: "#F8FAFC", mb: 3 }}>
+              <Grid container spacing={2} alignItems="center">
+                <Grid item xs={12} md={5}>
+                  <Autocomplete
+                    multiple
+                    size="small"
+                    options={poolEmployeeOptions}
+                    value={exclEmployees}
+                    onChange={(_, val) => setExclEmployees(val)}
+                    getOptionLabel={(opt) => `${opt.name} (${opt.employeeId}) - ${opt.department}`}
+                    isOptionEqualToValue={(opt, val) => opt.employeeId === val.employeeId}
+                    renderInput={(params) => (
+                      <TextField {...params} label="Select Employee(s) to Exclude" placeholder="Search name or ID..." />
+                    )}
+                  />
+                </Grid>
+                <Grid item xs={6} md={2}>
+                  <TextField
+                    type="date"
+                    size="small"
+                    fullWidth
+                    label="From Date"
+                    value={exclStartDate}
+                    onChange={(e) => setExclStartDate(e.target.value)}
+                    InputLabelProps={{ shrink: true }}
+                  />
+                </Grid>
+                <Grid item xs={6} md={2}>
+                  <TextField
+                    type="date"
+                    size="small"
+                    fullWidth
+                    label="To Date"
+                    value={exclEndDate}
+                    onChange={(e) => setExclEndDate(e.target.value)}
+                    InputLabelProps={{ shrink: true }}
+                  />
+                </Grid>
+                <Grid item xs={12} md={3}>
+                  <Button
+                    variant="outlined"
+                    component="label"
+                    fullWidth
+                    size="small"
+                    disabled={exclSaving}
+                    sx={{ height: 40, textTransform: "none", fontWeight: 700 }}
+                  >
+                    {exclFile ? `Attached: ${exclFile.name.slice(0, 22)}` : "Upload Mail / PDF / Image (or Ctrl+V)"}
+                    <input
+                      type="file"
+                      hidden
+                      accept=".png,.jpg,.jpeg,.webp,.pdf,.eml,.msg,image/png,image/jpeg,image/webp,application/pdf"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) handleExclFileSelect(f);
+                        e.target.value = "";
+                      }}
+                    />
+                  </Button>
+                </Grid>
+                <Grid item xs={12} md={9}>
+                  <TextField
+                    size="small"
+                    fullWidth
+                    label="Departmental Mail Reference / Remarks"
+                    placeholder="e.g., Mail from SCADA HOD - Parallel FAT/SAT activity"
+                    value={exclReason}
+                    onChange={(e) => setExclReason(e.target.value)}
+                  />
+                </Grid>
+                <Grid item xs={12} md={3}>
+                  <Button
+                    variant="contained"
+                    color="error"
+                    fullWidth
+                    disabled={exclSaving}
+                    onClick={handleCreatePoolExclusion}
+                    sx={{ height: 40, fontWeight: 800, textTransform: "none" }}
+                  >
+                    {exclSaving ? "Saving..." : "Exclude from Sequence"}
+                  </Button>
+                </Grid>
+              </Grid>
+
+              {exclFile && (
+                <Box sx={{ mt: 1.5, display: "flex", alignItems: "center", gap: 1.5, flexWrap: "wrap" }}>
+                  <Chip
+                    size="small"
+                    color="primary"
+                    variant="outlined"
+                    label={`${exclFile.name} (${Math.max(1, Math.round(exclFile.size / 1024))} KB)`}
+                  />
+                  <Button
+                    size="small"
+                    color="error"
+                    onClick={() => {
+                      if (exclPreviewUrl) URL.revokeObjectURL(exclPreviewUrl);
+                      setExclFile(null);
+                      setExclPreviewUrl("");
+                    }}
+                  >
+                    Remove File
+                  </Button>
+                  {exclPreviewUrl && (
+                    <Box
+                      component="img"
+                      src={exclPreviewUrl}
+                      alt="Mail proof preview"
+                      sx={{ maxHeight: 110, borderRadius: 1, border: "1px solid #CBD5E1" }}
+                    />
+                  )}
+                </Box>
+              )}
+            </Paper>
+
+            <TableContainer component={Paper} elevation={0} sx={{ border: "1px solid #E2E8F0", borderRadius: 2 }}>
+              <Table size="small">
+                <TableHead>
+                  <TableRow sx={{ bgcolor: "#F1F5F9" }}>
+                    <TableCell sx={{ fontWeight: 800 }}>Employee</TableCell>
+                    <TableCell sx={{ fontWeight: 800 }}>Department</TableCell>
+                    <TableCell sx={{ fontWeight: 800 }}>Exclusion Period</TableCell>
+                    <TableCell sx={{ fontWeight: 800 }}>Remarks / Mail Ref</TableCell>
+                    <TableCell sx={{ fontWeight: 800 }}>Proof</TableCell>
+                    <TableCell sx={{ fontWeight: 800 }}>Status</TableCell>
+                    <TableCell align="right" sx={{ fontWeight: 800 }}>Action</TableCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
+                  {exclusionsLoading ? (
+                    <TableRow>
+                      <TableCell colSpan={7} align="center" sx={{ py: 3 }}>
+                        <CircularProgress size={22} />
+                      </TableCell>
+                    </TableRow>
+                  ) : exclusions.length === 0 ? (
+                    <TableRow>
+                      <TableCell colSpan={7} align="center" sx={{ py: 3, color: "#64748B" }}>
+                        No sequential pool period exclusions recorded.
+                      </TableCell>
+                    </TableRow>
+                  ) : (
+                    exclusions.map((row) => (
+                      <TableRow key={row.id} hover>
+                        <TableCell sx={{ fontWeight: 700 }}>
+                          {row.employeeName} <Typography component="span" variant="caption" color="text.secondary">({row.employeeId})</Typography>
+                        </TableCell>
+                        <TableCell>{row.department}</TableCell>
+                        <TableCell sx={{ fontWeight: 700 }}>{row.startDate} to {row.endDate}</TableCell>
+                        <TableCell>{row.reason}</TableCell>
+                        <TableCell>
+                          {row.proofFile ? (
+                            <Button
+                              size="small"
+                              href={row.proofFile.downloadUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              endIcon={<ExternalLink size={12} />}
+                            >
+                              View Proof
+                            </Button>
+                          ) : (
+                            "-"
+                          )}
+                        </TableCell>
+                        <TableCell>
+                          <Chip
+                            size="small"
+                            label={row.active ? "Active Hold" : "Revoked"}
+                            color={row.active ? "error" : "default"}
+                            variant={row.active ? "filled" : "outlined"}
+                          />
+                        </TableCell>
+                        <TableCell align="right">
+                          {row.active ? (
+                            <Button size="small" color="warning" variant="outlined" onClick={() => handleRevokeExclusion(row.id)}>
+                              Revoke
+                            </Button>
+                          ) : (
+                            "-"
+                          )}
+                        </TableCell>
+                      </TableRow>
+                    ))
+                  )}
+                </TableBody>
+              </Table>
+            </TableContainer>
           </Box>
         )}
       </Paper>

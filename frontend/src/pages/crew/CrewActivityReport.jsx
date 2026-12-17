@@ -12,14 +12,16 @@ import CrewActivityComparison from "../../components/crew/CrewActivityComparison
 import AppShell from "../../components/layout/AppShell";
 import { storedPermissions } from "../../auth/pageAccess";
 import api from "../../crewLegacy/api";
-import { HalfDutyDeclarationModal } from "../../components/crew/DutyNotifications";
+import { HalfDutyDeclarationModal } from "../../components/crew/DutyNotifications";
+
 
 const TrainingReports = lazy(() => import("../../crewLegacy/TrainingHolidayMaster"));
 const ReplacementRosterPanel = lazy(() => import("../../components/crew/ReplacementRosterPanel"));
 
 const PastCompOffAdmin = lazy(() => import("../PastCompOffAdmin"));
 const AdminLeaveDutyReport = lazy(() => import("../AdminLeaveDutyReport"));
-const adminReportTab = { label: "Leave & Duty Segregation", color: "#9F1239", tint: "#FFE4E6" };
+const AdminReplacementStats = lazy(() => import("../AdminReplacementStats"));
+const adminReportTab = { label: "Leave, Duty & Replacement Stats", color: "#9F1239", tint: "#FFE4E6" };
 const reportTabs = {
   detail: { label: "Detailed activity report", color: "#0057B7", tint: "#EAF3FC" },
   matrix: { label: "Consolidated activity matrix", color: "#0F766E", tint: "#E5F4F0" },
@@ -95,41 +97,61 @@ export default function CrewActivityReport() {
   const [crmsShiftDetails, setCrmsShiftDetails] = useState(null);
   const [crmsOnly, setCrmsOnly] = useState(false);
   const [trainingDetails, setTrainingDetails] = useState(null);
-  const [compOffDetails, setCompOffDetails] = useState(null);
-  const [halfDutyByDate, setHalfDutyByDate] = useState({});
-  const [halfDutyModalItem, setHalfDutyModalItem] = useState(null);
-  const loadHalfDutyEligible = () => {
-    api.get("/replacement/half-duty-eligible")
-      .then((res) => {
-        const map = {};
-        (Array.isArray(res.data) ? res.data : []).forEach((it) => { if (it?.date) map[it.date] = it; });
-        setHalfDutyByDate(map);
-      })
-      .catch(() => {});
-  };
+  const [compOffDetails, setCompOffDetails] = useState(null);
+
+  const [halfDutyByDate, setHalfDutyByDate] = useState({});
+
+  const [halfDutyModalItem, setHalfDutyModalItem] = useState(null);
+
+  const loadHalfDutyEligible = () => {
+
+    api.get("/replacement/half-duty-eligible")
+
+      .then((res) => {
+
+        const map = {};
+
+        (Array.isArray(res.data) ? res.data : []).forEach((it) => { if (it?.date) map[it.date] = it; });
+
+        setHalfDutyByDate(map);
+
+      })
+
+      .catch(() => {});
+
+  };
+
   useEffect(() => { loadHalfDutyEligible(); }, []);
   const [searchParams, setSearchParams] = useSearchParams();
   const perms = storedPermissions();
-  const canViewLeaveDutySegregation = Boolean(
-    String(localStorage.getItem("crewRole") || "").toLowerCase() === "admin"
-    || String(localStorage.getItem("crewEmployeeId") || localStorage.getItem("employeeId") || "") === "50041"
-    || perms?.admin_leave_duty_report?.view
-  );
-  const visibleReportTabs = useMemo(
-    () => (canViewLeaveDutySegregation ? { ...reportTabs, "leave-duty-segregation": adminReportTab } : reportTabs),
-    [canViewLeaveDutySegregation],
-  );
-  const reportMode = Object.hasOwn(visibleReportTabs, searchParams.get("tab")) ? searchParams.get("tab") : "detail";
-  const setReportMode = value => setSearchParams(previous => { const next = new URLSearchParams(previous); next.set("tab", value); return next; }, { replace: true });
-  const isTrainingReport = reportMode.startsWith("training-");
-  const [trainingRefresh, setTrainingRefresh] = useState(0);
-  const [leaveDutyRefresh, setLeaveDutyRefresh] = useState(0);
-  const reportTone = visibleReportTabs[reportMode] || visibleReportTabs.detail;
   const [report, setReport] = useState({ summary: {}, rows: [], employees: [], canViewAll: false });
   const [matrix, setMatrix] = useState({ dutyCategories: [], shiftDutyCategories: [], leaveCategories: [], otherCategories: [], departments: [], subDepartments: [], departmentSubDepartments: {}, subDepartmentGroups: {}, groupNames: [], rows: [] });
   const [crms, setCrms] = useState({ summary: {}, rows: [], details: [], rosterEntries: [], statuses: [], deskRoles: [] });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const localEmpId = String(localStorage.getItem("crewEmployeeId") || localStorage.getItem("employeeId") || "").trim();
+  const localRole = String(localStorage.getItem("crewRole") || localStorage.getItem("role") || "").trim().toLowerCase();
+  const isAdminLogin = Boolean(report.isAdmin || matrix.isAdmin || localRole === "admin" || localEmpId === "50041");
+  const canViewLeaveDutySegregation = Boolean(
+    isAdminLogin
+    || perms?.admin_leave_duty_report?.view
+  );
+  const visibleReportTabs = useMemo(
+    () => ({
+      ...reportTabs,
+      ...(canViewLeaveDutySegregation ? { "leave-duty-segregation": adminReportTab } : {}),
+    }),
+    [canViewLeaveDutySegregation],
+  );
+  const rawTabParam = searchParams.get("tab");
+  const normalizedTabParam = rawTabParam === "replacement-stats" ? "leave-duty-segregation" : rawTabParam;
+  const reportMode = Object.hasOwn(visibleReportTabs, normalizedTabParam) ? normalizedTabParam : "detail";
+  const [adminSubTab, setAdminSubTab] = useState(() => (rawTabParam === "replacement-stats" ? "replacement-stats" : "segregation"));
+  const setReportMode = value => setSearchParams(previous => { const next = new URLSearchParams(previous); next.set("tab", value); return next; }, { replace: true });
+  const isTrainingReport = reportMode.startsWith("training-");
+  const [trainingRefresh, setTrainingRefresh] = useState(0);
+  const [leaveDutyRefresh, setLeaveDutyRefresh] = useState(0);
+  const reportTone = visibleReportTabs[reportMode] || visibleReportTabs.detail;
 
   const load = async (deptOverride) => {
     setLoading(true);
@@ -367,9 +389,37 @@ export default function CrewActivityReport() {
         <TrainingReports embeddedReport reportView={reportMode === "training-history" ? "history" : "matrix"} reportRefresh={trainingRefresh} />
       </Suspense>
     ) : reportMode === "leave-duty-segregation" ? (
-      <Suspense fallback={<Box sx={{ minHeight: 320, display: "grid", placeItems: "center" }}><CircularProgress /></Box>}>
-        <AdminLeaveDutyReport embedded refreshTrigger={leaveDutyRefresh} />
-      </Suspense>
+      <Box>
+        {isAdminLogin && (
+          <Stack direction="row" spacing={1} sx={{ mb: 2 }} flexWrap="wrap" useFlexGap>
+            <Button
+              size="small"
+              variant={adminSubTab === "segregation" ? "contained" : "outlined"}
+              color="error"
+              onClick={() => setAdminSubTab("segregation")}
+              sx={{ fontWeight: 800, textTransform: "none", borderRadius: 2 }}
+            >
+              Leave &amp; Duty Segregation
+            </Button>
+            <Button
+              size="small"
+              variant={adminSubTab === "replacement-stats" ? "contained" : "outlined"}
+              color="success"
+              onClick={() => setAdminSubTab("replacement-stats")}
+              sx={{ fontWeight: 800, textTransform: "none", borderRadius: 2 }}
+            >
+              Replacement, Scorecard &amp; Dept Support Stats
+            </Button>
+          </Stack>
+        )}
+        <Suspense fallback={<Box sx={{ minHeight: 320, display: "grid", placeItems: "center" }}><CircularProgress /></Box>}>
+          {isAdminLogin && adminSubTab === "replacement-stats" ? (
+            <AdminReplacementStats embedded refreshTrigger={leaveDutyRefresh} />
+          ) : (
+            <AdminLeaveDutyReport embedded refreshTrigger={leaveDutyRefresh} />
+          )}
+        </Suspense>
+      </Box>
     ) : reportMode === "replacement-pool" ? (
 
       <Suspense fallback={<Box sx={{ minHeight: 320, display: "grid", placeItems: "center" }}><CircularProgress /></Box>}>
@@ -568,25 +618,44 @@ export default function CrewActivityReport() {
             <TableCell><Stack spacing={.1}><Typography sx={{ fontSize: 13, fontWeight: 750 }}>{row.employeeName || row.employeeId || "—"}</Typography>{row.employeeId && <Typography variant="caption">{row.employeeId}</Typography>}</Stack></TableCell>
             <TableCell sx={{ fontWeight: 800 }}>{row.title || "—"}</TableCell>
             <TableCell><Chip size="small" label={row.status || "—"} variant="outlined" /></TableCell>
-            <TableCell>
-              {row.detail || "—"}
-              {row.groupName && <Typography sx={{ display: "block" }} variant="caption" >{row.groupName}</Typography>}
-              {row.kind === "Replacement duty" && String(row.employeeId || "").trim() === String(currentEmployeeId || "").trim() && halfDutyByDate[String(row.date || "").slice(0, 10)] && (
-                <Box sx={{ mt: 0.5 }}>
-                  {halfDutyByDate[String(row.date || "").slice(0, 10)].halfDutyDeclared ? (
-                    <Chip size="small" label="Half-Duty Declared ✓" color="success" sx={{ height: 20, fontSize: 10, fontWeight: 850 }} />
-                  ) : (
-                    <Button
-                      size="small"
-                      variant="outlined"
-                      onClick={() => setHalfDutyModalItem(halfDutyByDate[String(row.date || "").slice(0, 10)])}
-                      sx={{ py: 0.1, px: 0.9, fontSize: 10.5, fontWeight: 900, textTransform: "none", color: "#9A6700", borderColor: "#F59E0B", background: "#FFFBEB" }}
-                    >
-                      Declare Half-Duty (C-OFF)
-                    </Button>
-                  )}
-                </Box>
-              )}
+            <TableCell>
+
+              {row.detail || "—"}
+
+              {row.groupName && <Typography sx={{ display: "block" }} variant="caption" >{row.groupName}</Typography>}
+
+              {row.kind === "Replacement duty" && String(row.employeeId || "").trim() === String(currentEmployeeId || "").trim() && halfDutyByDate[String(row.date || "").slice(0, 10)] && (
+
+                <Box sx={{ mt: 0.5 }}>
+
+                  {halfDutyByDate[String(row.date || "").slice(0, 10)].halfDutyDeclared ? (
+
+                    <Chip size="small" label="Half-Duty Declared ✓" color="success" sx={{ height: 20, fontSize: 10, fontWeight: 850 }} />
+
+                  ) : (
+
+                    <Button
+
+                      size="small"
+
+                      variant="outlined"
+
+                      onClick={() => setHalfDutyModalItem(halfDutyByDate[String(row.date || "").slice(0, 10)])}
+
+                      sx={{ py: 0.1, px: 0.9, fontSize: 10.5, fontWeight: 900, textTransform: "none", color: "#9A6700", borderColor: "#F59E0B", background: "#FFFBEB" }}
+
+                    >
+
+                      Declare Half-Duty (C-OFF)
+
+                    </Button>
+
+                  )}
+
+                </Box>
+
+              )}
+
             </TableCell>
           </TableRow>)}
         </TableBody></Table>
@@ -757,11 +826,18 @@ export default function CrewActivityReport() {
       </DialogContent>
     </Dialog>
     </>}
-    <HalfDutyDeclarationModal
-      open={Boolean(halfDutyModalItem)}
-      onClose={() => setHalfDutyModalItem(null)}
-      item={halfDutyModalItem}
-      onDeclared={async () => { loadHalfDutyEligible(); await load(); }}
-    />
-  </AppShell>;
+    <HalfDutyDeclarationModal
+
+      open={Boolean(halfDutyModalItem)}
+
+      onClose={() => setHalfDutyModalItem(null)}
+
+      item={halfDutyModalItem}
+
+      onDeclared={async () => { loadHalfDutyEligible(); await load(); }}
+
+    />
+
+  </AppShell>;
+
 }

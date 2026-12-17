@@ -185,6 +185,59 @@ export default function PSPReportChecking() {
   const [summaryModal, setSummaryModal] = useState(null);
   const [sevenDayChartModal, setSevenDayChartModal] = useState(null);
   const [blockwiseShortageModal, setBlockwiseShortageModal] = useState(null);
+  const DEMAND_SHORTAGE_STATES = ["BIHAR", "DVC", "JHARKHAND", "ODISHA", "Railways_ER ISTS", "SIKKIM", "WEST BENGAL"];
+
+  const loadDemandShortageRangePlot = async (targetState, startDt, endDt) => {
+    setBlockwiseShortageModal((prev) => ({
+      ...(prev || {}),
+      mode: "range",
+      state: targetState,
+      startDate: startDt,
+      endDate: endDt,
+      loading: true,
+      error: "",
+    }));
+    try {
+      const res = await API.getPspDemandShortageRange(targetState, startDt, endDt);
+      if (!res?.success) {
+        setBlockwiseShortageModal((prev) => ({
+          ...(prev || {}),
+          loading: false,
+          error: res?.message || "Failed to load 15-min Demand & Shortage data.",
+          series: [],
+        }));
+        return;
+      }
+      setBlockwiseShortageModal((prev) => ({
+        ...(prev || {}),
+        mode: "range",
+        state: res.state || targetState,
+        startDate: res.start_date || startDt,
+        endDate: res.end_date || endDt,
+        loading: false,
+        error: "",
+        daysFound: res.days_found,
+        daysMissing: res.days_missing,
+        peakDemandMw: res.peak_demand_mw,
+        peakMw: res.peak_shortage_mw,
+        nonzeroBlocks: res.nonzero_shortage_blocks,
+        series: res.data || [],
+      }));
+    } catch (err) {
+      setBlockwiseShortageModal((prev) => ({
+        ...(prev || {}),
+        loading: false,
+        error: err?.response?.data?.message || err.message || "Failed to load 15-min Demand & Shortage data.",
+        series: [],
+      }));
+    }
+  };
+
+  const openDemandShortageRangeModal = (defaultState = "BIHAR") => {
+    const endDt = data?.date || dateStr || todayIso();
+    const startDt = addDays(endDt, -6);
+    loadDemandShortageRangePlot(defaultState, startDt, endDt);
+  };
   const [excelCompareOpen, setExcelCompareOpen] = useState(false);
   const [excelCompareLoading, setExcelCompareLoading] = useState(false);
   const [excelCompareError, setExcelCompareError] = useState("");
@@ -703,6 +756,16 @@ export default function PSPReportChecking() {
                 <TrendingUp size={13} />
                 <span>Shortage Trend</span>
               </button>
+              <button
+                type="button"
+                className="btn btn-sm theme-btn-outline d-flex align-items-center gap-1"
+                onClick={() => openDemandShortageRangeModal("BIHAR")}
+                title="Plot 15-min Demand & Shortage from Excel for any state and date range"
+                style={{ fontSize: "0.72rem", padding: "5px 10px" }}
+              >
+                <Activity size={13} />
+                <span>15-Min Demand &amp; Shortage Plot</span>
+              </button>
               {tables.map((item) => (
                 <button
                   key={item.key}
@@ -957,13 +1020,18 @@ export default function PSPReportChecking() {
                       const openModal = () => {
                         if (!hasSeries) return;
                         setBlockwiseShortageModal({
+                          mode: "single",
                           state: row.state,
+                          startDate: data?.date || dateStr,
+                          endDate: data?.date || dateStr,
                           excelMu: row.excel_mu,
                           pspShortage: row.psp_shortage,
                           diffMu: row.diff_mu,
                           matched,
                           peakMw: row.peak_block_shortage_mw,
                           series: row.blockwise_series,
+                          loading: false,
+                          error: "",
                         });
                       };
                       return (
@@ -1988,55 +2056,137 @@ export default function PSPReportChecking() {
                   <div>
                     <h5 className="modal-title fw-bold text-dark d-flex align-items-center gap-2">
                       <TrendingUp size={18} style={{ color: "#DC2626" }} />
-                      <span>{blockwiseShortageModal.state} - 15-Min Blockwise Shortage &amp; Demand ({formatDate(data?.date || dateStr)})</span>
+                      <span>
+                        {blockwiseShortageModal.state} - 15-Min Blockwise Shortage &amp; Demand (
+                        {blockwiseShortageModal.mode === "range"
+                          ? `${formatDate(blockwiseShortageModal.startDate)} to ${formatDate(blockwiseShortageModal.endDate)}`
+                          : formatDate(data?.date || dateStr)}
+                        )
+                      </span>
                     </h5>
-                    <p className="small text-muted mb-0">
-                      Excel Energy Shortage: <strong>{formatValue(blockwiseShortageModal.excelMu, "MU")}</strong> |{" "}
-                      PSP Shortage: <strong>{formatValue(blockwiseShortageModal.pspShortage, "MU")}</strong> |{" "}
-                      Peak 15-Min Shortage: <strong>{formatValue(blockwiseShortageModal.peakMw, "MW")}</strong> |{" "}
-                      Status: <strong className={blockwiseShortageModal.matched ? "text-success" : "text-danger"}>{blockwiseShortageModal.matched ? "Matched" : "Mismatch"}</strong>
-                    </p>
+                    {blockwiseShortageModal.mode === "range" ? (
+                      <p className="small text-muted mb-0">
+                        Days Loaded: <strong>{blockwiseShortageModal.daysFound ?? 0}</strong>
+                        {blockwiseShortageModal.daysMissing ? ` (${blockwiseShortageModal.daysMissing} missing)` : ""} |{" "}
+                        Peak Demand: <strong>{formatValue(blockwiseShortageModal.peakDemandMw, "MW")}</strong> |{" "}
+                        Peak 15-Min Shortage: <strong>{formatValue(blockwiseShortageModal.peakMw, "MW")}</strong> |{" "}
+                        Non-Zero Shortage Blocks: <strong>{blockwiseShortageModal.nonzeroBlocks ?? 0}</strong>
+                      </p>
+                    ) : (
+                      <p className="small text-muted mb-0">
+                        Excel Energy Shortage: <strong>{formatValue(blockwiseShortageModal.excelMu, "MU")}</strong> |{" "}
+                        PSP Shortage: <strong>{formatValue(blockwiseShortageModal.pspShortage, "MU")}</strong> |{" "}
+                        Peak 15-Min Shortage: <strong>{formatValue(blockwiseShortageModal.peakMw, "MW")}</strong> |{" "}
+                        Status: <strong className={blockwiseShortageModal.matched ? "text-success" : "text-danger"}>{blockwiseShortageModal.matched ? "Matched" : "Mismatch"}</strong>
+                      </p>
+                    )}
                   </div>
                   <button type="button" className="btn btn-sm theme-btn-outline" onClick={() => setBlockwiseShortageModal(null)}>
                     Close
                   </button>
                 </div>
                 <div className="modal-body pt-2">
-                  <div style={{ width: "100%", height: "360px" }}>
-                    <ResponsiveContainer width="100%" height="100%">
-                      <LineChart data={blockwiseShortageModal.series} margin={{ top: 14, right: 24, left: 4, bottom: 8 }}>
-                        <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
-                        <XAxis dataKey="time" tick={{ fontSize: 10 }} interval={7} />
-                        <YAxis yAxisId="left" tick={{ fontSize: 11 }} />
-                        <YAxis yAxisId="right" orientation="right" tick={{ fontSize: 11 }} />
-                        <Tooltip
-                          formatter={(value, name) => [formatValue(value, "MW"), name]}
-                          labelFormatter={(label) => `Block Time: ${label}`}
-                        />
-                        <Legend />
-                        <Line
-                          yAxisId="left"
-                          type="monotone"
-                          dataKey="shortage_mw"
-                          name="Shortage (MW)"
-                          stroke="#DC2626"
-                          strokeWidth={2.3}
-                          dot={false}
-                          activeDot={{ r: 5 }}
-                        />
-                        <Line
-                          yAxisId="right"
-                          type="monotone"
-                          dataKey="demand_mw"
-                          name="Demand (MW)"
-                          stroke="#0284C7"
-                          strokeWidth={2}
-                          dot={false}
-                          activeDot={{ r: 5 }}
-                        />
-                      </LineChart>
-                    </ResponsiveContainer>
+                  <div className="d-flex align-items-end gap-2 flex-wrap mb-3">
+                    <div style={{ minWidth: "180px" }}>
+                      <label className="form-label small fw-bold text-secondary mb-1">State / Constituent</label>
+                      <select
+                        className="form-select form-select-sm theme-input"
+                        value={blockwiseShortageModal.state || "BIHAR"}
+                        onChange={(e) => {
+                          const nextState = e.target.value;
+                          setBlockwiseShortageModal((prev) => ({ ...prev, state: nextState }));
+                        }}
+                      >
+                        {DEMAND_SHORTAGE_STATES.map((st) => (
+                          <option key={st} value={st}>{st}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div style={{ minWidth: "240px" }}>
+                      <label className="form-label small fw-bold text-secondary mb-1">Date Range (Max 31 Days)</label>
+                      <CalendarInput
+                        mode="range"
+                        className="form-control form-control-sm theme-input"
+                        value={blockwiseShortageModal.startDate || data?.date || dateStr}
+                        endValue={blockwiseShortageModal.endDate || data?.date || dateStr}
+                        onRangeChange={(s, e) => {
+                          setBlockwiseShortageModal((prev) => ({
+                            ...prev,
+                            startDate: s,
+                            endDate: e || s,
+                          }));
+                        }}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm theme-btn-primary d-inline-flex align-items-center gap-1"
+                      disabled={blockwiseShortageModal.loading}
+                      onClick={() => loadDemandShortageRangePlot(
+                        blockwiseShortageModal.state || "BIHAR",
+                        blockwiseShortageModal.startDate || data?.date || dateStr,
+                        blockwiseShortageModal.endDate || blockwiseShortageModal.startDate || data?.date || dateStr
+                      )}
+                    >
+                      <RefreshCw size={13} className={blockwiseShortageModal.loading ? "animate-spin-custom" : ""} />
+                      <span>Load Range Plot</span>
+                    </button>
                   </div>
+
+                  {blockwiseShortageModal.loading ? (
+                    <div className="d-flex align-items-center justify-content-center" style={{ height: "360px" }}>
+                      <div className="spinner-border text-success spinner-border-sm me-2" role="status"></div>
+                      <span className="small fw-bold text-secondary">Loading 15-min Demand &amp; Shortage Excel files...</span>
+                    </div>
+                  ) : blockwiseShortageModal.error ? (
+                    <div className="alert alert-warning mb-0">{blockwiseShortageModal.error}</div>
+                  ) : !(blockwiseShortageModal.series || []).length ? (
+                    <div className="d-flex align-items-center justify-content-center text-muted fw-semibold" style={{ height: "360px" }}>
+                      No 15-min Demand &amp; Shortage Excel data found for selected state and date range.
+                    </div>
+                  ) : (
+                    <div style={{ width: "100%", height: "360px" }}>
+                      <ResponsiveContainer width="100%" height="100%">
+                        <LineChart data={blockwiseShortageModal.series} margin={{ top: 14, right: 24, left: 4, bottom: 8 }}>
+                          <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
+                          <XAxis
+                            dataKey={blockwiseShortageModal.mode === "range" ? "timestamp" : "time"}
+                            tick={{ fontSize: 10 }}
+                            interval={blockwiseShortageModal.mode === "range" ? Math.max(7, Math.floor((blockwiseShortageModal.series || []).length / 12)) : 7}
+                          />
+                          <YAxis yAxisId="left" tick={{ fontSize: 11 }} />
+                          <YAxis yAxisId="right" orientation="right" tick={{ fontSize: 11 }} />
+                          <Tooltip
+                            formatter={(value, name) => [formatValue(value, "MW"), name]}
+                            labelFormatter={(label) => (blockwiseShortageModal.mode === "range" ? `Date & Block: ${label}` : `Block Time: ${label}`)}
+                          />
+                          <Legend />
+                          <Line
+                            yAxisId="left"
+                            type="monotone"
+                            dataKey="shortage_mw"
+                            name="Shortage (MW)"
+                            stroke="#DC2626"
+                            strokeWidth={2.3}
+                            dot={false}
+                            activeDot={{ r: 5 }}
+                            connectNulls
+                          />
+                          <Line
+                            yAxisId="right"
+                            type="monotone"
+                            dataKey="demand_mw"
+                            name="Demand (MW)"
+                            stroke="#0284C7"
+                            strokeWidth={2}
+                            dot={false}
+                            activeDot={{ r: 5 }}
+                            connectNulls
+                          />
+                        </LineChart>
+                      </ResponsiveContainer>
+                    </div>
+                  )}
                 </div>
               </div>
             </div>

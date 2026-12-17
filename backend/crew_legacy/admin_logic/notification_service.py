@@ -2,10 +2,12 @@ import os
 from pathlib import Path
 import logging
 from datetime import datetime
+import threading
 
 import urllib.parse
 import time
 import requests
+from requests.adapters import HTTPAdapter
 
 from crew_legacy.database.database_mongo import (
     duty_notification_collection,
@@ -14,6 +16,48 @@ from crew_legacy.database.database_mongo import (
 
 TRUTHY = {"1", "true", "yes", "on"}
 logger = logging.getLogger(__name__)
+
+_graph_session = requests.Session()
+_graph_session.mount("https://", HTTPAdapter(pool_connections=10, pool_maxsize=10))
+_graph_token_lock = threading.Lock()
+_graph_token_cache = {"key": None, "token": None, "expires_at": 0.0}
+
+
+def _get_graph_access_token(tenant_id: str, client_id: str, client_secret: str, force_refresh: bool = False):
+    cache_key = (tenant_id, client_id)
+    now = time.time()
+    with _graph_token_lock:
+        if (
+            not force_refresh
+            and _graph_token_cache["key"] == cache_key
+            and _graph_token_cache["token"]
+            and now < _graph_token_cache["expires_at"]
+        ):
+            return _graph_token_cache["token"], None
+
+        token_response = _graph_session.post(
+            f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token",
+            data={
+                "grant_type": "client_credentials",
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "scope": "https://graph.microsoft.com/.default",
+            },
+            timeout=20,
+        )
+        token_payload = token_response.json() if token_response.content else {}
+        if token_response.status_code != 200:
+            aad_codes = token_payload.get("error_codes") or []
+            safe_code = aad_codes[0] if aad_codes else token_payload.get("error") or "unknown"
+            return None, f"Microsoft Graph authentication failed (HTTP {token_response.status_code}, {safe_code})"
+        access_token = token_payload.get("access_token")
+        if not access_token:
+            raise RuntimeError("Microsoft Graph did not return an access token")
+        expires_in = int(token_payload.get("expires_in") or 3600)
+        _graph_token_cache["key"] = cache_key
+        _graph_token_cache["token"] = access_token
+        _graph_token_cache["expires_at"] = now + max(60, expires_in - 120)
+        return access_token, None
 REPLACEMENT_MAIL_SETTINGS_ID = "replacement_duty_mail"
 MAIL_TEMPLATE_SETTINGS_ID = "workflow_mail_templates"
 LEGACY_REPLACEMENT_SUBJECT = "Replacement Duty Request - {shift_name} - {date}"
@@ -394,28 +438,13 @@ def send_email(to_list, subject, body, *, html=False, sender=None, enabled=None,
         return {"status": "failed", "recipientCount": len(recipients), "error": "Sender mailbox is not configured"}
 
     try:
-        token_response = requests.post(
-            f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token",
-            data={
-                "grant_type": "client_credentials",
-                "client_id": client_id,
-                "client_secret": client_secret,
-                "scope": "https://graph.microsoft.com/.default",
-            },
-            timeout=20,
-        )
-        token_payload = token_response.json() if token_response.content else {}
-        if token_response.status_code != 200:
-            aad_codes = token_payload.get("error_codes") or []
-            safe_code = aad_codes[0] if aad_codes else token_payload.get("error") or "unknown"
+        access_token, token_err = _get_graph_access_token(tenant_id, client_id, client_secret)
+        if token_err:
             return {
                 "status": "failed",
                 "recipientCount": len(recipients),
-                "error": f"Microsoft Graph authentication failed (HTTP {token_response.status_code}, {safe_code})",
+                "error": token_err,
             }
-        access_token = token_payload.get("access_token")
-        if not access_token:
-            raise RuntimeError("Microsoft Graph did not return an access token")
 
         graph_attachments = []
         for attachment in attachments or []:
@@ -428,9 +457,27 @@ def send_email(to_list, subject, body, *, html=False, sender=None, enabled=None,
                 "contentType": str(attachment.get("contentType") or "application/octet-stream"),
                 "contentBytes": content,
             })
+        _SYSTEM_MAIL_NOTE = "This is system generated mail. In case of any reply, please mail to Chandan Mallick & Bilash Achari"
+        body_text = str(body or "")
+        if "This is system generated mail." not in body_text:
+            if html:
+                note_html = (
+                    '<hr style="border:none;border-top:1px solid #cbd5e1;margin:16px 0 8px 0;"/>'
+                    '<p style="font-size:12px;color:#475569;margin:0;">'
+                    '<em>This is system generated mail. In case of any reply, please mail to Chandan Mallick &amp; Bilash Achari</em>'
+                    '</p>'
+                )
+                if "</body>" in body_text.lower():
+                    idx = body_text.lower().rfind("</body>")
+                    body_text = body_text[:idx] + note_html + body_text[idx:]
+                else:
+                    body_text = body_text + note_html
+            else:
+                body_text = f"{body_text}\n\n---\n{_SYSTEM_MAIL_NOTE}"
+
         message = {
             "subject": str(subject or "Duty notification"),
-            "body": {"contentType": "HTML" if html else "Text", "content": str(body or "")},
+            "body": {"contentType": "HTML" if html else "Text", "content": body_text},
             "toRecipients": [
                 {"emailAddress": {"address": email}}
                 for email in recipients
@@ -455,12 +502,19 @@ def send_email(to_list, subject, body, *, html=False, sender=None, enabled=None,
         message_response = None
         for attempt in range(2):
             try:
-                message_response = requests.post(
+                message_response = _graph_session.post(
                     endpoint,
                     headers=req_headers,
                     json=payload,
                     timeout=60,
                 )
+                if message_response.status_code == 401 and attempt == 0:
+                    fresh_token, fresh_err = _get_graph_access_token(
+                        tenant_id, client_id, client_secret, force_refresh=True
+                    )
+                    if fresh_token and not fresh_err:
+                        req_headers["Authorization"] = f"Bearer {fresh_token}"
+                        continue
                 break
             except requests.exceptions.Timeout:
                 if attempt == 0:
@@ -475,7 +529,7 @@ def send_email(to_list, subject, body, *, html=False, sender=None, enabled=None,
             if message_response.status_code in {400, 403}:
                 try:
                     payload["saveToSentItems"] = False
-                    retry_resp = requests.post(
+                    retry_resp = _graph_session.post(
                         endpoint,
                         headers=req_headers,
                         json=payload,
@@ -798,3 +852,19 @@ def notify_all(
     except Exception:
         logger.exception("Teams notification failed for %s", type)
     return mail_result
+
+
+def _prewarm_graph_token() -> None:
+    try:
+        if not graph_credentials_configured():
+            return
+        tid = _runtime_env_value("CREW_GRAPH_TENANT_ID")
+        cid = _runtime_env_value("CREW_GRAPH_CLIENT_ID")
+        sec = _runtime_env_value("CREW_GRAPH_CLIENT_SECRET")
+        if tid and cid and sec:
+            _get_graph_access_token(tid, cid, sec)
+    except Exception:
+        pass
+
+
+threading.Thread(target=_prewarm_graph_token, daemon=True, name="graph-token-prewarm").start()

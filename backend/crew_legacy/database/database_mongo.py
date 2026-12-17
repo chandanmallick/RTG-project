@@ -71,3 +71,33 @@ employee_duty_collection = operational_collection("employee_duty_collection")
 replacement_roster_config_collection = operational_collection("replacement_roster_config")
 replacement_rejection_audit_collection = operational_collection("replacement_rejection_audit")
 crew_thread_file_store = GridFS(operational_db, collection="crew_thread_files")
+sequential_pool_exclusions_collection = operational_collection("sequential_pool_exclusions")
+
+
+def ensure_crew_indexes() -> None:
+    """Create non-blocking performance indexes for hot COMPASS / Crew collections."""
+    index_specs = [
+        (employee_collection, [("userId", 1)]),
+        (employee_collection, [("employeeId", 1)]),
+        (employee_daily_collection, [("date", 1), ("employeeId", 1)]),
+        (employee_daily_collection, [("employeeId", 1), ("date", 1)]),
+        (employee_daily_collection, [("date", 1), ("groupName", 1)]),
+        (employee_daily_collection, [("date", 1), ("replacementDuty", 1)]),
+        (leave_request_collection, [("finalStatus", 1), ("date", -1)]),
+        (leave_request_collection, [("employeeId", 1), ("date", -1)]),
+        (leave_request_collection, [("leaveGroupId", 1)]),
+        (leave_request_collection, [("date", -1), ("createdOn", -1)]),
+        (duty_notification_collection, [("employeeId", 1), ("status", 1), ("date", 1)]),
+        (duty_notification_collection, [("controllerIds", 1), ("status", 1), ("date", 1)]),
+        (duty_switch_collection, [("date", 1), ("employeeId", 1)]),
+        (page_access_collection, [("userId", 1)]),
+        (login_history_collection, [("userId", 1), ("loginAt", -1)]),
+    ]
+    for col, keys in index_specs:
+        try:
+            col.create_index(keys, background=True)
+        except Exception:
+            pass
+
+
+ensure_crew_indexes()

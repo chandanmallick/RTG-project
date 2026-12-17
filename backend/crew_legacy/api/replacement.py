@@ -1,4 +1,6 @@
-from fastapi import APIRouter, HTTPException, Depends, Query
+from fastapi import APIRouter, HTTPException, Depends, File, Form, Query, UploadFile
+from pathlib import Path
+import os
 from bson import ObjectId
 from crew_legacy.admin_logic.auth_utils import check_replacement_access, get_authenticated_user, get_current_user
 from datetime import datetime, timedelta, timezone
@@ -4719,6 +4721,105 @@ def assign_replacement(leave_id: str, payload: dict, user=Depends(get_authentica
     return {"message": "Replacement processed successfully"}
 
 
+@router.post("/assign/{leave_id}/delete-with-proof")
+async def delete_replacement_assignment_with_proof(
+    leave_id: str,
+    date: str = Form(""),
+    employeeId: str = Form(""),
+    shift: str = Form(""),
+    reason: str = Form(""),
+    onBehalfOfEmployeeId: str = Form(""),
+    file: UploadFile = File(None),
+    user=Depends(get_authenticated_user),
+):
+    from crew_legacy.api.special_events import (
+        _DUTY_DENIAL_UPLOAD_DIR,
+        _ALLOWED_PROOF_EXTS,
+        _MAX_PROOF_BYTES,
+    )
+
+    proof_meta = None
+    if file and file.filename:
+        orig_name = Path(file.filename).name
+        ext = os.path.splitext(orig_name)[1].lower()
+        if ext not in _ALLOWED_PROOF_EXTS:
+            raise HTTPException(400, "Only Image (.png, .jpg, .jpeg, .webp) or PDF (.pdf) files are allowed.")
+        content = await file.read()
+        if len(content) > _MAX_PROOF_BYTES:
+            raise HTTPException(400, "Uploaded file exceeds 10 MB limit.")
+        _DUTY_DENIAL_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        safe_stem = re.sub(r"[^A-Za-z0-9._ -]+", "_", Path(orig_name).stem).strip(" .") or "mail_snapshot"
+        stored_name = f"{uuid.uuid4().hex}_{safe_stem}{ext}"
+        dest = (_DUTY_DENIAL_UPLOAD_DIR / stored_name).resolve()
+        if dest.parent != _DUTY_DENIAL_UPLOAD_DIR:
+            raise HTTPException(400, "Invalid filename.")
+        dest.write_bytes(content)
+        proof_meta = {
+            "name": orig_name,
+            "storedName": stored_name,
+            "contentType": file.content_type or ("application/pdf" if ext == ".pdf" else "image/png"),
+            "extension": ext,
+            "size": len(content),
+            "isImage": ext in {".png", ".jpg", ".jpeg", ".webp"},
+        }
+
+    actor_id = str(user.get("employeeId") or user.get("userId") or "ADMIN").strip()
+    actor_role = "Administrator" if str(user.get("role") or "").lower() == "admin" else "Replacement authority"
+    reason_clean = str(reason or "").strip()
+    effective_reason = reason_clean or f"Replacement assignment denied / deleted by {actor_role} ({actor_id})"
+
+    res = delete_replacement_assignment(
+        leave_id=leave_id,
+        payload={"reason": effective_reason},
+        date=str(date or "").strip() or None,
+        employeeId=str(employeeId or "").strip() or None,
+        user=user,
+    )
+
+    emp_id = str(employeeId or "").strip()
+    d_date = str(date or "").strip()
+    if emp_id and d_date:
+        emp_doc = employee_collection.find_one({"$or": [{"userId": emp_id}, {"employeeId": emp_id}]}) or {}
+        ob_id = str(onBehalfOfEmployeeId or "").strip()
+        ob_meta = None
+        if ob_id:
+            ob_doc = employee_collection.find_one({"$or": [{"userId": ob_id}, {"employeeId": ob_id}]}) or {}
+            ob_meta = {
+                "employeeId": ob_id,
+                "name": ob_doc.get("name") or ob_id,
+                "department": ob_doc.get("department") or "-",
+                "role": "Reporting/HOD Officer",
+            }
+        denial_set = {
+            "employeeId": emp_id,
+            "employeeName": emp_doc.get("name") or emp_id,
+            "date": d_date,
+            "shift": str(shift or "").strip() or "Shift",
+            "reason": effective_reason,
+            "deniedBy": ob_id if ob_id else actor_id,
+            "deniedByName": ob_meta["name"] if ob_meta else (user.get("name") or actor_id),
+            "deniedByRole": "Reporting/HOD Officer" if ob_meta else actor_role,
+            "actedByAdmin": actor_id if actor_role == "Administrator" else None,
+            "onBehalfOf": ob_meta,
+            "isAdminRoutineDelete": bool(actor_role == "Administrator" and not ob_id),
+            "createdAt": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
+            "isInPeriod": True,
+            "status": "Denied by Admin" if actor_role == "Administrator" else "Canceled / Excluded",
+            "proofAttached": bool(proof_meta),
+        }
+        if proof_meta:
+            denial_set["proofFile"] = proof_meta
+        duty_denial_collection.update_one(
+            {"employeeId": emp_id, "date": d_date},
+            {"$set": denial_set},
+            upsert=True,
+        )
+
+    if isinstance(res, dict):
+        res["proofAttached"] = bool(proof_meta)
+    return res
+
+
 @router.delete("/assign/{leave_id}")
 def delete_replacement_assignment(
     leave_id: str,
@@ -6095,6 +6196,16 @@ def deny_duty(id: str, payload: dict, user=Depends(get_current_user)):
         },
     )
 
+    ob_id = str(payload.get("onBehalfOfEmployeeId") or "").strip()
+    ob_meta = None
+    if ob_id:
+        ob_doc = employee_collection.find_one({"$or": [{"userId": ob_id}, {"employeeId": ob_id}]}) or {}
+        ob_meta = {
+            "employeeId": ob_id,
+            "name": ob_doc.get("name") or ob_id,
+            "department": ob_doc.get("department") or "-",
+            "role": "Reporting/HOD Officer",
+        }
     duty_denial_collection.insert_one({
         "employeeId": notif.get("employeeId"),
         "employeeName": notif.get("employeeName"),
@@ -6102,8 +6213,12 @@ def deny_duty(id: str, payload: dict, user=Depends(get_current_user)):
         "assignedDuty": notif.get("assignedDuty"),
         "leaveId": notif.get("leaveId"),
         "notificationId": str(notif["_id"]),
-        "deniedBy": user_id,
-        "deniedByRole": actor_role,
+        "deniedBy": ob_id if ob_id else user_id,
+        "deniedByName": ob_meta["name"] if ob_meta else (user.get("name") or user_id),
+        "deniedByRole": "Reporting/HOD Officer" if ob_meta else actor_role,
+        "actedByAdmin": user_id if user_is_admin else None,
+        "onBehalfOf": ob_meta,
+        "isAdminRoutineDelete": False,
         "reason": reason,
         "createdAt": now,
     })
@@ -6316,10 +6431,29 @@ def deny_duty(id: str, payload: dict, user=Depends(get_current_user)):
         except Exception as alloc_err:
             logger.warning("Auto sequential allocation after denial failed: %s", alloc_err)
 
+    rej_alert_info = {}
+    try:
+        from crew_legacy.services.replacement_roster_service import get_candidate_cycle_rejections
+        r_chk = get_candidate_cycle_rejections(rep_eid)
+        if int(r_chk.get("count") or 0) >= 3:
+            emp_disp = notif.get("employeeName") or rep_eid
+            rej_alert_info = {
+                "threeRejectionAlert": True,
+                "cycleRejectionCount": int(r_chk.get("count") or 0),
+                "cycleRejections": r_chk.get("items") or [],
+                "alertMessage": (
+                    f"Alert: {emp_disp} ({rep_eid}) has reached {r_chk.get('count')} rejections "
+                    f"in the current cycle and is deferred for 4 iterations."
+                ),
+            }
+    except Exception:
+        pass
+
     return {
         "message": "Denied",
         "autoAllocated": bool(auto_allocated_res),
-        "allocatedEmployee": (auto_allocated_res or {}).get("allocatedEmployee")
+        "allocatedEmployee": (auto_allocated_res or {}).get("allocatedEmployee"),
+        **rej_alert_info,
     }
 
 
@@ -7715,3 +7849,228 @@ def submit_half_duty_declaration(payload: dict, user=Depends(get_authenticated_u
         "compOffGranted": bool(comp_off_id),
         "compOffId": comp_off_id,
     }
+
+
+# -------------------------------------------------------------
+# Admin Sequential Pool Period Exclusions (with Mail / PDF / Image Proof)
+# -------------------------------------------------------------
+_POOL_EXCLUSION_UPLOAD_DIR = (Path(__file__).resolve().parent.parent.parent / "uploads" / "sequential_exclusion_proofs").resolve()
+_ALLOWED_EXCLUSION_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".pdf", ".eml", ".msg"}
+_MAX_EXCLUSION_BYTES = 10 * 1024 * 1024
+
+
+def _is_pool_admin(user: dict) -> bool:
+    role_lower = str((user or {}).get("role") or "").strip().lower()
+    emp_id = str((user or {}).get("employeeId") or (user or {}).get("userId") or "").strip()
+    return bool((user or {}).get("isAdmin") or role_lower == "admin" or emp_id == "50041")
+
+
+@router.get("/pool-exclusions")
+@router.get("/replacement/pool-exclusions")
+def list_sequential_pool_exclusions(user=Depends(get_authenticated_user)):
+    if not _is_pool_admin(user):
+        raise HTTPException(403, "Only administrators can manage sequential pool exclusions.")
+
+    from crew_legacy.database.database_mongo import sequential_pool_exclusions_collection
+    from crew_legacy.services.replacement_roster_service import get_replacement_roster_config
+
+    cfg = get_replacement_roster_config()
+    pool_members = []
+    seen_ids = set()
+    for pool_label, pool_list in [("SIC Pool", cfg.get("sicPool") or []), ("Shift Engineer Pool", cfg.get("shiftEngineerPool") or [])]:
+        for m in pool_list:
+            eid = str(m.get("employeeId") or "").strip()
+            if not eid or eid in seen_ids:
+                continue
+            seen_ids.add(eid)
+            pool_members.append({
+                "employeeId": eid,
+                "name": m.get("name") or eid,
+                "department": m.get("department") or "-",
+                "designation": m.get("designation") or "-",
+                "pool": pool_label,
+            })
+
+    # Include any active employees not yet in pool_members so admin can exclude anyone
+    for emp in employee_collection.find({"$or": [{"isActive": {"$exists": False}}, {"isActive": True}]}, {"_id": 0, "userId": 1, "name": 1, "department": 1, "designation": 1}):
+        eid = str(emp.get("userId") or "").strip()
+        if not eid or eid in seen_ids:
+            continue
+        seen_ids.add(eid)
+        pool_members.append({
+            "employeeId": eid,
+            "name": emp.get("name") or eid,
+            "department": emp.get("department") or "-",
+            "designation": emp.get("designation") or "-",
+            "pool": "General / Staff",
+        })
+    pool_members.sort(key=lambda x: (0 if x["pool"] != "General / Staff" else 1, x["name"]))
+
+    rows = []
+    for doc in sequential_pool_exclusions_collection.find({}).sort([("active", -1), ("startDate", -1), ("createdAt", -1)]):
+        proof = doc.get("proofFile")
+        rows.append({
+            "id": str(doc["_id"]),
+            "employeeId": doc.get("employeeId"),
+            "employeeName": doc.get("employeeName"),
+            "department": doc.get("department"),
+            "designation": doc.get("designation"),
+            "startDate": doc.get("startDate"),
+            "endDate": doc.get("endDate"),
+            "reason": doc.get("reason"),
+            "active": bool(doc.get("active", True)),
+            "createdBy": doc.get("createdBy"),
+            "createdByName": doc.get("createdByName"),
+            "createdAt": doc.get("createdAt").strftime("%Y-%m-%d %H:%M:%S") if isinstance(doc.get("createdAt"), datetime) else str(doc.get("createdAt") or ""),
+            "revokedBy": doc.get("revokedBy"),
+            "proofFile": {
+                "name": proof.get("name"),
+                "contentType": proof.get("contentType"),
+                "size": proof.get("size"),
+                "isImage": bool(proof.get("isImage")),
+                "downloadUrl": f"/api/crew/replacement/pool-exclusions/proof/{doc['_id']}",
+            } if proof else None,
+        })
+
+    return {"exclusions": rows, "employees": pool_members}
+
+
+@router.post("/pool-exclusions")
+@router.post("/replacement/pool-exclusions")
+async def create_sequential_pool_exclusion(
+    employeeIds: str = Form(...),
+    startDate: str = Form(...),
+    endDate: str = Form(...),
+    reason: str = Form(""),
+    file: UploadFile = File(None),
+    user=Depends(get_authenticated_user),
+):
+    if not _is_pool_admin(user):
+        raise HTTPException(403, "Only administrators can create sequential pool exclusions.")
+
+    from crew_legacy.database.database_mongo import sequential_pool_exclusions_collection
+    from crew_legacy.services.replacement_roster_service import recalculate_sequential_pointers
+
+    s_date = str(startDate or "").strip()[:10]
+    e_date = str(endDate or "").strip()[:10]
+    if not s_date or not e_date or e_date < s_date:
+        raise HTTPException(400, "Valid From and To dates are required (End Date >= Start Date).")
+
+    id_list = [x.strip() for x in str(employeeIds or "").split(",") if x.strip()]
+    if not id_list:
+        raise HTTPException(400, "Select at least one employee to exclude.")
+
+    reason_clean = str(reason or "").strip() or "Excluded by Admin based on departmental mail"
+
+    proof_meta = None
+    if file and file.filename:
+        orig_name = Path(file.filename).name
+        ext = os.path.splitext(orig_name)[1].lower()
+        if ext not in _ALLOWED_EXCLUSION_EXTS:
+            raise HTTPException(400, "Only Image (.png, .jpg, .jpeg, .webp), PDF (.pdf), or Mail (.eml, .msg) files are allowed.")
+        content = await file.read()
+        if len(content) > _MAX_EXCLUSION_BYTES:
+            raise HTTPException(400, "Uploaded file exceeds 10 MB limit.")
+        _POOL_EXCLUSION_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        safe_stem = re.sub(r"[^A-Za-z0-9._ -]+", "_", Path(orig_name).stem).strip(" .") or "dept_mail"
+        stored_name = f"{uuid.uuid4().hex}_{safe_stem}{ext}"
+        dest = (_POOL_EXCLUSION_UPLOAD_DIR / stored_name).resolve()
+        if dest.parent != _POOL_EXCLUSION_UPLOAD_DIR:
+            raise HTTPException(400, "Invalid filename.")
+        dest.write_bytes(content)
+        proof_meta = {
+            "name": orig_name,
+            "storedName": stored_name,
+            "contentType": file.content_type or ("application/pdf" if ext == ".pdf" else "application/octet-stream"),
+            "extension": ext,
+            "size": len(content),
+            "isImage": ext in {".png", ".jpg", ".jpeg", ".webp"},
+        }
+
+    actor_id = str(user.get("employeeId") or user.get("userId") or "ADMIN").strip()
+    actor_name = str(user.get("name") or actor_id).strip()
+    now_utc = datetime.utcnow()
+
+    created_ids = []
+    for eid in id_list:
+        emp_doc = employee_collection.find_one({"$or": [{"userId": eid}, {"employeeId": eid}]}) or {}
+        doc = {
+            "employeeId": eid,
+            "employeeName": emp_doc.get("name") or eid,
+            "department": emp_doc.get("department") or "-",
+            "designation": emp_doc.get("designation") or "-",
+            "startDate": s_date,
+            "endDate": e_date,
+            "reason": reason_clean,
+            "proofFile": proof_meta,
+            "active": True,
+            "createdBy": actor_id,
+            "createdByName": actor_name,
+            "createdAt": now_utc,
+        }
+        ins = sequential_pool_exclusions_collection.insert_one(doc)
+        created_ids.append(str(ins.inserted_id))
+
+    try:
+        recalculate_sequential_pointers()
+    except Exception:
+        pass
+
+    return {
+        "success": True,
+        "createdCount": len(created_ids),
+        "ids": created_ids,
+        "message": f"Excluded {len(created_ids)} employee(s) from sequential pool ({s_date} to {e_date}).",
+    }
+
+
+@router.delete("/pool-exclusions/{exclusion_id}")
+@router.delete("/replacement/pool-exclusions/{exclusion_id}")
+def revoke_sequential_pool_exclusion(exclusion_id: str, user=Depends(get_authenticated_user)):
+    if not _is_pool_admin(user):
+        raise HTTPException(403, "Only administrators can revoke sequential pool exclusions.")
+    if not ObjectId.is_valid(exclusion_id):
+        raise HTTPException(400, "Invalid exclusion ID")
+
+    from crew_legacy.database.database_mongo import sequential_pool_exclusions_collection
+    from crew_legacy.services.replacement_roster_service import recalculate_sequential_pointers
+
+    actor_id = str(user.get("employeeId") or user.get("userId") or "ADMIN").strip()
+    res = sequential_pool_exclusions_collection.update_one(
+        {"_id": ObjectId(exclusion_id)},
+        {"$set": {"active": False, "revokedBy": actor_id, "revokedAt": datetime.utcnow()}},
+    )
+    if res.matched_count == 0:
+        raise HTTPException(404, "Exclusion record not found")
+
+    try:
+        recalculate_sequential_pointers()
+    except Exception:
+        pass
+
+    return {"success": True, "message": "Sequential pool exclusion revoked."}
+
+
+@router.get("/pool-exclusions/proof/{exclusion_id}")
+@router.get("/replacement/pool-exclusions/proof/{exclusion_id}")
+def get_sequential_pool_exclusion_proof(exclusion_id: str, user=Depends(get_authenticated_user)):
+    from fastapi.responses import FileResponse
+    from crew_legacy.database.database_mongo import sequential_pool_exclusions_collection
+
+    if not ObjectId.is_valid(exclusion_id):
+        raise HTTPException(400, "Invalid exclusion ID")
+    doc = sequential_pool_exclusions_collection.find_one({"_id": ObjectId(exclusion_id)})
+    if not doc or not doc.get("proofFile"):
+        raise HTTPException(404, "Supporting proof not found")
+    proof = doc["proofFile"]
+    stored = str(proof.get("storedName") or "")
+    candidate = (_POOL_EXCLUSION_UPLOAD_DIR / stored).resolve()
+    if candidate.parent != _POOL_EXCLUSION_UPLOAD_DIR or not candidate.is_file():
+        raise HTTPException(404, "Supporting file is unavailable on disk")
+    safe_name = re.sub(r"[^A-Za-z0-9._ -]+", "_", str(proof.get("name") or "proof")).strip() or "proof"
+    return FileResponse(
+        path=str(candidate),
+        media_type=proof.get("contentType") or "application/octet-stream",
+        filename=safe_name,
+        content_disposition_type="inline",
+    )

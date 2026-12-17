@@ -1,14 +1,17 @@
 from collections import defaultdict
 """Department-scoped special-event announcements and separately enabled leave blocks."""
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Optional
+import os
 import re
 from bson import ObjectId
 from io import BytesIO
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, Request
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, Request, UploadFile
+from fastapi.responses import FileResponse
 import uuid
 from crew_legacy.admin_logic.auth_utils import get_authenticated_user
 from crew_legacy.api.replacement import employee_id_filter
@@ -33,6 +36,9 @@ def clean_id(value) -> str:
     return str(value or "").strip()
 
 
+
+def _ref_emp_id(val) -> str:
+    return clean_id(val.get("employeeId")) if isinstance(val, dict) else ""
 def date_range(start_str: str, end_str: str) -> list:
     cur = datetime.strptime(start_str, "%Y-%m-%d")
     end = datetime.strptime(end_str, "%Y-%m-%d")
@@ -617,8 +623,8 @@ def get_special_roster_matrix(
             tr_rep_snap = None
             rep_daily = next(
                 (r for r in records if clean_id(r.get("date")) == ndate and (
-                    (r.get("replacementDuty") and clean_id((r.get("replacementFor") or {}).get("employeeId")) == n_eid)
-                    or (r.get("isActingSIC") and clean_id((r.get("actingSICFor") or {}).get("employeeId")) == n_eid)
+                    (r.get("replacementDuty") and _ref_emp_id(r.get("replacementFor")) == n_eid)
+                    or (r.get("isActingSIC") and _ref_emp_id(r.get("actingSICFor")) == n_eid)
                 )),
                 None
             )
@@ -736,8 +742,8 @@ def get_special_roster_matrix(
             sp_rep_snap = None
             rep_daily = next(
                 (r for r in records if clean_id(r.get("date")) == sdate_i and (
-                    (r.get("replacementDuty") and clean_id((r.get("replacementFor") or {}).get("employeeId")) == sp_eid)
-                    or (r.get("isActingSIC") and clean_id((r.get("actingSICFor") or {}).get("employeeId")) == sp_eid)
+                    (r.get("replacementDuty") and _ref_emp_id(r.get("replacementFor")) == sp_eid)
+                    or (r.get("isActingSIC") and _ref_emp_id(r.get("actingSICFor")) == sp_eid)
                 )),
                 None
             )
@@ -1294,7 +1300,7 @@ def export_special_roster_matrix_excel(
         for p in grid.get(r_dt, {}).get(r_shift, []):
             if (p.get("replacementDuty") or p.get("isReplacement")) and (
                 (p.get("replacedEmployee") and p.get("replacedEmployee").lower() in r_name.lower()) or
-                (p.get("replacementFor") and str((p.get("replacementFor") or {}).get("employeeId") or "") == str(r_eid))
+                (p.get("replacementFor") and _ref_emp_id(p.get("replacementFor")) == str(r_eid))
             ):
                 rep_person_name = f"{p.get('name')} ({p.get('groupName') or 'Staff'})"
                 break
@@ -1438,6 +1444,30 @@ def sequential_allocate_department_manpower(
     allocation_type = str(payload.get("allocationType") or "leave").strip() # "leave", "surge", "both"
     leave_scope = str(payload.get("leaveScope") or "mandatory").strip() # "mandatory" (default) or "all"
     surge_per_shift = max(1, int(payload.get("surgePerShift") or 1))
+    excluded_emp_ids = {
+        str(x).strip()
+        for x in (payload.get("excludedEmployeeIds") or [])
+        if str(x).strip()
+    }
+    raw_skipped = payload.get("skippedCandidates") or []
+    skipped_at_map = {}
+    if isinstance(raw_skipped, list):
+        for item in raw_skipped:
+            if isinstance(item, dict):
+                seid = str(item.get("employeeId") or "").strip()
+                sidx = int(item.get("skipAfterAllocIndex") or 0)
+                if seid:
+                    skipped_at_map[seid] = max(skipped_at_map.get(seid, -1), sidx)
+            elif str(item).strip():
+                skipped_at_map[str(item).strip()] = 0
+    for eid in excluded_emp_ids:
+        skipped_at_map.setdefault(eid, 0)
+    raw_overrides = payload.get("manualOverrides") or {}
+    manual_overrides = (
+        {str(k).strip(): str(v).strip() for k, v in raw_overrides.items() if str(v).strip()}
+        if isinstance(raw_overrides, dict)
+        else {}
+    )
 
     if event_id and ObjectId.is_valid(event_id):
         item = event_document(event_id)
@@ -1477,9 +1507,32 @@ def sequential_allocate_department_manpower(
         if x.get("isActive", True) and str(x.get("employeeId") or "").strip() not in excluded_group_ids
     ]
 
-    # Strictly preserve defined sequence order in pools
-    sic_pool.sort(key=lambda x: int(x.get("seniorityOrder") or 999))
-    se_pool.sort(key=lambda x: int(x.get("seniorityOrder") or 999))
+    # Follow roster from the pool list based on Alphabetical order
+    sic_pool.sort(key=lambda x: (str(x.get("name") or "").strip().lower(), str(x.get("employeeId") or x.get("userId") or "").strip()))
+    se_pool.sort(key=lambda x: (str(x.get("name") or "").strip().lower(), str(x.get("employeeId") or x.get("userId") or "").strip()))
+
+    # Exclude employees whose master dutyType/category is 'None' from sic_pool & se_pool too
+    _none_duty_emp_ids = set()
+    for _emp_row in employee_collection.find(
+        {"isActive": {"$ne": False}},
+        {"userId": 1, "employeeId": 1, "dutyType": 1, "category": 1},
+    ):
+        _dt = str(_emp_row.get("dutyType") or "").strip().lower()
+        _rc = _emp_row.get("category")
+        _cats = [str(x).strip().lower() for x in (_rc if isinstance(_rc, list) else [_rc])] if _rc else []
+        if _dt in ["none", ""] or "none" in _cats:
+            for _k in (_emp_row.get("userId"), _emp_row.get("employeeId")):
+                _ks = str(_k or "").strip()
+                if _ks:
+                    _none_duty_emp_ids.add(_ks)
+    sic_pool = [
+        x for x in sic_pool
+        if str(x.get("employeeId") or x.get("userId") or "").strip() not in _none_duty_emp_ids
+    ]
+    se_pool = [
+        x for x in se_pool
+        if str(x.get("employeeId") or x.get("userId") or "").strip() not in _none_duty_emp_ids
+    ]
 
     # General / department candidates
     dept_query = {"isActive": {"$ne": False}}
@@ -1554,6 +1607,7 @@ def sequential_allocate_department_manpower(
                 out.append(c)
         return out
 
+    dept_candidates.sort(key=lambda x: (str(x.get("name") or "").strip().lower(), str(x.get("employeeId") or x.get("userId") or "").strip()))
     sic_pool = dedupe_pool(sic_pool)
     se_pool = dedupe_pool(se_pool)
     dept_candidates = dedupe_pool(dept_candidates)
@@ -1792,7 +1846,7 @@ def sequential_allocate_department_manpower(
                 already_covered = any(
                     clean_id(other_r.get("date")) == ndate
                     and other_r.get("replacementDuty")
-                    and clean_id((other_r.get("replacementFor") or {}).get("employeeId")) == n_eid
+                    and _ref_emp_id(other_r.get("replacementFor")) == n_eid
                     for other_r in records
                 )
                 if already_covered:
@@ -1912,7 +1966,7 @@ def sequential_allocate_department_manpower(
                 already_covered = any(
                     clean_id(other_r.get("date")) == sdate_i
                     and other_r.get("replacementDuty")
-                    and clean_id((other_r.get("replacementFor") or {}).get("employeeId")) == sp_eid
+                    and _ref_emp_id(other_r.get("replacementFor")) == sp_eid
                     for other_r in records
                 )
                 if already_covered:
@@ -2018,48 +2072,48 @@ def sequential_allocate_department_manpower(
     allocations = []
     unallocated_slots = []
 
-    # USER REQUIREMENT: Track actual replacement duties already completed in the simulation period
-    # so candidates who have already completed duties are not reset to 0, ensuring everyone with 0
-    # duties is allocated Duty 1 before anyone gets Duty 2 or Duty 3.
+    # USER REQUIREMENT: Continuous rotational cycle leveling across all months (no monthly reset).
+    # Count ALL assigned replacement duties (past + already scheduled future) and track the most
+    # recent replacement duty date so someone recently assigned (e.g. Sharad on 2026-12-18) is
+    # never picked again ahead of peers at the same duty count who have waited longer.
     base_duty_counts = {}
+    last_duty_date = {}
+    try:
+        for _agg in employee_daily_collection.aggregate([
+            {"$match": {"replacementDuty": True}},
+            {"$group": {"_id": "$employeeId", "count": {"$sum": 1}, "lastDate": {"$max": "$date"}}},
+        ]):
+            _eid = str(_agg.get("_id") or "").strip()
+            if _eid:
+                base_duty_counts[_eid] = int(_agg.get("count") or 0)
+                last_duty_date[_eid] = str(_agg.get("lastDate") or "")
+    except Exception:
+        pass
+    for c in all_candidates:
+        cid = str(c.get("userId") or c.get("employeeId") or "").strip()
+        if cid and cid not in base_duty_counts:
+            base_duty_counts[cid] = 0
+            last_duty_date[cid] = ""
+
+    duty_counts = dict(base_duty_counts)
+    sim_duty_counts = defaultdict(int)
+
+    # Current-cycle rejection counts & details via shared 3-rejection / 4-iteration rule
+    from crew_legacy.services.replacement_roster_service import get_candidate_cycle_rejections
+    cycle_rej_map = {}
+    denial_counts = defaultdict(int)
+    sic_id_set = {str(x.get("employeeId") or x.get("userId") or "").strip() for x in sic_pool}
     for c in all_candidates:
         cid = str(c.get("userId") or c.get("employeeId") or "").strip()
         if not cid:
             continue
+        p_type = "SIC" if cid in sic_id_set else "Shift Engineer"
         try:
-            # Count duties across the active month up to simulation end_date
-            # to preserve duty leveling so candidates who already completed duties
-            # earlier in the month are not reset to 0.
-            month_start = f"{start_date[:7]}-01" if start_date else start_date
-            completed_in_period = employee_daily_collection.count_documents({
-                "employeeId": cid,
-                "date": {"$gte": month_start, "$lte": end_date},
-                "replacementDuty": True,
-            })
+            r_info = get_candidate_cycle_rejections(cid, p_type, config=cfg)
         except Exception:
-            completed_in_period = 0
-        base_duty_counts[cid] = completed_in_period
-
-    duty_counts = dict(base_duty_counts)
-
-    # Rejection counts from duty_denial_collection and duty_notification_collection
-    denial_counts = defaultdict(int)
-    try:
-        from crew_legacy.database.database_mongo import duty_denial_collection, duty_notification_collection
-        for r in duty_denial_collection.aggregate([
-            {"$group": {"_id": "$employeeId", "count": {"$sum": 1}}}
-        ]):
-            if r.get("_id"):
-                denial_counts[str(r["_id"]).strip()] += r.get("count", 0)
-
-        for r in duty_notification_collection.aggregate([
-            {"$match": {"status": "DENIED"}},
-            {"$group": {"_id": "$assignedToEmployeeId", "count": {"$sum": 1}}}
-        ]):
-            if r.get("_id"):
-                denial_counts[str(r["_id"]).strip()] += r.get("count", 0)
-    except Exception as e:
-        print(f"Error fetching denial counts: {e}")
+            r_info = {"count": 0, "items": [], "isDeferred": False}
+        cycle_rej_map[cid] = r_info
+        denial_counts[cid] = int(r_info.get("count") or 0)
 
     # USER REQUIREMENT: Exclude candidates who were canceled or deleted for a specific day
     excluded_emp_dates = set()
@@ -2100,40 +2154,72 @@ def sequential_allocate_department_manpower(
                 pool_label = "Shift Engineer Pool"
             ptr = curr_se_ptr
 
+        slot_key = f"{sdate}|{sshift}|{applicant_id or ''}"
+        override_emp_id = manual_overrides.get(slot_key) or ""
         assigned_candidate = None
         assigned_duty_num = 1
         total_cand_count = len(cand_pool)
 
-        if total_cand_count > 0:
-            # USER REQUIREMENT: Clear backlog first in strict A-Z order!
-            # Always start scanning from index 0 at each duty level (Duty 1, then Duty 2, etc.)
-            # so any earlier unallocated / backlog candidate (e.g., 0 duties) is always cleared first.
-            for target_level in range(max_duties_per_person):
-                searched = 0
-                temp_ptr = 0
-                while searched < total_cand_count:
+        if override_emp_id:
+            for c in (cand_pool + all_candidates):
+                ocid = str(c.get("userId") or c.get("employeeId") or "").strip()
+                if ocid == override_emp_id:
+                    assigned_candidate = c
+                    assigned_duty_num = duty_counts.get(ocid, 0) + 1
+                    duty_counts[ocid] = duty_counts.get(ocid, 0) + 1
+                    if sdate > last_duty_date.get(ocid, ""):
+                        last_duty_date[ocid] = sdate
+                    sim_duty_counts[ocid] += 1
+                    simulated_assigned_dates[ocid].add(sdate)
+                    break
+
+        if not assigned_candidate and total_cand_count > 0:
+            # Continuous rotational cycle leveling: start from the lowest cumulative duty level
+            # among candidates who haven't reached max_duties_per_person in this run, rotating from ptr.
+            eligible_levels = [
+                duty_counts.get(str(c.get("userId") or c.get("employeeId") or "").strip(), 0)
+                for c in cand_pool
+                if str(c.get("userId") or c.get("employeeId") or "").strip()
+                and sim_duty_counts[str(c.get("userId") or c.get("employeeId") or "").strip()] < max_duties_per_person
+            ]
+            min_level = min(eligible_levels) if eligible_levels else 0
+            max_level = max(eligible_levels) if eligible_levels else 0
+            ptr_base = int(ptr or 0) % total_cand_count
+            current_alloc_idx = len(allocations)
+            pool_extra_allocs = len([a for a in allocations if (a.get("sourcePool") == "SIC Pool") == is_sic])
+            for target_level in range(min_level, max_level + 1):
+                # Follow alphabetical pool roster in round-robin order starting from ptr_base
+                level_indices = [
+                    (ptr_base + offset) % total_cand_count
+                    for offset in range(total_cand_count)
+                    if (
+                        (lambda _cid: bool(_cid) and duty_counts.get(_cid, 0) == target_level and sim_duty_counts[_cid] < max_duties_per_person)(
+                            str(cand_pool[(ptr_base + offset) % total_cand_count].get("userId") or cand_pool[(ptr_base + offset) % total_cand_count].get("employeeId") or "").strip()
+                        )
+                    )
+                ]
+                for temp_ptr in level_indices:
                     candidate = cand_pool[temp_ptr]
                     cand_id = str(candidate.get("userId") or candidate.get("employeeId") or "").strip()
                     next_ptr = (temp_ptr + 1) % total_cand_count
-                    searched += 1
 
                     if not cand_id or (applicant_id and cand_id == applicant_id):
-                        temp_ptr = next_ptr
                         continue
 
-                    # Only consider candidates currently at target_level duties
-                    if duty_counts.get(cand_id, 0) != target_level:
-                        temp_ptr = next_ptr
+                    # Front-end skip: deferred for 4 iterations (4 duties after skip index)
+                    if cand_id in skipped_at_map:
+                        if (current_alloc_idx - skipped_at_map[cand_id]) < 4:
+                            continue
+
+                    if sim_duty_counts[cand_id] >= max_duties_per_person:
                         continue
 
                     # Prevent assigning candidate more than once on the same date during simulation
                     if sdate in simulated_assigned_dates[cand_id]:
-                        temp_ptr = next_ptr
                         continue
 
                     # USER REQUIREMENT: Candidate canceled/deleted for this day must be excluded for that day
                     if (cand_id, sdate) in excluded_emp_dates:
-                        temp_ptr = next_ptr
                         continue
 
                     # USER REQUIREMENT: Female employees will be deployed ONLY in Morning & Evening duty.
@@ -2144,23 +2230,19 @@ def sequential_allocate_department_manpower(
                             emp_doc = employee_collection.find_one({"$or": [{"userId": cand_id}, {"employeeId": cand_id}]}) or {}
                             cand_gender = str(emp_doc.get("gender") or "male").strip().lower()
                         if cand_gender in ["female", "f"]:
-                            temp_ptr = next_ptr
                             continue
 
-                    # Check denial cooldown deferral (openly displayed in Duty Pool record)
+                    # 3-rejection / 4-iteration cooldown (including earlier allocations in this simulation)
                     try:
-                        from crew_legacy.services.replacement_roster_service import count_allocations_since_denial
-                        cooldown_target = int(cfg.get("denialCooldownIterations") or 2)
-                        latest_denial = (
-                            duty_denial_collection.find_one({"employeeId": cand_id}, sort=[("createdAt", -1)])
-                            or duty_notification_collection.find_one({"employeeId": cand_id, "status": "Denied"}, sort=[("updatedAt", -1)])
+                        p_type = "SIC" if is_sic else "Shift Engineer"
+                        r_sim = get_candidate_cycle_rejections(
+                            cand_id,
+                            p_type,
+                            config=cfg,
+                            extra_allocations=pool_extra_allocs,
                         )
-                        if latest_denial:
-                            p_type = "SIC" if is_sic else "Shift Engineer"
-                            allocs_since = count_allocations_since_denial(cand_id, p_type, latest_denial) + len([a for a in allocations if (a.get("sourcePool") == "SIC Pool") == is_sic])
-                            if allocs_since < cooldown_target:
-                                temp_ptr = next_ptr
-                                continue
+                        if r_sim.get("isDeferred"):
+                            continue
                     except Exception:
                         pass
 
@@ -2168,13 +2250,15 @@ def sequential_allocate_department_manpower(
                     from crew_legacy.services.replacement_roster_service import is_candidate_available_on_date
                     cand_available, _ = is_candidate_available_on_date(cand_id, sdate, sshift)
                     if not cand_available:
-                        temp_ptr = next_ptr
                         continue
 
                     # Candidate match found at this duty level!
                     assigned_candidate = candidate
                     assigned_duty_num = target_level + 1
                     duty_counts[cand_id] = duty_counts.get(cand_id, 0) + 1
+                    if sdate > last_duty_date.get(cand_id, ""):
+                        last_duty_date[cand_id] = sdate
+                    sim_duty_counts[cand_id] += 1
                     simulated_assigned_dates[cand_id].add(sdate)
                     ptr = next_ptr
                     if is_sic:
@@ -2478,8 +2562,11 @@ def sequential_allocate_department_manpower(
                     })
                     continue
 
-            rej_count = denial_counts.get(cand_id, 0)
+            rej_info_out = cycle_rej_map.get(cand_id) or {"count": 0, "items": []}
+            rej_count = int(rej_info_out.get("count") or 0)
             allocations.append({
+                "slotKey": slot_key,
+                "applicantId": applicant_id or "",
                 "date": sdate,
                 "shift": sshift,
                 "slotType": "SIC Replacement" if is_sic else ("Leave Replacement" if slot_type == "leave_replacement" else "Surge Coverage"),
@@ -2491,6 +2578,9 @@ def sequential_allocate_department_manpower(
                 "sourcePool": pool_label,
                 "dutyNumber": assigned_duty_num,
                 "rejectionCount": rej_count,
+                "cycleRejectionCount": rej_count,
+                "cycleRejections": rej_info_out.get("items") or [],
+                "isOverridden": bool(override_emp_id and override_emp_id == cand_id),
                 "dutyDisplay": f"Duty {assigned_duty_num} ({rej_count} Rej)",
                 "status": "Simulated" if preview_only else "Allocated",
             })
@@ -2556,6 +2646,26 @@ def sequential_allocate_department_manpower(
     # Query denied replacement duties to display in side panel
     denied_duties = fetch_denied_duties_list(start_date, end_date)
 
+    eligible_candidates_out = []
+    for c in all_candidates:
+        ecid = str(c.get("userId") or c.get("employeeId") or "").strip()
+        if not ecid:
+            continue
+        er_info = cycle_rej_map.get(ecid) or {"count": 0, "items": []}
+        eligible_candidates_out.append({
+            "employeeId": ecid,
+            "name": str(c.get("name") or ecid),
+            "designation": str(c.get("designation") or "Staff"),
+            "department": str(c.get("department") or ""),
+            "dutyCount": int(base_duty_counts.get(ecid, 0)),
+            "lastDutyDate": str(last_duty_date.get(ecid, "")),
+            "rejectionCount": int(er_info.get("count") or 0),
+            "cycleRejections": er_info.get("items") or [],
+            "isDeferred": bool(er_info.get("isDeferred")),
+            "isSicPool": ecid in sic_id_set,
+        })
+    eligible_candidates_out.sort(key=lambda x: (x["dutyCount"], x["lastDutyDate"], x["name"].lower()))
+
     return {
         "success": True,
         "previewOnly": preview_only,
@@ -2567,6 +2677,8 @@ def sequential_allocate_department_manpower(
         "allocations": allocations,
         "unallocatedSlots": unallocated_slots,
         "deniedDuties": denied_duties,
+        "eligibleCandidates": eligible_candidates_out,
+        "excludedEmployeeIds": sorted(excluded_emp_ids),
     }
 
 
@@ -2731,23 +2843,31 @@ def get_special_roster_candidates(
         "total": len(candidates),
     }
 
-@router.delete("/daily-assignment")
-def delete_daily_assignment(
-    date: str = Query(..., description="Date of duty in YYYY-MM-DD"),
-    employeeId: str = Query(..., description="Employee ID whose assignment is to be removed"),
-    shift: Optional[str] = Query(None, description="Optional shift name"),
-    user=Depends(get_authenticated_user),
+_DUTY_DENIAL_UPLOAD_DIR = (Path(__file__).resolve().parent.parent.parent / "uploads" / "duty_denial_proofs").resolve()
+_ALLOWED_PROOF_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".pdf"}
+_MAX_PROOF_BYTES = 10 * 1024 * 1024
+
+
+def _perform_delete_daily_assignment(
+    d_date: str,
+    emp_id: str,
+    shift: Optional[str],
+    user: dict,
+    reason_override: Optional[str] = None,
+    proof_meta: Optional[dict] = None,
+    on_behalf_of_id: Optional[str] = None,
 ):
     """
     Remove or revert a misfired, replacement, Acting SIC, or additional manpower duty assignment for an employee on a given date.
     """
-    d_date = str(date or "").strip()
-    emp_id = str(employeeId or "").strip()
     if not d_date or not emp_id:
         raise HTTPException(400, "Both 'date' and 'employeeId' are required.")
 
     actor = str(user.get("employeeId") or user.get("userId") or "ADMIN").strip()
     actor_role = "Administrator" if str(user.get("role") or "").lower() == "admin" else "Reporting Officer"
+    reason_clean = str(reason_override or "").strip()
+    effective_reason = reason_clean or f"Assignment removed by {actor}"
+    denial_reason = reason_clean or f"Duty assignment denied / removed from duty matrix by {actor_role} ({actor})"
 
     # 1. If assigned as replacement for a leave:
     leaves_replaced = list(leave_request_collection.find({
@@ -2960,7 +3080,7 @@ def delete_daily_assignment(
                         "date": disp_date,
                         "leave_person": leave_stub["name"],
                         "group_name": leave_stub["groupName"] or "Shift Group",
-                        "reason": f"Duty assignment revoked by {actor}",
+                        "reason": effective_reason,
                         "employee_id": emp_id,
                         "raw_date": d_date,
                         "is_acting_sic": bool(daily.get("isActingSIC")),
@@ -2972,7 +3092,7 @@ def delete_daily_assignment(
                     "attemptedAt": datetime.utcnow(),
                     "recipients": rev_recipients,
                     "recipientCount": len(rev_recipients),
-                    "reason": f"Duty assignment revoked by {actor}",
+                    "reason": effective_reason,
                     "triggeredBy": actor,
                 }
                 duty_notification_collection.update_many(
@@ -3003,38 +3123,58 @@ def delete_daily_assignment(
 
     # 5c. Record cancellation/exclusion in duty_denial_collection so candidate is excluded for this date
     from crew_legacy.database.database_mongo import duty_denial_collection
+    ob_id = str(on_behalf_of_id or "").strip()
+    ob_meta = None
+    if ob_id:
+        ob_doc = employee_collection.find_one({"$or": [{"userId": ob_id}, {"employeeId": ob_id}]}) or {}
+        ob_meta = {
+            "employeeId": ob_id,
+            "name": ob_doc.get("name") or ob_id,
+            "department": ob_doc.get("department") or "-",
+            "role": "Reporting/HOD Officer",
+        }
+    denial_set = {
+        "employeeId": emp_id,
+        "employeeName": (daily or {}).get("name") or emp_meta.get("name") or emp_id,
+        "date": d_date,
+        "shift": shift or ((daily or {}).get("assignedDuty") if daily else "Shift"),
+        "reason": denial_reason,
+        "deniedBy": ob_id if ob_id else actor,
+        "deniedByName": ob_meta["name"] if ob_meta else (user.get("name") or actor),
+        "deniedByRole": "Reporting/HOD Officer" if ob_meta else actor_role,
+        "actedByAdmin": actor if actor_role == "Administrator" else None,
+        "onBehalfOf": ob_meta,
+        "isAdminRoutineDelete": bool(actor_role == "Administrator" and not ob_id),
+        "createdAt": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
+        "isInPeriod": True,
+        "status": "Denied by Admin" if actor_role == "Administrator" else "Canceled / Excluded",
+        "proofAttached": bool(proof_meta),
+    }
+    if proof_meta:
+        denial_set["proofFile"] = proof_meta
     duty_denial_collection.update_one(
         {"employeeId": emp_id, "date": d_date},
-        {
-            "$set": {
-                "employeeId": emp_id,
-                "employeeName": (daily or {}).get("name") or emp_meta.get("name") or emp_id,
-                "date": d_date,
-                "shift": shift or ((daily or {}).get("assignedDuty") if daily else "Shift"),
-                "reason": f"Duty assignment canceled / removed from duty matrix by {actor_role} ({actor})",
-                "deniedBy": actor,
-                "deniedByRole": actor_role,
-                "createdAt": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
-                "isInPeriod": True,
-                "status": "Canceled / Excluded",
-            }
-        },
+        {"$set": denial_set},
         upsert=True,
     )
 
     # 6. Audit entry in duty_switch_collection
     from crew_legacy.database.database_mongo import duty_switch_collection
-    duty_switch_collection.insert_one({
+    switch_doc = {
         "switchId": str(uuid.uuid4()),
         "date": d_date,
         "employeeId": emp_id,
         "employeeName": (daily or {}).get("name") or emp_meta.get("name") or emp_id,
         "direction": "delete_assignment",
-        "reason": f"Assignment removed by {actor}",
+        "reason": effective_reason,
         "changedBy": actor,
         "changedOn": datetime.utcnow(),
-        "source": "Matrix Delete Assignment Action",
-    })
+        "source": "Matrix Delete Assignment Action (Denied by Admin)" if actor_role == "Administrator" else "Matrix Delete Assignment Action",
+        "proofAttached": bool(proof_meta),
+    }
+    if proof_meta:
+        switch_doc["proofFile"] = proof_meta
+    duty_switch_collection.insert_one(switch_doc)
 
     # 7. Recalculate sequential pointers so deleted/misfired duties never leave pointers stranded
     try:
@@ -3043,7 +3183,112 @@ def delete_daily_assignment(
     except Exception as ptr_err:
         print(f"Failed to recalculate sequential pointers after delete: {ptr_err}")
 
+    rej_alert_info = {}
+    try:
+        from crew_legacy.services.replacement_roster_service import get_candidate_cycle_rejections
+        r_chk = get_candidate_cycle_rejections(emp_id)
+        if int(r_chk.get("count") or 0) >= 3:
+            emp_disp = (daily or {}).get("name") or emp_meta.get("name") or emp_id
+            rej_alert_info = {
+                "threeRejectionAlert": True,
+                "cycleRejectionCount": int(r_chk.get("count") or 0),
+                "cycleRejections": r_chk.get("items") or [],
+                "alertMessage": (
+                    f"Alert: {emp_disp} ({emp_id}) has reached {r_chk.get('count')} rejections "
+                    f"in the current cycle and is deferred for 4 iterations."
+                ),
+            }
+    except Exception:
+        pass
+
     return {
         "success": True,
-        "message": f"Duty assignment for employee {emp_id} on {d_date} removed successfully."
+        "message": f"Duty assignment for employee {emp_id} on {d_date} removed successfully.",
+        "proofAttached": bool(proof_meta),
+        **rej_alert_info,
     }
+
+
+@router.delete("/daily-assignment")
+def delete_daily_assignment(
+    date: str = Query(..., description="Date of duty in YYYY-MM-DD"),
+    employeeId: str = Query(..., description="Employee ID whose assignment is to be removed"),
+    shift: Optional[str] = Query(None, description="Optional shift name"),
+    reason: Optional[str] = Query(None, description="Optional remarks / denial reason"),
+    user=Depends(get_authenticated_user),
+):
+    return _perform_delete_daily_assignment(
+        d_date=str(date or "").strip(),
+        emp_id=str(employeeId or "").strip(),
+        shift=shift,
+        user=user,
+        reason_override=reason,
+    )
+
+
+@router.post("/daily-assignment/delete-with-proof")
+async def delete_daily_assignment_with_proof(
+    date: str = Form(...),
+    employeeId: str = Form(...),
+    shift: str = Form(""),
+    reason: str = Form(""),
+    onBehalfOfEmployeeId: str = Form(""),
+    file: UploadFile = File(None),
+    user=Depends(get_authenticated_user),
+):
+    proof_meta = None
+    if file and file.filename:
+        orig_name = Path(file.filename).name
+        ext = os.path.splitext(orig_name)[1].lower()
+        if ext not in _ALLOWED_PROOF_EXTS:
+            raise HTTPException(400, "Only Image (.png, .jpg, .jpeg, .webp) or PDF (.pdf) files are allowed.")
+        content = await file.read()
+        if len(content) > _MAX_PROOF_BYTES:
+            raise HTTPException(400, "Uploaded file exceeds 10 MB limit.")
+        _DUTY_DENIAL_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        safe_stem = re.sub(r"[^A-Za-z0-9._ -]+", "_", Path(orig_name).stem).strip(" .") or "mail_snapshot"
+        stored_name = f"{uuid.uuid4().hex}_{safe_stem}{ext}"
+        dest = (_DUTY_DENIAL_UPLOAD_DIR / stored_name).resolve()
+        if dest.parent != _DUTY_DENIAL_UPLOAD_DIR:
+            raise HTTPException(400, "Invalid filename.")
+        dest.write_bytes(content)
+        proof_meta = {
+            "name": orig_name,
+            "storedName": stored_name,
+            "contentType": file.content_type or ("application/pdf" if ext == ".pdf" else "image/png"),
+            "extension": ext,
+            "size": len(content),
+            "isImage": ext in {".png", ".jpg", ".jpeg", ".webp"},
+        }
+
+    return _perform_delete_daily_assignment(
+        d_date=str(date or "").strip(),
+        emp_id=str(employeeId or "").strip(),
+        shift=str(shift or "").strip() or None,
+        user=user,
+        reason_override=reason,
+        proof_meta=proof_meta,
+        on_behalf_of_id=str(onBehalfOfEmployeeId or "").strip() or None,
+    )
+
+
+@router.get("/daily-assignment/proof/{denial_id}")
+def get_duty_denial_proof(denial_id: str, user=Depends(get_authenticated_user)):
+    from crew_legacy.database.database_mongo import duty_denial_collection
+    if not ObjectId.is_valid(denial_id):
+        raise HTTPException(400, "Invalid denial ID")
+    doc = duty_denial_collection.find_one({"_id": ObjectId(denial_id)})
+    if not doc or not doc.get("proofFile"):
+        raise HTTPException(404, "Supporting document not found")
+    proof = doc["proofFile"]
+    stored = str(proof.get("storedName") or "")
+    candidate = (_DUTY_DENIAL_UPLOAD_DIR / stored).resolve()
+    if candidate.parent != _DUTY_DENIAL_UPLOAD_DIR or not candidate.is_file():
+        raise HTTPException(404, "Supporting file is unavailable on disk")
+    safe_name = re.sub(r"[^A-Za-z0-9._ -]+", "_", str(proof.get("name") or "proof")).strip() or "proof"
+    return FileResponse(
+        path=str(candidate),
+        media_type=proof.get("contentType") or "application/octet-stream",
+        filename=safe_name,
+        content_disposition_type="inline",
+    )

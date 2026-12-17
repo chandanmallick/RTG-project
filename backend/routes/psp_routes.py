@@ -2752,6 +2752,8 @@ def extract_frequency_check(doc):
             "min_freq": optional_float(max_min.get("MIN_FREQ")),
             "min_time": max_min.get("MIN_TIME"),
             "average_frequency": optional_float(max_min.get("AVERAGE_FREQUENCY")),
+            "fvi": optional_float(max_min.get("FREQ_VARIATION_INDEX")),
+            "standard_deviation": optional_float(max_min.get("STANDARD_DEVIATION")),
             "source_key": "pspFrequencyProfileMaxMin.MAX_FREQ / MIN_FREQ",
         },
         "logic": [
@@ -3626,17 +3628,46 @@ async def get_psp_frequency_trend(start_date: str = None, end_date: str = None):
             {"_id": 0, "date": 1, "pspFrequencyProfileMaxMin": 1}
         ).sort("date", 1))
 
+        hist_map = {
+            h["date"]: h
+            for h in db.db["historical_frequency_stats"].find(
+                {"date": {"$gte": start_date, "$lte": end_date}},
+                {"_id": 0}
+            )
+        }
+
+        seen_dates = set()
         rows = []
         for doc in docs:
+            d_str = doc.get("date")
+            seen_dates.add(d_str)
             freq = extract_frequency_check(doc).get("max_min", {})
+            hist = hist_map.get(d_str, {})
             rows.append({
-                "date": doc.get("date"),
-                "max_freq": freq.get("max_freq"),
-                "min_freq": freq.get("min_freq"),
-                "average_frequency": freq.get("average_frequency"),
+                "date": d_str,
+                "max_freq": freq.get("max_freq") if freq.get("max_freq") is not None else hist.get("max_freq"),
+                "min_freq": freq.get("min_freq") if freq.get("min_freq") is not None else hist.get("min_freq"),
+                "average_frequency": freq.get("average_frequency") if freq.get("average_frequency") is not None else hist.get("average_frequency"),
+                "fvi": freq.get("fvi") if freq.get("fvi") is not None else hist.get("fvi"),
+                "standard_deviation": freq.get("standard_deviation") if freq.get("standard_deviation") is not None else hist.get("standard_deviation"),
                 "max_time": freq.get("max_time"),
                 "min_time": freq.get("min_time"),
             })
+
+        for d_str, hist in sorted(hist_map.items()):
+            if d_str not in seen_dates:
+                rows.append({
+                    "date": d_str,
+                    "max_freq": hist.get("max_freq"),
+                    "min_freq": hist.get("min_freq"),
+                    "average_frequency": hist.get("average_frequency"),
+                    "fvi": hist.get("fvi"),
+                    "standard_deviation": hist.get("standard_deviation"),
+                    "max_time": None,
+                    "min_time": None,
+                })
+        rows.sort(key=lambda r: r.get("date") or "")
+
         return {
             "success": True,
             "start_date": start_date,
@@ -3646,13 +3677,113 @@ async def get_psp_frequency_trend(start_date: str = None, end_date: str = None):
                 {"key": "max_freq", "label": "Max Freq", "color": "#DC2626"},
                 {"key": "min_freq", "label": "Min Freq", "color": "#2563EB"},
                 {"key": "average_frequency", "label": "Average Freq", "color": "#059669"},
-            ]
+            ],
+            "stat_series": [
+                {"key": "fvi", "label": "FVI (Frequency Variation Index)", "color": "#7C3AED"},
+                {"key": "standard_deviation", "label": "Standard Deviation (SD)", "color": "#D97706"},
+            ],
         }
     except ValueError:
         return {"success": False, "message": "Invalid date. Use YYYY-MM-DD."}
     except Exception as exc:
         traceback.print_exc()
         return {"success": False, "message": str(exc)}
+
+@router.get("/report-checking/demand-shortage-range")
+async def get_psp_demand_shortage_range(state: str = "BIHAR", start_date: str = None, end_date: str = None):
+    """
+    On-the-fly 15-min Demand & Shortage time series for a state over a date range,
+    read directly from DemandAndShortageData_dd_mm_yyyy.xlsx files.
+    """
+    import os
+    import openpyxl
+
+    try:
+        end_dt = date.fromisoformat(end_date) if end_date else date.today()
+        start_dt = date.fromisoformat(start_date) if start_date else (end_dt - timedelta(days=6))
+        if start_dt > end_dt:
+            start_dt, end_dt = end_dt, start_dt
+        if (end_dt - start_dt).days > 30:
+            return {"success": False, "message": "Date range cannot exceed 31 days."}
+
+        state_norm = _norm_shortage_state(state or "BIHAR")
+        base_dir = r"\\10.3.95.200\HTTP-Access\Control_Room_Report\Daily Load Curtailment Detail_States\Upload files"
+
+        points = []
+        missing_dates = []
+        days_found = 0
+        cur_dt = start_dt
+        while cur_dt <= end_dt:
+            d_str = cur_dt.strftime("%Y-%m-%d")
+            dd_mm_yyyy = cur_dt.strftime("%d_%m_%Y")
+            fpath = os.path.join(base_dir, f"DemandAndShortageData_{dd_mm_yyyy}.xlsx")
+            if not os.path.exists(fpath):
+                missing_dates.append(d_str)
+                cur_dt += timedelta(days=1)
+                continue
+
+            try:
+                wb = openpyxl.load_workbook(fpath, data_only=True, read_only=True)
+                ws = wb.active
+                rows_cache = list(ws.iter_rows(min_row=1, max_row=27, min_col=1, max_col=97, values_only=True))
+                wb.close()
+
+                block_times = [_fmt_block_time(None, i) for i in range(96)]
+                if len(rows_cache) >= 1 and rows_cache[0]:
+                    block_times = [_fmt_block_time(rows_cache[0][c], c - 1) for c in range(1, min(97, len(rows_cache[0])))]
+
+                s_arr = None
+                d_arr = None
+                for r in rows_cache[1:8]:
+                    if r and r[0] and _norm_shortage_state(r[0]) == state_norm:
+                        s_arr = [to_float(r[c]) if c < len(r) and r[c] is not None else None for c in range(1, 97)]
+                        break
+                for r in rows_cache[20:27]:
+                    if r and r[0] and _norm_shortage_state(r[0]) == state_norm:
+                        d_arr = [to_float(r[c]) if c < len(r) and r[c] is not None else None for c in range(1, 97)]
+                        break
+
+                if s_arr is None and d_arr is None:
+                    missing_dates.append(d_str)
+                else:
+                    days_found += 1
+                    s_arr = s_arr or []
+                    d_arr = d_arr or []
+                    for i in range(96):
+                        t_str = block_times[i] if i < len(block_times) else _fmt_block_time(None, i)
+                        points.append({
+                            "timestamp": f"{d_str} {t_str}",
+                            "date": d_str,
+                            "time": t_str,
+                            "shortage_mw": s_arr[i] if i < len(s_arr) else None,
+                            "demand_mw": d_arr[i] if i < len(d_arr) else None,
+                        })
+            except Exception:
+                missing_dates.append(d_str)
+            cur_dt += timedelta(days=1)
+
+        s_vals = [p["shortage_mw"] for p in points if p["shortage_mw"] is not None]
+        d_vals = [p["demand_mw"] for p in points if p["demand_mw"] is not None]
+        return {
+            "success": True,
+            "state": state_norm,
+            "start_date": start_dt.strftime("%Y-%m-%d"),
+            "end_date": end_dt.strftime("%Y-%m-%d"),
+            "days_found": days_found,
+            "days_missing": len(missing_dates),
+            "missing_dates": missing_dates,
+            "total_blocks": len(points),
+            "peak_demand_mw": round(max(d_vals), 2) if d_vals else None,
+            "peak_shortage_mw": round(max(s_vals), 2) if s_vals else None,
+            "nonzero_shortage_blocks": sum(1 for v in s_vals if abs(v) > 0),
+            "data": points,
+        }
+    except ValueError:
+        return {"success": False, "message": "Invalid date. Use YYYY-MM-DD."}
+    except Exception as exc:
+        traceback.print_exc()
+        return {"success": False, "message": str(exc)}
+
 
 @router.get("/report-checking/shortage-trend")
 async def get_psp_shortage_trend(start_date: str = None, end_date: str = None, state: str = "ER"):

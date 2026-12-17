@@ -570,12 +570,30 @@ export default function SpecialRosterMatrix({
     }
   };
 
+  const [onBehalfOptions, setOnBehalfOptions] = useState([]);
+  useEffect(() => {
+    api.get("/leave/employees")
+      .then((res) => {
+        const list = Array.isArray(res.data) ? res.data : (res.data?.employees || []);
+        setOnBehalfOptions(
+          list.map((e) => ({
+            employeeId: String(e.employeeId || e.userId || "").trim(),
+            name: String(e.name || e.employeeId || "").trim(),
+            department: String(e.department || "-").trim(),
+            designation: String(e.designation || "").trim(),
+          })).filter((e) => e.employeeId)
+        );
+      })
+      .catch(() => {});
+  }, []);
+
   const [cancelDenyDialog, setCancelDenyDialog] = useState({
     open: false,
     dateStr: "",
     employeeId: "",
     employeeName: "",
     shiftKey: "",
+    onBehalfOf: null,
     reason: "",
     submitting: false,
   });
@@ -587,6 +605,7 @@ export default function SpecialRosterMatrix({
       employeeId,
       employeeName,
       shiftKey,
+      onBehalfOf: null,
       reason: "",
       submitting: false,
     });
@@ -601,12 +620,13 @@ export default function SpecialRosterMatrix({
         employeeId: cancelDenyDialog.employeeId,
         date: cancelDenyDialog.dateStr,
         reason: trimmed,
+        onBehalfOfEmployeeId: cancelDenyDialog.onBehalfOf?.employeeId || "",
       });
       setNotice({
         severity: "success",
         text: `Duty for ${cancelDenyDialog.employeeName || cancelDenyDialog.employeeId} on ${cancelDenyDialog.dateStr} cancelled/denied with remarks. Denial logged & revocation mail sent.`,
       });
-      setCancelDenyDialog({ open: false, dateStr: "", employeeId: "", employeeName: "", shiftKey: "", reason: "", submitting: false });
+      setCancelDenyDialog({ open: false, dateStr: "", employeeId: "", employeeName: "", shiftKey: "", onBehalfOf: null, reason: "", submitting: false });
       await loadMatrix();
     } catch (err) {
       setNotice({
@@ -617,27 +637,145 @@ export default function SpecialRosterMatrix({
     }
   };
 
-  const handleDeleteDutyAssignment = async (dateStr, employeeId, employeeName, shiftKey) => {
-    if (!window.confirm(`Remove / delete this duty assignment for ${employeeName || employeeId} on ${dateStr}?`)) {
-      return;
+  const [deleteDutyDialog, setDeleteDutyDialog] = useState({
+    open: false,
+    leaveId: "",
+    dateStr: "",
+    employeeId: "",
+    employeeName: "",
+    shiftKey: "",
+    onBehalfOf: null,
+    reason: "",
+    file: null,
+    previewUrl: "",
+    submitting: false,
+  });
+
+  const handleDeleteDutyAssignment = (dateStr, employeeId, employeeName, shiftKey, leaveId = "") => {
+    setDeleteDutyDialog({
+      open: true,
+      leaveId: leaveId ? String(leaveId) : "",
+      dateStr: dateStr || "",
+      employeeId: employeeId || "",
+      employeeName: employeeName || "",
+      shiftKey: shiftKey || "",
+      onBehalfOf: null,
+      reason: "",
+      file: null,
+      previewUrl: "",
+      submitting: false,
+    });
+  };
+
+  const handleDeleteDutyFileSelect = (file) => {
+    if (!file) return;
+    if (deleteDutyDialog.previewUrl) {
+      URL.revokeObjectURL(deleteDutyDialog.previewUrl);
     }
-    setLoading(true);
+    const isImage = file.type && file.type.startsWith("image/");
+    setDeleteDutyDialog((prev) => ({
+      ...prev,
+      file,
+      previewUrl: isImage ? URL.createObjectURL(file) : "",
+    }));
+  };
+
+  const handleDeleteDutyPaste = (e) => {
+    const items = e.clipboardData?.items || [];
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (item.type && item.type.startsWith("image/")) {
+        const blob = item.getAsFile();
+        if (blob) {
+          const ext = blob.type.split("/")[1] || "png";
+          const pastedFile = new File([blob], `mail_snapshot_${Date.now()}.${ext}`, { type: blob.type });
+          handleDeleteDutyFileSelect(pastedFile);
+          e.preventDefault();
+          break;
+        }
+      }
+    }
+  };
+
+  const handleCloseDeleteDutyDialog = () => {
+    if (deleteDutyDialog.submitting) return;
+    if (deleteDutyDialog.previewUrl) {
+      URL.revokeObjectURL(deleteDutyDialog.previewUrl);
+    }
+    setDeleteDutyDialog({
+      open: false,
+      leaveId: "",
+      dateStr: "",
+      employeeId: "",
+      employeeName: "",
+      shiftKey: "",
+      reason: "",
+      file: null,
+      previewUrl: "",
+      submitting: false,
+    });
+  };
+
+  const handleConfirmDeleteDutyAssignment = async () => {
+    setDeleteDutyDialog((prev) => ({ ...prev, submitting: true }));
     try {
-      await api.delete("/special-events/daily-assignment", {
-        params: { date: dateStr, employeeId, shift: shiftKey }
-      });
+      const fd = new FormData();
+      fd.append("date", deleteDutyDialog.dateStr);
+      fd.append("employeeId", deleteDutyDialog.employeeId);
+      fd.append("shift", deleteDutyDialog.shiftKey || "");
+      fd.append("reason", String(deleteDutyDialog.reason || "").trim());
+      fd.append("onBehalfOfEmployeeId", deleteDutyDialog.onBehalfOf?.employeeId || "");
+      if (deleteDutyDialog.file) {
+        fd.append("file", deleteDutyDialog.file);
+      }
+      const validLeaveId =
+        deleteDutyDialog.leaveId &&
+        deleteDutyDialog.leaveId !== "undefined" &&
+        deleteDutyDialog.leaveId !== "null";
+      let deleteResp = null;
+      if (validLeaveId) {
+        try {
+          const r = await api.post(`/replacement/assign/${deleteDutyDialog.leaveId}/delete-with-proof`, fd, {
+            headers: { "Content-Type": "multipart/form-data" },
+          });
+          deleteResp = r.data;
+        } catch (primaryErr) {
+          if (deleteDutyDialog.dateStr && deleteDutyDialog.employeeId) {
+            const r = await api.post("/special-events/daily-assignment/delete-with-proof", fd, {
+              headers: { "Content-Type": "multipart/form-data" },
+            });
+            deleteResp = r.data;
+          } else {
+            throw primaryErr;
+          }
+        }
+      } else {
+        const r = await api.post("/special-events/daily-assignment/delete-with-proof", fd, {
+          headers: { "Content-Type": "multipart/form-data" },
+        });
+        deleteResp = r.data;
+      }
       setNotice({
         severity: "success",
-        text: `Duty assignment for ${employeeName || employeeId} on ${dateStr} removed successfully.`,
+        text: `Duty assignment for ${deleteDutyDialog.employeeName || deleteDutyDialog.employeeId} on ${deleteDutyDialog.dateStr} deleted (Denied by Admin).`,
       });
+      if (deleteResp?.threeRejectionAlert) {
+        setThreeRejectionAlertModal({
+          employeeName: deleteDutyDialog.employeeName || deleteDutyDialog.employeeId,
+          employeeId: deleteDutyDialog.employeeId,
+          count: deleteResp.cycleRejectionCount || 3,
+          items: deleteResp.cycleRejections || [],
+          message: deleteResp.alertMessage,
+        });
+      }
+      handleCloseDeleteDutyDialog();
       await loadMatrix();
     } catch (err) {
       setNotice({
         severity: "error",
-        text: err.response?.data?.detail || "Failed to remove duty assignment.",
+        text: err.response?.data?.detail || "Failed to delete duty assignment.",
       });
-    } finally {
-      setLoading(false);
+      setDeleteDutyDialog((prev) => ({ ...prev, submitting: false }));
     }
   };
 
@@ -655,6 +793,12 @@ export default function SpecialRosterMatrix({
   const [previewOnly, setPreviewOnly] = useState(true);
   const [seqRunning, setSeqRunning] = useState(false);
   const [seqResults, setSeqResults] = useState(null);
+  const [simExcludedIds, setSimExcludedIds] = useState([]);
+  const [simSkippedList, setSimSkippedList] = useState([]);
+  const [simOverrides, setSimOverrides] = useState({});
+  const [swapSourceRow, setSwapSourceRow] = useState(null);
+  const [rejectionDetailModal, setRejectionDetailModal] = useState(null);
+  const [threeRejectionAlertModal, setThreeRejectionAlertModal] = useState(null);
 
   // Simulation View States: "calendar" | "members" | "table"
   const [simResultView, setSimResultView] = useState("calendar");
@@ -824,6 +968,9 @@ export default function SpecialRosterMatrix({
         allocationType,
         leaveScope: seqLeaveScope,
         surgePerShift: Number(surgePerShift) || 1,
+        excludedEmployeeIds: simExcludedIds,
+        skippedCandidates: simSkippedList,
+        manualOverrides: simOverrides,
       });
       setSeqResults(data);
       if (data.deniedDuties) {
@@ -1306,52 +1453,9 @@ export default function SpecialRosterMatrix({
     }
   };
 
-  // Release / Remove an existing replacement assignment
-  const handleReleaseReplacement = async (leaveId, empName, dateStr, empId) => {
-    if (!window.confirm(`Release replacement assignment for ${empName}?`)) return;
-    setLoading(true);
-    try {
-      const validLeaveId = leaveId && String(leaveId) !== "undefined" && String(leaveId) !== "null";
-      if (validLeaveId) {
-        await api.delete(`/replacement/assign/${leaveId}`, {
-          params: {
-            date: dateStr || undefined,
-            employeeId: empId || undefined,
-          }
-        });
-      } else if (dateStr && empId) {
-        await api.delete("/special-events/daily-assignment", {
-          params: { date: dateStr, employeeId: empId }
-        });
-      }
-      setNotice({
-        severity: "success",
-        text: `Replacement released for ${empName}. Slot is now open for replacement.`,
-      });
-      await loadMatrix();
-    } catch (err) {
-      if (dateStr && empId) {
-        try {
-          await api.delete("/special-events/daily-assignment", {
-            params: { date: dateStr, employeeId: empId }
-          });
-          setNotice({
-            severity: "success",
-            text: `Replacement assignment removed for ${empName}.`,
-          });
-          await loadMatrix();
-          return;
-        } catch {
-          // ignore fallback
-        }
-      }
-      setNotice({
-        severity: "error",
-        text: err.response?.data?.detail || "Failed to release replacement.",
-      });
-    } finally {
-      setLoading(false);
-    }
+  // Release / Remove an existing replacement assignment via Deny by Admin dialog
+  const handleReleaseReplacement = (leaveId, empName, dateStr, empId, shiftKey = "Replacement") => {
+    handleDeleteDutyAssignment(dateStr, empId, empName, shiftKey, leaveId);
   };
 
   // Handle drop directly on a Replacement Place Slot
@@ -1438,7 +1542,7 @@ export default function SpecialRosterMatrix({
   };
 
   // Run Sequential Allocation from Created Pools & Multi-Department
-  const handleRunSequentialAllocation = async () => {
+  const handleRunSequentialAllocation = async (customExcluded = null, customOverrides = null, customSkipped = null) => {
     if (sourcePool === "departments" && (!sourceDepartments || sourceDepartments.length === 0)) {
       setNotice({
         severity: "error",
@@ -1446,6 +1550,9 @@ export default function SpecialRosterMatrix({
       });
       return;
     }
+    const useExcluded = Array.isArray(customExcluded) ? customExcluded : simExcludedIds;
+    const useOverrides = customOverrides && typeof customOverrides === "object" ? customOverrides : simOverrides;
+    const useSkipped = Array.isArray(customSkipped) ? customSkipped : simSkippedList;
     setSeqRunning(true);
     setSeqResults(null);
     try {
@@ -1461,6 +1568,9 @@ export default function SpecialRosterMatrix({
         allocationType,
         leaveScope: seqLeaveScope,
         surgePerShift: Number(surgePerShift) || 1,
+        excludedEmployeeIds: useExcluded,
+        skippedCandidates: useSkipped,
+        manualOverrides: useOverrides,
       });
       setSeqResults(data);
       if (data.deniedDuties) {
@@ -4143,6 +4253,53 @@ export default function SpecialRosterMatrix({
 
                     {/* VIEW 3: DETAILED ALLOCATIONS TABLE */}
                     {simResultView === "table" && (
+                      <Box sx={{ display: "flex", flexDirection: "column", flexGrow: 1, overflow: "hidden" }}>
+                        {seqResults.previewOnly && (simSkippedList.length > 0 || swapSourceRow) && (
+                          <Stack direction="row" spacing={0.8} alignItems="center" flexWrap="wrap" sx={{ px: 1.5, py: 0.9, bgcolor: "#FFF7ED", borderBottom: "1px solid #FED7AA" }}>
+                            {swapSourceRow && (
+                              <Chip
+                                size="small"
+                                color="info"
+                                label={`Swap mode: Select target row to swap with ${swapSourceRow.name} (${swapSourceRow.date} ${swapSourceRow.shift})`}
+                                onDelete={() => setSwapSourceRow(null)}
+                                sx={{ fontWeight: 800, fontSize: 11 }}
+                              />
+                            )}
+                            {simSkippedList.length > 0 && (
+                              <Typography variant="caption" fontWeight={850} color="#9A3412">
+                                Skipped (4-iter cooldown):
+                              </Typography>
+                            )}
+                            {simSkippedList.map((sk) => (
+                              <Chip
+                                key={sk.employeeId}
+                                size="small"
+                                label={`${sk.name || sk.employeeId} (${sk.employeeId}) · from slot #${sk.skipAfterAllocIndex + 1}`}
+                                onDelete={() => {
+                                  const nextSk = simSkippedList.filter((item) => item.employeeId !== sk.employeeId);
+                                  setSimSkippedList(nextSk);
+                                  handleRunSequentialAllocation([], simOverrides, nextSk);
+                                }}
+                                sx={{ bgcolor: "#FFEDD5", color: "#9A3412", fontWeight: 800, fontSize: 11 }}
+                              />
+                            ))}
+                            {(simSkippedList.length > 0 || Object.keys(simOverrides).length > 0) && (
+                              <Button
+                                size="small"
+                                onClick={() => {
+                                  setSimExcludedIds([]);
+                                  setSimSkippedList([]);
+                                  setSimOverrides({});
+                                  setSwapSourceRow(null);
+                                  handleRunSequentialAllocation([], {}, []);
+                                }}
+                                sx={{ textTransform: "none", fontSize: 11, fontWeight: 800, color: "#9A3412", ml: "auto" }}
+                              >
+                                Reset All
+                              </Button>
+                            )}
+                          </Stack>
+                        )}
                       <TableContainer sx={{ flexGrow: 1, maxHeight: 460 }}>
                         {seqResults.allocations?.length > 0 ? (
                           <Table size="small" stickyHeader>
@@ -4150,12 +4307,15 @@ export default function SpecialRosterMatrix({
                               <TableRow sx={{ bgcolor: "#F1F5F9" }}>
                                 <TableCell sx={{ fontWeight: 900 }}>Date</TableCell>
                                 <TableCell sx={{ fontWeight: 900 }}>Shift</TableCell>
-                                <TableCell sx={{ fontWeight: 900 }}>Duty Level</TableCell>
+                                <TableCell sx={{ fontWeight: 900 }}>Duty / Rejections</TableCell>
                                 <TableCell sx={{ fontWeight: 900 }}>Slot Type</TableCell>
                                 <TableCell sx={{ fontWeight: 900 }}>Target / Replaced</TableCell>
-                                <TableCell sx={{ fontWeight: 900 }}>Allocated Person</TableCell>
+                                <TableCell sx={{ fontWeight: 900 }}>Allocated Person (Move / Reassign)</TableCell>
                                 <TableCell sx={{ fontWeight: 900 }}>Group</TableCell>
                                 <TableCell sx={{ fontWeight: 900 }}>Status</TableCell>
+                                {seqResults.previewOnly && (
+                                  <TableCell sx={{ fontWeight: 900 }} align="center">Action</TableCell>
+                                )}
                               </TableRow>
                             </TableHead>
                             <TableBody>
@@ -4163,6 +4323,8 @@ export default function SpecialRosterMatrix({
                                 const allocGrp = (a.allocatedGroupName && String(a.allocatedGroupName).trim()) || "General";
                                 const grp = getGroupStyle(allocGrp);
                                 const dutyNum = a.dutyNumber || 1;
+                                const rejCnt = Number(a.rejectionCount || 0);
+                                const slotKey = a.slotKey || `${a.date}|${a.shift}|${a.applicantId || ""}`;
 
                                 return (
                                   <TableRow key={idx} hover sx={{ bgcolor: a.status === "Allocated" ? "#FAFCFF" : "#FFFBF0" }}>
@@ -4191,17 +4353,42 @@ export default function SpecialRosterMatrix({
                                       />
                                     </TableCell>
                                     <TableCell>
-                                      <Chip
-                                        size="small"
-                                        label={a.rejectionCount > 0 ? `Duty #${dutyNum} (${a.rejectionCount} Refusals)` : `Duty #${dutyNum}`}
-                                        sx={{
-                                          fontSize: 10.5,
-                                          fontWeight: 800,
-                                          bgcolor: (a.rejectionCount > 0) ? "#FEE2E2" : (dutyNum > 1 ? "#FEF3C7" : "#F0F9FF"),
-                                          color: (a.rejectionCount > 0) ? "#B91C1C" : (dutyNum > 1 ? "#B45309" : "#0369A1"),
-                                          border: (a.rejectionCount > 0) ? "1px solid #FCA5A5" : (dutyNum > 1 ? "1px solid #FCD34D" : "1px solid #BAE6FD"),
-                                        }}
-                                      />
+                                      <Stack direction="row" spacing={0.5} alignItems="center" flexWrap="wrap">
+                                        <Chip
+                                          size="small"
+                                          label={`Duty #${dutyNum}`}
+                                          sx={{
+                                            fontSize: 10.5,
+                                            fontWeight: 800,
+                                            bgcolor: dutyNum > 1 ? "#FEF3C7" : "#F0F9FF",
+                                            color: dutyNum > 1 ? "#B45309" : "#0369A1",
+                                            border: dutyNum > 1 ? "1px solid #FCD34D" : "1px solid #BAE6FD",
+                                          }}
+                                        />
+                                        {rejCnt > 0 && (
+                                          <Tooltip title="Click to view all rejections in current cycle">
+                                            <Chip
+                                              size="small"
+                                              clickable
+                                              onClick={() => setRejectionDetailModal({
+                                                name: a.allocatedEmployeeName,
+                                                employeeId: a.allocatedEmployeeId,
+                                                count: rejCnt,
+                                                items: a.cycleRejections || [],
+                                              })}
+                                              label={`${rejCnt} Rej`}
+                                              sx={{
+                                                fontSize: 10.5,
+                                                fontWeight: 900,
+                                                cursor: "pointer",
+                                                bgcolor: rejCnt >= 3 ? "#DC2626" : "#FEE2E2",
+                                                color: rejCnt >= 3 ? "#FFFFFF" : "#B91C1C",
+                                                border: "1px solid #F87171",
+                                              }}
+                                            />
+                                          </Tooltip>
+                                        )}
+                                      </Stack>
                                     </TableCell>
                                     <TableCell>
                                       <Chip
@@ -4218,11 +4405,33 @@ export default function SpecialRosterMatrix({
                                     </TableCell>
                                     <TableCell>{a.replacedEmployee || a.absenteeName}</TableCell>
                                     <TableCell sx={{ fontWeight: 850, color: "#6D28D9" }}>
-                                      {a.allocatedEmployeeName} ({a.allocatedEmployeeId})
-                                      {a.allocatedDesignation && (
-                                        <Typography variant="caption" display="block" color="#64748B">
-                                          {a.allocatedDesignation}
-                                        </Typography>
+                                      {seqResults.previewOnly && (seqResults.eligibleCandidates || []).length > 0 ? (
+                                        <Select
+                                          size="small"
+                                          value={a.allocatedEmployeeId || ""}
+                                          onChange={(e) => {
+                                            const nextEmp = e.target.value;
+                                            const nextOv = { ...simOverrides, [slotKey]: nextEmp };
+                                            setSimOverrides(nextOv);
+                                            handleRunSequentialAllocation(simExcludedIds, nextOv, simSkippedList);
+                                          }}
+                                          sx={{ minWidth: 210, fontSize: 12, fontWeight: 800, bgcolor: "#FFFFFF" }}
+                                        >
+                                          {(seqResults.eligibleCandidates || []).map((c) => (
+                                            <MenuItem key={c.employeeId} value={c.employeeId} sx={{ fontSize: 12 }}>
+                                              {c.name} ({c.employeeId}) · D{c.dutyCount}{c.rejectionCount > 0 ? ` · ${c.rejectionCount} Rej` : ""}
+                                            </MenuItem>
+                                          ))}
+                                        </Select>
+                                      ) : (
+                                        <>
+                                          {a.allocatedEmployeeName} ({a.allocatedEmployeeId})
+                                          {a.allocatedDesignation && (
+                                            <Typography variant="caption" display="block" color="#64748B">
+                                              {a.allocatedDesignation}
+                                            </Typography>
+                                          )}
+                                        </>
                                       )}
                                     </TableCell>
                                     <TableCell>
@@ -4243,14 +4452,78 @@ export default function SpecialRosterMatrix({
                                     <TableCell>
                                       <Chip
                                         size="small"
-                                        label={a.status}
+                                        label={a.isOverridden ? "Moved" : a.status}
                                         sx={{
-                                          bgcolor: a.status === "Allocated" ? "#DCFCE7" : "#FEF3C7",
-                                          color: a.status === "Allocated" ? "#166534" : "#B45309",
+                                          bgcolor: a.status === "Allocated" ? "#DCFCE7" : (a.isOverridden ? "#DBEAFE" : "#FEF3C7"),
+                                          color: a.status === "Allocated" ? "#166534" : (a.isOverridden ? "#1D4ED8" : "#B45309"),
                                           fontWeight: 800,
                                         }}
                                       />
                                     </TableCell>
+                                    {seqResults.previewOnly && (
+                                      <TableCell align="center">
+                                        <Stack direction="row" spacing={0.5} justifyContent="center">
+                                          <Button
+                                            size="small"
+                                            variant={swapSourceRow?.slotKey === slotKey ? "contained" : "outlined"}
+                                            color={swapSourceRow && swapSourceRow.slotKey !== slotKey ? "info" : "primary"}
+                                            onClick={() => {
+                                              const empId = String(a.allocatedEmployeeId || "").trim();
+                                              if (!empId) return;
+                                              if (!swapSourceRow) {
+                                                setSwapSourceRow({
+                                                  slotKey,
+                                                  employeeId: empId,
+                                                  name: a.allocatedEmployeeName,
+                                                  date: a.date,
+                                                  shift: a.shift,
+                                                });
+                                              } else if (swapSourceRow.slotKey === slotKey) {
+                                                setSwapSourceRow(null);
+                                              } else {
+                                                const nextOv = {
+                                                  ...simOverrides,
+                                                  [swapSourceRow.slotKey]: empId,
+                                                  [slotKey]: swapSourceRow.employeeId,
+                                                };
+                                                setSimOverrides(nextOv);
+                                                setSwapSourceRow(null);
+                                                handleRunSequentialAllocation(simExcludedIds, nextOv, simSkippedList);
+                                              }
+                                            }}
+                                            sx={{ textTransform: "none", fontSize: 11, fontWeight: 800, py: 0.25, px: 0.9 }}
+                                          >
+                                            {swapSourceRow?.slotKey === slotKey
+                                              ? "Cancel"
+                                              : swapSourceRow
+                                                ? "Swap Here"
+                                                : "Swap"}
+                                          </Button>
+                                          <Button
+                                            size="small"
+                                            variant="outlined"
+                                            color="warning"
+                                            onClick={() => {
+                                              const empId = String(a.allocatedEmployeeId || "").trim();
+                                              if (!empId) return;
+                                              const nextSk = [
+                                                ...simSkippedList.filter((item) => item.employeeId !== empId),
+                                                { employeeId: empId, name: a.allocatedEmployeeName || empId, skipAfterAllocIndex: idx },
+                                              ];
+                                              const nextOv = { ...simOverrides };
+                                              delete nextOv[slotKey];
+                                              setSimSkippedList(nextSk);
+                                              setSimOverrides(nextOv);
+                                              setSwapSourceRow(null);
+                                              handleRunSequentialAllocation([], nextOv, nextSk);
+                                            }}
+                                            sx={{ textTransform: "none", fontSize: 11, fontWeight: 800, py: 0.25, px: 0.9 }}
+                                          >
+                                            Skip
+                                          </Button>
+                                        </Stack>
+                                      </TableCell>
+                                    )}
                                   </TableRow>
                                 );
                               })}
@@ -4262,6 +4535,7 @@ export default function SpecialRosterMatrix({
                           </Box>
                         )}
                       </TableContainer>
+                      </Box>
                     )}
 
                     {seqResults.unallocatedSlots?.length > 0 && (
@@ -5018,6 +5292,22 @@ export default function SpecialRosterMatrix({
             <strong>{cancelDenyDialog.dateStr}</strong> for{" "}
             <strong>{cancelDenyDialog.employeeName || cancelDenyDialog.employeeId}</strong>.
           </Typography>
+          <Autocomplete
+            size="small"
+            options={onBehalfOptions}
+            value={cancelDenyDialog.onBehalfOf}
+            onChange={(_, val) => setCancelDenyDialog((prev) => ({ ...prev, onBehalfOf: val }))}
+            getOptionLabel={(opt) => `${opt.name} (${opt.employeeId}) - ${opt.department}`}
+            isOptionEqualToValue={(opt, val) => opt.employeeId === val.employeeId}
+            renderInput={(params) => (
+              <TextField
+                {...params}
+                label="On Behalf Of (Reporting Officer / HOD / Employee)"
+                placeholder="Select officer on whose behalf this is denied..."
+              />
+            )}
+            sx={{ mb: 1.5 }}
+          />
           <TextField
             autoFocus
             fullWidth
@@ -5044,6 +5334,220 @@ export default function SpecialRosterMatrix({
             onClick={handleConfirmCancelDenyWithRemarks}
           >
             {cancelDenyDialog.submitting ? "Submitting..." : "Confirm Cancel / Deny"}
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      {/* Delete Duty (Deny by Admin) with Remarks & Mail Snapshot / PDF Dialog */}
+      <Dialog
+        open={deleteDutyDialog.open}
+        onClose={handleCloseDeleteDutyDialog}
+        onPaste={handleDeleteDutyPaste}
+        fullWidth
+        maxWidth="sm"
+      >
+        <DialogTitle sx={{ fontWeight: 900, color: "#991B1B" }}>
+          Delete Duty (Deny by Admin)
+        </DialogTitle>
+        <DialogContent dividers>
+          <Typography variant="body2" sx={{ mb: 1.5, color: "#334155" }}>
+            Removing <strong>{deleteDutyDialog.shiftKey}</strong> duty on{" "}
+            <strong>{deleteDutyDialog.dateStr}</strong> for{" "}
+            <strong>{deleteDutyDialog.employeeName || deleteDutyDialog.employeeId}</strong>.
+            This will mark the duty as <strong>Denied by Admin</strong> and exclude them from this date.
+          </Typography>
+          <Autocomplete
+            size="small"
+            options={onBehalfOptions}
+            value={deleteDutyDialog.onBehalfOf}
+            onChange={(_, val) => setDeleteDutyDialog((prev) => ({ ...prev, onBehalfOf: val }))}
+            getOptionLabel={(opt) => `${opt.name} (${opt.employeeId}) - ${opt.department}`}
+            isOptionEqualToValue={(opt, val) => opt.employeeId === val.employeeId}
+            renderInput={(params) => (
+              <TextField
+                {...params}
+                label="On Behalf Of (Reporting Officer / HOD / Employee)"
+                placeholder="Leave blank for routine Admin delete, or select officer..."
+              />
+            )}
+            sx={{ mb: 1.5 }}
+          />
+          <TextField
+            autoFocus
+            fullWidth
+            multiline
+            minRows={3}
+            label="Remarks / Denial Reason (Optional)"
+            placeholder="e.g., Mail received from HOD / Urgent departmental work (Ctrl+V to paste mail snapshot below)"
+            value={deleteDutyDialog.reason}
+            onChange={(e) => setDeleteDutyDialog((prev) => ({ ...prev, reason: e.target.value }))}
+            sx={{ mb: 2 }}
+          />
+          <Box
+            sx={{
+              p: 1.5,
+              border: "1px dashed #94A3B8",
+              borderRadius: 2,
+              bgcolor: "#F8FAFC",
+            }}
+          >
+            <Stack direction="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" gap={1}>
+              <Box>
+                <Typography variant="caption" sx={{ fontWeight: 700, color: "#1E293B", display: "block" }}>
+                  Upload Mail Snapshot or Supporting Document (Image / PDF)
+                </Typography>
+                <Typography variant="caption" sx={{ color: "#64748B" }}>
+                  Optional · PNG, JPG, WEBP, or PDF (max 10 MB) · Tip: Press Ctrl+V to paste a screenshot
+                </Typography>
+              </Box>
+              <Button
+                variant="outlined"
+                component="label"
+                size="small"
+                disabled={deleteDutyDialog.submitting}
+              >
+                {deleteDutyDialog.file ? "Change File" : "Choose File"}
+                <input
+                  type="file"
+                  hidden
+                  accept=".png,.jpg,.jpeg,.webp,.pdf,image/png,image/jpeg,image/webp,application/pdf"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) handleDeleteDutyFileSelect(f);
+                    e.target.value = "";
+                  }}
+                />
+              </Button>
+            </Stack>
+            {deleteDutyDialog.file && (
+              <Box sx={{ mt: 1.5 }}>
+                <Stack direction="row" alignItems="center" justifyContent="space-between" gap={1}>
+                  <Chip
+                    size="small"
+                    color="primary"
+                    variant="outlined"
+                    label={`${deleteDutyDialog.file.name} (${Math.max(1, Math.round(deleteDutyDialog.file.size / 1024))} KB)`}
+                  />
+                  <Button
+                    size="small"
+                    color="error"
+                    onClick={() => {
+                      if (deleteDutyDialog.previewUrl) {
+                        URL.revokeObjectURL(deleteDutyDialog.previewUrl);
+                      }
+                      setDeleteDutyDialog((prev) => ({ ...prev, file: null, previewUrl: "" }));
+                    }}
+                  >
+                    Remove
+                  </Button>
+                </Stack>
+                {deleteDutyDialog.previewUrl && (
+                  <Box
+                    component="img"
+                    src={deleteDutyDialog.previewUrl}
+                    alt="Mail snapshot preview"
+                    sx={{
+                      mt: 1,
+                      maxHeight: 200,
+                      maxWidth: "100%",
+                      borderRadius: 1,
+                      border: "1px solid #CBD5E1",
+                      objectFit: "contain",
+                    }}
+                  />
+                )}
+              </Box>
+            )}
+          </Box>
+        </DialogContent>
+        <DialogActions>
+          <Button disabled={deleteDutyDialog.submitting} onClick={handleCloseDeleteDutyDialog}>
+            Cancel
+          </Button>
+          <Button
+            variant="contained"
+            color="error"
+            disabled={deleteDutyDialog.submitting}
+            onClick={handleConfirmDeleteDutyAssignment}
+          >
+            {deleteDutyDialog.submitting ? "Deleting..." : "Confirm Delete (Deny by Admin)"}
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      {/* Cycle Rejections Detail Modal */}
+      <Dialog
+        open={Boolean(rejectionDetailModal)}
+        onClose={() => setRejectionDetailModal(null)}
+        maxWidth="md"
+        fullWidth
+      >
+        <DialogTitle sx={{ fontWeight: 900, color: "#991B1B" }}>
+          Cycle Rejections — {rejectionDetailModal?.name} ({rejectionDetailModal?.employeeId}) · {rejectionDetailModal?.count || 0} Rejection(s)
+        </DialogTitle>
+        <DialogContent dividers>
+          {(rejectionDetailModal?.items || []).length > 0 ? (
+            <Table size="small">
+              <TableHead>
+                <TableRow sx={{ bgcolor: "#FEF2F2" }}>
+                  <TableCell sx={{ fontWeight: 800 }}>Date</TableCell>
+                  <TableCell sx={{ fontWeight: 800 }}>Duty / Shift</TableCell>
+                  <TableCell sx={{ fontWeight: 800 }}>Denied By</TableCell>
+                  <TableCell sx={{ fontWeight: 800 }}>Reason</TableCell>
+                  <TableCell sx={{ fontWeight: 800 }}>Recorded On</TableCell>
+                </TableRow>
+              </TableHead>
+              <TableBody>
+                {rejectionDetailModal.items.map((it, rIdx) => (
+                  <TableRow key={rIdx}>
+                    <TableCell sx={{ fontWeight: 700 }}>{it.date || "-"}</TableCell>
+                    <TableCell>{it.duty || "-"}</TableCell>
+                    <TableCell>{it.deniedBy || "-"}</TableCell>
+                    <TableCell>{it.reason || "-"}</TableCell>
+                    <TableCell sx={{ fontSize: 11, color: "#64748B" }}>
+                      {it.timestamp ? String(it.timestamp).slice(0, 19).replace("T", " ") : "-"}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          ) : (
+            <Typography variant="body2" color="text.secondary">
+              No detailed rejection entries found in current cycle.
+            </Typography>
+          )}
+        </DialogContent>
+        <DialogActions>
+          <Button variant="contained" onClick={() => setRejectionDetailModal(null)}>
+            Close
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      {/* 3-Rejection Reporting Officer Alert Dialog */}
+      <Dialog
+        open={Boolean(threeRejectionAlertModal)}
+        onClose={() => setThreeRejectionAlertModal(null)}
+        maxWidth="sm"
+        fullWidth
+      >
+        <DialogTitle sx={{ fontWeight: 900, bgcolor: "#FEF2F2", color: "#991B1B" }}>
+          3-Rejection Cycle Alert (4-Iteration Cooldown)
+        </DialogTitle>
+        <DialogContent dividers>
+          <Alert severity="warning" sx={{ mb: 2, fontWeight: 700 }}>
+            {threeRejectionAlertModal?.message ||
+              `${threeRejectionAlertModal?.employeeName} has reached ${threeRejectionAlertModal?.count || 3} rejections in the current cycle and will be deferred for 4 iterations.`}
+          </Alert>
+          {(threeRejectionAlertModal?.items || []).map((it, i) => (
+            <Typography key={i} variant="caption" display="block" sx={{ py: 0.4, borderBottom: "1px solid #F1F5F9" }}>
+              <b>{it.date}</b> ({it.duty || "Shift"}) — {it.reason || "No reason"} <i>[{it.deniedBy || "Officer"}]</i>
+            </Typography>
+          ))}
+        </DialogContent>
+        <DialogActions>
+          <Button variant="contained" color="error" onClick={() => setThreeRejectionAlertModal(null)}>
+            Acknowledge
           </Button>
         </DialogActions>
       </Dialog>

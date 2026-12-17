@@ -195,13 +195,22 @@ def _otp_matches(otp, salt_value, digest_value):
         return False
 
 
+_lan_host_cache: dict[str, tuple[float, tuple[str, str]]] = {}
+
+
 def _resolve_lan_host_and_user(client_ip: str) -> tuple[str, str]:
-    """Best-effort LAN PC hostname and NetBIOS Windows username lookup with strict <1s timeout."""
+    """Best-effort LAN PC hostname and NetBIOS Windows username lookup with 5m cache and <0.35s timeout."""
     if not client_ip or client_ip in {"127.0.0.1", "::1", "localhost"}:
         if client_ip in {"127.0.0.1", "::1", "localhost"}:
             import socket as _sock
             return _sock.gethostname(), os.environ.get("USERNAME") or ""
         return "", ""
+
+    import time as _time
+    now_ts = _time.monotonic()
+    cached = _lan_host_cache.get(client_ip)
+    if cached and (now_ts - cached[0]) < 300:
+        return cached[1]
 
     import socket as _sock
     import subprocess as _sp
@@ -225,7 +234,7 @@ def _resolve_lan_host_and_user(client_ip: str) -> tuple[str, str]:
             out = _sp.check_output(
                 ["nbtstat", "-A", client_ip],
                 stderr=_sp.DEVNULL,
-                timeout=0.8,
+                timeout=0.35,
                 text=True,
                 encoding="utf-8",
                 errors="ignore",
@@ -249,11 +258,11 @@ def _resolve_lan_host_and_user(client_ip: str) -> tuple[str, str]:
         f_dns = pool.submit(_dns_lookup)
         f_nbt = pool.submit(_nbt_lookup)
         try:
-            pc_name = f_dns.result(timeout=0.8) or ""
+            pc_name = f_dns.result(timeout=0.35) or ""
         except Exception:
             pc_name = ""
         try:
-            nbt_host, win_user = f_nbt.result(timeout=0.8)
+            nbt_host, win_user = f_nbt.result(timeout=0.35)
             if not pc_name and nbt_host:
                 pc_name = nbt_host
         except Exception:
@@ -261,6 +270,7 @@ def _resolve_lan_host_and_user(client_ip: str) -> tuple[str, str]:
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
+    _lan_host_cache[client_ip] = (now_ts, (pc_name, win_user))
     return pc_name, win_user
 
 

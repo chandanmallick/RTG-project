@@ -79,9 +79,20 @@ def organization_snapshot(employee: dict, *, end_date=None, reason=None):
     }
 
 
+_org_resolve_cache: dict[tuple, tuple[float, dict]] = {}
+
+
 def resolve_employee_organization(function_ids=None, employee_id=None):
-    """Resolve employee hierarchy only from the Organization Master."""
+    """Resolve employee hierarchy only from the Organization Master (15s TTL cache)."""
+    import copy as _copy
+    import time as _time
+
     employee_id = str(employee_id or "").strip()
+    cache_key = (tuple(normalize_list(function_ids)), employee_id)
+    now_ts = _time.monotonic()
+    cached = _org_resolve_cache.get(cache_key)
+    if cached and (now_ts - cached[0]) < 15.0:
+        return _copy.deepcopy(cached[1])
     units = list(organization_unit_collection.find({"isActive": {"$ne": False}}))
     unit_by_id = {str(unit["_id"]): unit for unit in units}
     active_employee_ids = {
@@ -259,7 +270,7 @@ def resolve_employee_organization(function_ids=None, employee_id=None):
             value for value in intermediary_candidates if value not in reporting_ids
         ]
 
-    return {
+    _org_res = {
         "manualFunctionIds": manual_function_ids,
         "roleFunctionIds": role_function_ids,
         "functionIds": selected_function_ids,
@@ -279,7 +290,8 @@ def resolve_employee_organization(function_ids=None, employee_id=None):
         "isShiftGroupSic": employee_is_shift_group_sic,
         "organizationLeaveApprovalLevels": leave_approval_levels or 2,
     }
-
+    _org_resolve_cache[cache_key] = (now_ts, _copy.deepcopy(_org_res))
+    return _org_res
 
 def sync_employee_organization():
     for employee in employee_collection.find({}):

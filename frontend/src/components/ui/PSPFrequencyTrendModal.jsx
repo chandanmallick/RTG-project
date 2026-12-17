@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { RefreshCw, X } from "lucide-react";
 import {
   CartesianGrid,
@@ -18,11 +19,17 @@ const formatDate = (dateStr) => {
   return dt.toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" });
 };
 
-const formatFreq = (value) => {
+const formatMetric = (value, decimals = 2) => {
   const parsed = Number(value);
   if (!Number.isFinite(parsed)) return "-";
-  return parsed.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return parsed.toLocaleString("en-IN", { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
 };
+
+const METRIC_MODES = [
+  { id: "freq", label: "Max / Min / Avg (Hz)", decimals: 2 },
+  { id: "fvi", label: "FVI", decimals: 4 },
+  { id: "sd", label: "Standard Deviation (SD)", decimals: 4 },
+];
 
 export default function PSPFrequencyTrendModal({
   open,
@@ -36,7 +43,17 @@ export default function PSPFrequencyTrendModal({
   onEndDateChange,
   onLoad,
 }) {
+  const [metricMode, setMetricMode] = useState("freq");
+
   if (!open) return null;
+
+  const activeMode = METRIC_MODES.find((m) => m.id === metricMode) || METRIC_MODES[0];
+  const activeSeries =
+    metricMode === "fvi"
+      ? [{ key: "fvi", label: "FVI (Frequency Variation Index)", color: "#7C3AED" }]
+      : metricMode === "sd"
+        ? [{ key: "standard_deviation", label: "Standard Deviation (SD)", color: "#D97706" }]
+        : data?.series || [];
 
   return (
     <div
@@ -75,6 +92,18 @@ export default function PSPFrequencyTrendModal({
                 <RefreshCw size={14} className={loading ? "animate-spin-custom" : ""} />
                 <span>Load Trend</span>
               </button>
+              <div className="btn-group ms-auto" role="group" aria-label="Frequency metric selector">
+                {METRIC_MODES.map((mode) => (
+                  <button
+                    key={mode.id}
+                    type="button"
+                    className={`btn btn-sm ${metricMode === mode.id ? "theme-btn-primary" : "theme-btn-outline"}`}
+                    onClick={() => setMetricMode(mode.id)}
+                  >
+                    {mode.label}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div className="rounded-3 border bg-white p-2" style={{ height: "420px" }}>
@@ -94,10 +123,16 @@ export default function PSPFrequencyTrendModal({
                   <LineChart data={data.data} margin={{ top: 12, right: 20, left: 0, bottom: 8 }}>
                     <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
                     <XAxis dataKey="date" tickFormatter={formatDate} tick={{ fontSize: 11 }} />
-                    <YAxis domain={["dataMin - 0.05", "dataMax + 0.05"]} tick={{ fontSize: 11 }} />
-                    <Tooltip labelFormatter={formatDate} formatter={(value, name) => [formatFreq(value), name]} />
+                    <YAxis
+                      domain={metricMode === "freq" ? ["dataMin - 0.05", "dataMax + 0.05"] : ["auto", "auto"]}
+                      tick={{ fontSize: 11 }}
+                    />
+                    <Tooltip
+                      labelFormatter={formatDate}
+                      formatter={(value, name) => [formatMetric(value, activeMode.decimals), name]}
+                    />
                     <Legend />
-                    {(data.series || []).map((series) => (
+                    {activeSeries.map((series) => (
                       <Line
                         key={series.key}
                         type="monotone"
@@ -105,7 +140,7 @@ export default function PSPFrequencyTrendModal({
                         name={series.label}
                         stroke={series.color}
                         strokeWidth={2.2}
-                        dot={{ r: 2 }}
+                        dot={data.data.length <= 180 ? { r: 2 } : false}
                         connectNulls
                       />
                     ))}

@@ -407,11 +407,13 @@ def parse_psp_excel(filepath: str, fallback_date: str) -> Dict[str, Any]:
         s, e = bounds["3A"]
         current_state = ""
         cmap: Dict[str, Optional[int]] = {}
+        current_group_indices: List[int] = []
         for r in range(s + 1, e):
             col0 = str(_safe_cell(sh, r, 0) or "").strip()
             row_vals = [c for c in range(1, sh.ncols) if str(_safe_cell(sh, r, c) or "").strip() != ""]
             if col0 and not row_vals and col0.upper() not in ("STATION/CONSTITUENTS",):
                 current_state = _canon_state(col0)
+                current_group_indices = []
                 continue
             if "INST. CAPACITY" in " ".join(str(_safe_cell(sh, r, c) or "").upper() for c in range(sh.ncols)):
                 cmap = _discover_col_map(sh, r, min(e, r + 4), {
@@ -430,6 +432,28 @@ def parse_psp_excel(filepath: str, fallback_date: str) -> Dict[str, Any]:
                 continue
             col0_u = col0.upper()
             if (col0_u.startswith("SUB-TOTAL") or col0_u.startswith("TOTAL ")) and "(" not in col0_u:
+                is_thermal_grp = ("THERMAL" in col0_u) or ("CESC" in col0_u)
+                if "THERMAL" in col0_u:
+                    fuel_cat = "THERMAL"
+                elif "CESC" in col0_u:
+                    fuel_cat = "CESC"
+                elif "HYDEL" in col0_u or "HYDRO" in col0_u:
+                    fuel_cat = "HYDEL"
+                elif "RES" in col0_u:
+                    fuel_cat = "RES"
+                elif "CPP" in col0_u:
+                    fuel_cat = "CPP_IMPORT"
+                elif "OTHER" in col0_u:
+                    fuel_cat = "OTHERS"
+                else:
+                    fuel_cat = None
+                if fuel_cat and current_group_indices:
+                    for idx in current_group_indices:
+                        result["section_3a"][idx]["fuel_category"] = fuel_cat
+                        result["section_3a"][idx]["is_thermal"] = is_thermal_grp
+                    current_group_indices = []
+                elif not fuel_cat:
+                    current_group_indices = []
                 result["section_3a_subtotals"].append({
                     "state": current_state,
                     "label": col0_u,
@@ -440,14 +464,18 @@ def parse_psp_excel(filepath: str, fallback_date: str) -> Dict[str, Any]:
                 continue
             station_key, parsed_cap = _canon_station(col0)
             inst_cap = _clean_num(_safe_cell(sh, r, cmap.get("inst_cap")))
+            current_group_indices.append(len(result["section_3a"]))
             result["section_3a"].append({
                 "state": current_state,
                 "raw_name": col0,
                 "station_key": station_key,
+                "fuel_category": None,
+                "is_thermal": "THERMAL" in station_key.upper(),
                 "installed_capacity": inst_cap if inst_cap is not None else (parsed_cap or 0.0),
                 "peak_mw": _clean_num_zero(_safe_cell(sh, r, cmap.get("peak"))),
                 "off_peak_mw": _clean_num_zero(_safe_cell(sh, r, cmap.get("off_peak"))),
                 "day_peak_mw": _clean_num_zero(_safe_cell(sh, r, cmap.get("day_peak"))),
+                "day_peak_raw": _clean_num(_safe_cell(sh, r, cmap.get("day_peak"))),
                 "min_gen_mw": _clean_num(_safe_cell(sh, r, cmap.get("min_gen"))),
                 "net_mu": _clean_num_zero(_safe_cell(sh, r, cmap.get("net_mu"))),
                 "gross_mu": _clean_num_zero(_safe_cell(sh, r, cmap.get("gross_mu"))),
@@ -489,6 +517,7 @@ def parse_psp_excel(filepath: str, fallback_date: str) -> Dict[str, Any]:
                 "peak_mw": _clean_num_zero(_safe_cell(sh, r, cmap.get("peak"))),
                 "off_peak_mw": _clean_num_zero(_safe_cell(sh, r, cmap.get("off_peak"))),
                 "day_peak_mw": _clean_num_zero(_safe_cell(sh, r, cmap.get("day_peak"))),
+                "day_peak_raw": _clean_num(_safe_cell(sh, r, cmap.get("day_peak"))),
                 "min_gen_mw": _clean_num(_safe_cell(sh, r, cmap.get("min_gen"))),
                 "schd_mu": _clean_num(_safe_cell(sh, r, cmap.get("schd_mu"))),
                 "gross_mu": _clean_num_zero(_safe_cell(sh, r, cmap.get("gross_mu"))),
@@ -934,12 +963,17 @@ def run_psp_excel_deep_check(db: Any, target_date_str: str) -> Dict[str, Any]:
         return round(matched_mw, 2), ", ".join(matched_names)
 
     # --- 3. Section 3A Checks ---
+    BYPASSED_3A_GENERATORS = {"MACHKUND", "PURULIA PSP"}
     checks_3a: List[Dict[str, Any]] = []
     for row in parsed["section_3a"]:
+        station_u = str(row.get("station_key") or "").upper()
+        is_bypassed_gen = any(bg in station_u for bg in BYPASSED_3A_GENERATORS)
         inst_cap = row["installed_capacity"]
         peak_mw = row["peak_mw"]
         off_peak_mw = row["off_peak_mw"]
-        day_peak_mw = row["day_peak_mw"]
+        day_peak_raw = row.get("day_peak_raw")
+        has_day_peak = day_peak_raw is not None
+        day_peak_mw = day_peak_raw
         avg_mw = row["avg_mw"]
         min_gen_mw = row.get("min_gen_mw")
         gross_mu = row["gross_mu"]
@@ -948,20 +982,26 @@ def run_psp_excel_deep_check(db: Any, target_date_str: str) -> Dict[str, Any]:
         outage_mw, outage_units = _calc_outage_mw(row["state"], row["station_key"])
         cap_on_bar = round(max(0.0, inst_cap - outage_mw), 2) if inst_cap > 0 else 0.0
 
-        chk_day_peak_ge = (
+        chk_day_peak_ge = True if (is_bypassed_gen or not has_day_peak) else (
             day_peak_mw + 0.5 >= peak_mw
             and day_peak_mw + 0.5 >= off_peak_mw
             and day_peak_mw + 0.5 >= avg_mw
         )
-        chk_gross_gt_net = True if net_mu <= 0 else (gross_mu > net_mu)
-        chk_day_peak_gt_min = True if (min_gen_mw is None or min_gen_mw <= 0) else (day_peak_mw > min_gen_mw)
-        chk_cap_on_bar = True if cap_on_bar <= 0 else (day_peak_mw <= cap_on_bar + 0.5)
+        is_thermal = bool(row.get("is_thermal")) or ("THERMAL" in station_u)
+        if is_bypassed_gen or net_mu <= 0:
+            chk_gross_gt_net = True
+        elif is_thermal:
+            chk_gross_gt_net = round(gross_mu, 4) > round(net_mu, 4)
+        else:
+            chk_gross_gt_net = round(gross_mu, 4) >= round(net_mu, 4)
+        chk_day_peak_gt_min = True if (is_bypassed_gen or not has_day_peak or min_gen_mw is None or min_gen_mw <= 0) else (day_peak_mw > min_gen_mw)
+        chk_cap_on_bar = True if (is_bypassed_gen or not has_day_peak or cap_on_bar <= 0) else (day_peak_mw <= cap_on_bar + 0.5)
 
         reasons = []
         if not chk_day_peak_ge:
             reasons.append("Day Peak < Peak/Off-Peak/Avg")
         if not chk_gross_gt_net:
-            reasons.append("Gross MU <= Net MU")
+            reasons.append("Gross MU <= Net MU (Thermal)" if is_thermal else "Gross MU < Net MU")
         if not chk_day_peak_gt_min:
             reasons.append("Day Peak <= Min Gen")
         if not chk_cap_on_bar:
@@ -972,6 +1012,8 @@ def run_psp_excel_deep_check(db: Any, target_date_str: str) -> Dict[str, Any]:
             "state": row["state"],
             "station": row["station_key"],
             "raw_name": row["raw_name"],
+            "fuel_category": row.get("fuel_category"),
+            "is_thermal": is_thermal,
             "inst_cap": inst_cap,
             "outage_mw": outage_mw,
             "outage_units": outage_units,
@@ -988,6 +1030,7 @@ def run_psp_excel_deep_check(db: Any, target_date_str: str) -> Dict[str, Any]:
             "chk_day_peak_gt_min": chk_day_peak_gt_min,
             "chk_cap_on_bar": chk_cap_on_bar,
             "overall_ok": overall_ok,
+            "bypassed": is_bypassed_gen,
             "reasons": reasons,
             "day_peak_7d_series": trend_peak_map.get((row["state"], row["station_key"]), []),
             "net_mu_7d_series": trend_energy_map.get((row["state"], row["station_key"]), []),
@@ -1131,6 +1174,15 @@ def run_psp_excel_deep_check(db: Any, target_date_str: str) -> Dict[str, Any]:
     shortage_cc = build_shortage_excel_crosscheck(db, target_date_str)
     sc_by_state = {r["state"]: r for r in (shortage_cc.get("rows") or [])}
 
+    def _within_pct(v1: float, v2: Optional[float], pct: float = 2.0) -> Tuple[bool, Optional[float]]:
+        if v2 is None:
+            return False, None
+        denom = max(abs(v1), abs(v2))
+        if denom < 1e-6:
+            return True, 0.0
+        err_pct = round(abs(v1 - v2) / denom * 100.0, 2)
+        return err_pct <= pct, err_pct
+
     checks_2a_crosscheck: List[Dict[str, Any]] = []
     for row2a in parsed["section_2a"]:
         st = row2a["state"]
@@ -1139,12 +1191,12 @@ def run_psp_excel_deep_check(db: Any, target_date_str: str) -> Dict[str, Any]:
         sch_2a = round(row2a["drawal_schedule"], 3)
         sch_cv = curve_sched_net.get(st)
         sch_diff = round(sch_2a - sch_cv, 3) if sch_cv is not None else None
-        sch_ok = (sch_diff is not None) and abs(sch_diff) <= 0.25
+        sch_ok, sch_err_pct = _within_pct(sch_2a, sch_cv, 2.0)
 
         drw_2a = round(row2a["actual_drawal"], 3)
         drw_cv = curve_drawal.get(st)
         drw_diff = round(drw_2a - drw_cv, 3) if drw_cv is not None else None
-        drw_ok = (drw_diff is not None) and abs(drw_diff) <= 0.25
+        drw_ok, drw_err_pct = _within_pct(drw_2a, drw_cv, 2.0)
 
         sc_row = sc_by_state.get(st, {})
         ex_mu = sc_row.get("excel_mu")
@@ -1171,10 +1223,12 @@ def run_psp_excel_deep_check(db: Any, target_date_str: str) -> Dict[str, Any]:
             "sch_2a": sch_2a,
             "sch_curve": sch_cv,
             "sch_diff": sch_diff,
+            "sch_err_pct": sch_err_pct,
             "sch_ok": sch_ok,
             "drw_2a": drw_2a,
             "drw_curve": drw_cv,
             "drw_diff": drw_diff,
+            "drw_err_pct": drw_err_pct,
             "drw_ok": drw_ok,
             "shortage_2a": row2a["shortage"],
             "shortage_excel_mu": ex_mu,

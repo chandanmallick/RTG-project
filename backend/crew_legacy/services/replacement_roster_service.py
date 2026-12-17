@@ -14,6 +14,7 @@ from crew_legacy.database.database_mongo import (
     organization_unit_collection,
     replacement_roster_config_collection,
     replacement_rejection_audit_collection,
+    sequential_pool_exclusions_collection,
     compensatory_off_collection,
     training_nomination_history_collection,
     sports_application_collection,
@@ -669,6 +670,136 @@ def count_allocations_since_denial(candidate_id: str, pool_type: str = "SIC", de
     return subsequent
 
 
+
+def get_candidate_cycle_rejections(
+    candidate_id: str,
+    pool_type: str = "Shift Engineer",
+    config: dict = None,
+    extra_allocations: int = 0,
+) -> Dict[str, Any]:
+    """
+    Returns rejections in the candidate's current duty cycle (since their latest
+    completed/assigned replacement duty) and evaluates the 3-rejection cooldown rule:
+    - Cooldown ONLY triggers once a candidate has >= 3 rejections in the current cycle.
+    - Once triggered, the candidate is deferred for `denialCooldownIterations` (default 4)
+      subsequent allocations in their pool.
+    """
+    cid = clean_id(candidate_id)
+    cfg = config or get_replacement_roster_config()
+    cooldown_target = int(cfg.get("denialCooldownIterations") or 4)
+    if cooldown_target < 4 and cfg.get("denialCooldownIterations") is None:
+        cooldown_target = 4
+
+    # Find latest replacement duty in employee_daily_collection to anchor the current cycle
+    latest_rep = employee_daily_collection.find_one(
+        {"employeeId": cid, "replacementDuty": True},
+        sort=[("date", -1), ("updatedAt", -1)],
+    )
+    cycle_anchor_dt = None
+    cycle_anchor_date = ""
+    if latest_rep:
+        cycle_anchor_date = str(latest_rep.get("date") or "")
+        raw_ts = latest_rep.get("allocatedAt") or latest_rep.get("updatedAt") or latest_rep.get("_id").generation_time
+        if isinstance(raw_ts, datetime):
+            cycle_anchor_dt = raw_ts.replace(tzinfo=timezone.utc) if raw_ts.tzinfo is None else raw_ts
+
+    def _to_utc(val):
+        if isinstance(val, datetime):
+            return val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val
+        if isinstance(val, str) and val.strip():
+            try:
+                dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+                return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+            except Exception:
+                return None
+        return None
+
+    raw_denials = []
+    seen_keys = set()
+
+    for d in duty_denial_collection.find({"employeeId": cid}).sort("createdAt", -1):
+        d_date = str(d.get("date") or "").strip()
+        d_reason = str(d.get("reason") or d.get("remarks") or "").strip()
+        d_ts = _to_utc(d.get("createdAt") or d.get("updatedAt") or (d.get("_id").generation_time if d.get("_id") else None))
+        key = (d_date, d_reason[:80].lower())
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        raw_denials.append({
+            "date": d_date,
+            "duty": str(d.get("assignedDuty") or d.get("shift") or ""),
+            "reason": d_reason,
+            "deniedBy": str(d.get("deniedByName") or d.get("deniedBy") or ""),
+            "deniedByRole": str(d.get("deniedByRole") or ""),
+            "timestamp": d_ts,
+            "source": "duty_denial",
+            "_raw": d,
+        })
+
+    for n in duty_notification_collection.find({"employeeId": cid, "status": {"$in": ["Denied", "DENIED"]}}).sort("updatedAt", -1):
+        n_date = str(n.get("date") or "").strip()
+        n_reason = str(n.get("reason") or "").strip()
+        n_ts = _to_utc(n.get("updatedAt") or n.get("createdAt") or (n.get("_id").generation_time if n.get("_id") else None))
+        key = (n_date, n_reason[:80].lower())
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        raw_denials.append({
+            "date": n_date,
+            "duty": str(n.get("assignedDuty") or n.get("shift") or ""),
+            "reason": n_reason,
+            "deniedBy": str(n.get("deniedByName") or n.get("deniedBy") or ""),
+            "deniedByRole": str(n.get("deniedByRole") or ""),
+            "timestamp": n_ts,
+            "source": "duty_notification",
+            "_raw": n,
+        })
+
+    cycle_denials = []
+    for item in raw_denials:
+        if cycle_anchor_dt and item["timestamp"]:
+            if item["timestamp"] <= cycle_anchor_dt:
+                continue
+        elif cycle_anchor_date and item["date"]:
+            if item["date"] < cycle_anchor_date:
+                continue
+        cycle_denials.append(item)
+
+    cycle_denials.sort(key=lambda x: str(x["timestamp"] or x["date"] or ""), reverse=True)
+    cycle_count = len(cycle_denials)
+
+    is_deferred = False
+    allocs = 0
+    rem = 0
+    if cycle_count >= 3:
+        trigger_doc = cycle_denials[0]["_raw"]
+        allocs = count_allocations_since_denial(cid, pool_type, trigger_doc) + int(extra_allocations or 0)
+        is_deferred = allocs < cooldown_target
+        rem = max(0, cooldown_target - allocs)
+
+    items_out = [
+        {
+            "date": it["date"],
+            "duty": it["duty"],
+            "reason": it["reason"],
+            "deniedBy": it["deniedBy"],
+            "deniedByRole": it["deniedByRole"],
+            "timestamp": it["timestamp"].isoformat() if isinstance(it["timestamp"], datetime) else str(it["timestamp"] or ""),
+        }
+        for it in cycle_denials
+    ]
+    return {
+        "count": cycle_count,
+        "items": items_out,
+        "cooldownTriggered": cycle_count >= 3,
+        "cooldownTarget": cooldown_target,
+        "allocationsSinceDenial": allocs,
+        "isDeferred": is_deferred,
+        "deferralRemaining": rem,
+        "latestDenial": items_out[0] if items_out else None,
+    }
+
+
 def set_denial_cooldown_iterations(iterations: int, user: dict = None) -> Dict[str, Any]:
     """
     Sets the number of pool allocation iterations a candidate is deferred following a denial (2 or 3).
@@ -693,7 +824,7 @@ def get_employee_duty_matrix(month: str = None) -> Dict[str, Any]:
     denials, and rejection counters for all candidates in both pools.
     """
     config = get_replacement_roster_config()
-    cooldown_target = int(config.get("denialCooldownIterations") or 2)
+    cooldown_target = int(config.get("denialCooldownIterations") or 4)
     rejection_counters = config.get("rejectionCounters") or {}
 
     sic_pool = config.get("sicPool") or []
@@ -904,38 +1035,32 @@ def get_employee_duty_matrix(month: str = None) -> Dict[str, Any]:
         entry["dutiesByType"] = entry.get("dutyTypeBreakdown", {})
         entry["dutyDates"] = [d["date"] for d in entry.get("duties", []) if d.get("date")]
 
-        # Denial deferral cooldown check
-        latest_denial = duty_denial_collection.find_one({"employeeId": eid}, sort=[("createdAt", -1)])
-        if not latest_denial:
-            latest_denial = duty_notification_collection.find_one({"employeeId": eid, "status": "Denied"}, sort=[("updatedAt", -1)])
-
-        if latest_denial:
-            pool_type = entry.get("pool") or "SIC"
-            allocs = count_allocations_since_denial(eid, pool_type, latest_denial)
-            is_def = (allocs < cooldown_target)
-            rem = max(0, cooldown_target - allocs)
-            denial_ts_val = latest_denial.get("createdAt") or latest_denial.get("updatedAt")
+        # Denial deferral cooldown check (triggers at >=3 rejections in current cycle -> 4 iterations)
+        pool_type = entry.get("pool") or "SIC"
+        rej_info = get_candidate_cycle_rejections(eid, pool_type, config=config)
+        entry["cycleRejectionCount"] = rej_info["count"]
+        entry["cycleRejections"] = rej_info["items"]
+        entry["denialCooldownIterations"] = rej_info["cooldownTarget"]
+        if rej_info["count"] > 0:
             entry["hasRecentDenial"] = True
-            entry["latestDenial"] = {
-                "date": latest_denial.get("date"),
-                "duty": latest_denial.get("assignedDuty"),
-                "reason": latest_denial.get("reason"),
-                "timestamp": denial_ts_val.isoformat() if isinstance(denial_ts_val, datetime) else str(denial_ts_val or ""),
-            }
-            entry["allocationsSinceDenial"] = allocs
-            entry["denialCooldownIterations"] = cooldown_target
-            entry["isDeferred"] = is_def
-            entry["deferralRemaining"] = rem
-            entry["deferralStatus"] = (
-                f"Deferred ({allocs}/{cooldown_target} iters · {rem} remaining)"
-                if is_def
-                else f"Re-eligible ({allocs}/{cooldown_target} iters completed)"
-            )
+            entry["latestDenial"] = rej_info["latestDenial"]
+            entry["allocationsSinceDenial"] = rej_info["allocationsSinceDenial"]
+            entry["isDeferred"] = rej_info["isDeferred"]
+            entry["deferralRemaining"] = rej_info["deferralRemaining"]
+            if rej_info["isDeferred"]:
+                entry["deferralStatus"] = (
+                    f"Deferred ({rej_info['allocationsSinceDenial']}/{rej_info['cooldownTarget']} iters · {rej_info['deferralRemaining']} remaining)"
+                )
+            elif rej_info["cooldownTriggered"]:
+                entry["deferralStatus"] = (
+                    f"Re-eligible ({rej_info['allocationsSinceDenial']}/{rej_info['cooldownTarget']} iters completed)"
+                )
+            else:
+                entry["deferralStatus"] = f"Eligible ({rej_info['count']}/3 rejections in cycle)"
         else:
             entry["hasRecentDenial"] = False
             entry["isDeferred"] = False
             entry["allocationsSinceDenial"] = 0
-            entry["denialCooldownIterations"] = cooldown_target
             entry["deferralRemaining"] = 0
             entry["deferralStatus"] = "Eligible"
 
@@ -1047,6 +1172,16 @@ def is_candidate_available_on_date(candidate_id: str, target_date: str, target_s
     if candidate_id in active_shift_ids:
         return False, "Active Shift Group member"
 
+    # 1b. Admin sequential pool period exclusion check
+    excl = sequential_pool_exclusions_collection.find_one({
+        "employeeId": candidate_id,
+        "active": True,
+        "startDate": {"$lte": target_date},
+        "endDate": {"$gte": target_date},
+    })
+    if excl:
+        return False, f"Excluded from sequential pool ({excl.get('startDate')} to {excl.get('endDate')})"
+
     # 2. Check employee_daily_collection for leave
     daily = employee_daily_collection.find_one({
         "employeeId": candidate_id,
@@ -1092,18 +1227,16 @@ def is_candidate_available_on_date(candidate_id: str, target_date: str, target_s
     if duty_denial_collection.find_one({"employeeId": candidate_id, "date": target_date}):
         return False, "Candidate previously denied duty on this date"
 
-    # Check if candidate has an active deferral cooldown following a duty denial
+    # Check if candidate has >=3 rejections in current cycle (4-iteration deferral cooldown)
     config = get_replacement_roster_config()
-    cooldown_target = int(config.get("denialCooldownIterations") or 2)
-    latest_denial = duty_denial_collection.find_one({"employeeId": candidate_id}, sort=[("createdAt", -1)])
-    if not latest_denial:
-        latest_denial = duty_notification_collection.find_one({"employeeId": candidate_id, "status": "Denied"}, sort=[("updatedAt", -1)])
-    if latest_denial:
-        sic_pool_ids = {clean_id(x.get("employeeId")) for x in (config.get("sicPool") or [])}
-        cand_pool = "SIC" if candidate_id in sic_pool_ids else "Shift Engineer"
-        allocs = count_allocations_since_denial(candidate_id, cand_pool, latest_denial)
-        if allocs < cooldown_target:
-            return False, f"Deferred cooldown following duty denial ({allocs}/{cooldown_target} iterations completed)"
+    sic_pool_ids = {clean_id(x.get("employeeId")) for x in (config.get("sicPool") or [])}
+    cand_pool = "SIC" if candidate_id in sic_pool_ids else "Shift Engineer"
+    rej_info = get_candidate_cycle_rejections(candidate_id, cand_pool, config=config)
+    if rej_info["isDeferred"]:
+        return False, (
+            f"Deferred cooldown after {rej_info['count']} cycle rejections "
+            f"({rej_info['allocationsSinceDenial']}/{rej_info['cooldownTarget']} iterations completed)"
+        )
 
     assigned = clean_id(daily.get("assignedDuty"))
     # In shift operations, candidates on OFF / General duty are preferred for replacement
@@ -1645,7 +1778,7 @@ def recalculate_sequential_pointers(month: str = None) -> Dict[str, Any]:
     from crew_legacy.database.database_mongo import system_settings_collection
 
     config = get_replacement_roster_config()
-    cooldown_target = int(config.get("denialCooldownIterations") or 2)
+    cooldown_target = int(config.get("denialCooldownIterations") or 4)
     sic_pool = [x for x in (config.get("sicPool") or []) if x.get("isActive", True)]
     se_pool = [x for x in (config.get("shiftEngineerPool") or []) if x.get("isActive", True)]
 
@@ -1666,30 +1799,38 @@ def recalculate_sequential_pointers(month: str = None) -> Dict[str, Any]:
 
     def _is_in_cooldown(cid: str, pool_type: str) -> bool:
         try:
-            latest_denial = (
-                duty_denial_collection.find_one({"employeeId": cid}, sort=[("createdAt", -1)])
-                or duty_notification_collection.find_one({"employeeId": cid, "status": "Denied"}, sort=[("updatedAt", -1)])
-            )
-            if latest_denial:
-                return count_allocations_since_denial(cid, pool_type, latest_denial) < cooldown_target
+            return bool(get_candidate_cycle_rejections(cid, pool_type, config=config).get("isDeferred"))
         except Exception:
-            pass
-        return False
+            return False
 
     # Continuous rotational cycle: from current pointer, pick next candidate at minimum cycle duties (not in cooldown)
+    today_iso = datetime.now(IST).strftime("%Y-%m-%d")
+    excluded_today_ids = {
+        clean_id(ex.get("employeeId"))
+        for ex in sequential_pool_exclusions_collection.find({
+            "active": True,
+            "startDate": {"$lte": today_iso},
+            "endDate": {"$gte": today_iso},
+        }, {"employeeId": 1})
+        if clean_id(ex.get("employeeId"))
+    }
+
     def _pick_rotational_min(pool_ids: List[str], current_ptr: int, pool_type: str) -> int:
         if not pool_ids:
             return 0
         n = len(pool_ids)
         start = int(current_ptr or 0) % n
-        min_cnt = min(duty_count_map.get(eid, 0) for eid in pool_ids)
+        eligible_ids = [eid for eid in pool_ids if eid not in excluded_today_ids] or pool_ids
+        min_cnt = min(duty_count_map.get(eid, 0) for eid in eligible_ids)
         for offset in range(n):
             idx = (start + offset) % n
-            if duty_count_map.get(pool_ids[idx], 0) == min_cnt and not _is_in_cooldown(pool_ids[idx], pool_type):
+            eid = pool_ids[idx]
+            if eid not in excluded_today_ids and duty_count_map.get(eid, 0) == min_cnt and not _is_in_cooldown(eid, pool_type):
                 return idx
         for offset in range(n):
             idx = (start + offset) % n
-            if duty_count_map.get(pool_ids[idx], 0) == min_cnt:
+            eid = pool_ids[idx]
+            if eid not in excluded_today_ids and duty_count_map.get(eid, 0) == min_cnt:
                 return idx
         return start
 

@@ -683,7 +683,11 @@ def finalize_daily_records(record: dict, target_dates: list[str] | None = None):
 
         else:
             rep_dates = set(record.get("replacementRequiredDates") or [])
-            date_rep_required = (date in rep_dates) if ("replacementRequiredDates" in record and record.get("replacementRequiredDates") is not None) else bool(record.get("replacementRequired"))
+            has_date_rep = bool(((record.get("replacementByDate") or {}).get(date) or {}).get("employeeId"))
+            if rep_dates:
+                date_rep_required = (date in rep_dates) or has_date_rep
+            else:
+                date_rep_required = bool(record.get("replacementRequired")) or has_date_rep
         operations.append(UpdateOne(
             {"employeeId": record.get("employeeId"), "date": date},
             {
@@ -863,7 +867,13 @@ def finalize_daily_records(record: dict, target_dates: list[str] | None = None):
             "actualStatus": current.get("actualStatus"),
             "groupName": current.get("groupName"),
         }
-        date_rep_required = (off_date in rep_dates) if ("replacementRequiredDates" in record and record.get("replacementRequiredDates") is not None) else bool(record.get("replacementRequired"))
+        date_replacement = (record.get("replacementByDate") or {}).get(off_date) or replacement
+        date_replacement_id = clean_id(date_replacement.get("employeeId"))
+        has_date_rep = bool(date_replacement_id)
+        if rep_dates:
+            date_rep_required = (off_date in rep_dates) or has_date_rep
+        else:
+            date_rep_required = bool(record.get("replacementRequired")) or has_date_rep
         employee_daily_collection.update_one(
             {"employeeId": record.get("employeeId"), "date": off_date},
             {
@@ -889,9 +899,9 @@ def finalize_daily_records(record: dict, target_dates: list[str] | None = None):
             upsert=True,
         )
 
-        if is_adj_workflow and date_rep_required and replacement_id:
+        if is_adj_workflow and date_rep_required and date_replacement_id:
             rep_daily = employee_daily_collection.find_one({
-                "employeeId": replacement_id,
+                "employeeId": date_replacement_id,
                 "date": off_date,
             }) or {}
             prev_rep_assignment = (
@@ -902,9 +912,14 @@ def finalize_daily_records(record: dict, target_dates: list[str] | None = None):
                     "groupName": rep_daily.get("groupName"),
                 }
             )
-            orig_duty = (orig_assignment.get("assignedDuty") or "G") if orig_assignment.get("assignedDuty") not in ["OFF", "TR", "S"] else "G"
+            duty_override = (record.get("replacementAssignedDutyByDate") or {}).get(off_date)
+            orig_duty = duty_override or (
+                (orig_assignment.get("assignedDuty") or "G")
+                if orig_assignment.get("assignedDuty") not in ["OFF", "TR", "S"]
+                else "G"
+            )
             employee_daily_collection.update_one(
-                {"employeeId": replacement_id, "date": off_date},
+                {"employeeId": date_replacement_id, "date": off_date},
                 {
                     "$set": {
                         "assignedDuty": orig_duty,
@@ -928,9 +943,9 @@ def finalize_daily_records(record: dict, target_dates: list[str] | None = None):
                         "updatedOn": datetime.utcnow(),
                     },
                     "$setOnInsert": {
-                        "employeeId": replacement_id,
-                        "name": replacement.get("name"),
-                        "designation": replacement.get("designation"),
+                        "employeeId": date_replacement_id,
+                        "name": date_replacement.get("name"),
+                        "designation": date_replacement.get("designation"),
                         "date": off_date,
                         "year": int(off_date[:4]),
                         "month": int(off_date[5:7]),
@@ -1816,8 +1831,17 @@ def assign_training_replacement(
         "approvalLevel": "Post-approval administrator assignment",
         "actedAt": now,
     }
+    existing_req_dates = [str(d).strip() for d in (record.get("replacementRequiredDates") or []) if str(d).strip()]
+    dates_to_add = [target_date] if target_date else [
+        str(d).strip() for d in (all_nom_dates or record.get("selectedDates") or []) if str(d).strip()
+    ]
+    for d in dates_to_add:
+        if d not in existing_req_dates:
+            existing_req_dates.append(d)
+
     update = {
         "replacementRequired": True,
+        "replacementRequiredDates": existing_req_dates,
         "replacementMode": mode,
         "updatedOn": now,
     }

@@ -1,8 +1,8 @@
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from crew_legacy.admin_logic.auth_utils import get_authenticated_user, require_page_view
 from crew_legacy.api.leave_api import is_admin
@@ -610,3 +610,482 @@ def get_admin_leave_duty_report(
         "adminDutyChanges": admin_duty_changes,
     }
 
+
+
+@router.get("/replacement-support-stats")
+def get_admin_replacement_support_stats(
+    startDate: str | None = Query(None),
+    endDate: str | None = Query(None),
+    user=Depends(get_authenticated_user),
+):
+    """Admin-only statistics comparing approved Leave & Training days against replacement coverage,
+    shift vs general shift breakup, general shift member breakdown, department-wise support, and department-wise rejections.
+    """
+    if not is_admin(user):
+        raise HTTPException(status_code=403, detail="Administrator access required.")
+
+    from crew_legacy.database.database_mongo import (
+        duty_denial_collection,
+        training_nomination_history_collection,
+    )
+
+    today_dt = datetime.utcnow().date()
+    start = _clean(startDate)[:10] or f"{today_dt.year}-01-01"
+    end = _clean(endDate)[:10] or f"{today_dt.year}-12-31"
+    if end < start:
+        start, end = end, start
+
+    shift_periods = _shift_group_periods()
+    emp_dir, _ = _employee_lookup()
+
+    def _emp_meta(eid: str, fallback_name: str = "") -> dict:
+        meta = emp_dir.get(eid) or {}
+        return {
+            "employeeId": eid,
+            "name": meta.get("name") or fallback_name or eid,
+            "department": meta.get("department") or "Other / Unassigned",
+            "designation": meta.get("designation") or "-",
+        }
+
+    # --- 1. Approved Leave Days ---
+    leaves = list(leave_request_collection.find({
+        "finalStatus": "Approved",
+        "date": {"$gte": start, "$lte": end},
+        "stationLeaveOnly": {"$ne": True},
+    }))
+
+    leave_approved_total = len(leaves)
+    leave_approved_shift = 0
+    leave_rep_other_shift = 0
+    leave_rep_general = 0
+
+    other_shift_by_shift: dict[str, dict] = {
+        "Morning": {"shift": "Morning", "leaveCount": 0, "trainingCount": 0, "totalCount": 0},
+        "Evening": {"shift": "Evening", "leaveCount": 0, "trainingCount": 0, "totalCount": 0},
+        "Night": {"shift": "Night", "leaveCount": 0, "trainingCount": 0, "totalCount": 0},
+    }
+    other_shift_by_group: dict[str, dict] = {}
+    emp_group_map: dict[str, str] = {}
+    for grp in roster_group_collection.find({"isActive": True}, {"groupName": 1, "shiftInCharge": 1, "members": 1}):
+        gname = _clean(grp.get("groupName"))
+        if not gname:
+            continue
+        for person in [grp.get("shiftInCharge") or {}, *(grp.get("members") or [])]:
+            peid = _clean(person.get("employeeId") or person.get("userId") or person.get("id"))
+            if peid:
+                emp_group_map[peid] = gname
+
+    def _norm_shift_bucket(raw_shift: str) -> str:
+        s_low = _clean(raw_shift).lower()
+        if s_low.startswith("m") or "morning" in s_low:
+            return "Morning"
+        if s_low.startswith("e") or "evening" in s_low:
+            return "Evening"
+        if s_low.startswith("n") or "night" in s_low:
+            return "Night"
+        return "Other"
+
+    daily_rep_shift_map: dict[tuple[str, str], str] = {}
+    for ddoc in employee_daily_collection.find(
+        {"date": {"$gte": start, "$lte": end}, "replacementDuty": True},
+        {"employeeId": 1, "date": 1, "assignedDuty": 1},
+    ):
+        deid = _clean(ddoc.get("employeeId"))
+        ddt = _clean(ddoc.get("date"))[:10]
+        if deid and ddt and ddoc.get("assignedDuty"):
+            daily_rep_shift_map[(deid, ddt)] = _clean(ddoc.get("assignedDuty"))
+
+    def _record_other_shift_breakup(rid: str, kind: str, raw_shift: str):
+        sb = _norm_shift_bucket(raw_shift)
+        bucket = other_shift_by_shift.setdefault(sb, {"shift": sb, "leaveCount": 0, "trainingCount": 0, "totalCount": 0})
+        if kind == "Leave":
+            bucket["leaveCount"] += 1
+        else:
+            bucket["trainingCount"] += 1
+        bucket["totalCount"] += 1
+
+        grp_name = emp_group_map.get(rid) or "Other Shift Group"
+        g_entry = other_shift_by_group.setdefault(grp_name, {"groupName": grp_name, "leaveCount": 0, "trainingCount": 0, "totalCount": 0})
+        if kind == "Leave":
+            g_entry["leaveCount"] += 1
+        else:
+            g_entry["trainingCount"] += 1
+        g_entry["totalCount"] += 1
+
+    gen_rep_map: dict[str, dict] = {}
+    dept_sup_map: dict[str, dict] = {}
+
+    def _record_general_support(rid: str, r_name: str, d_str: str, kind: str, for_name: str, shift_lbl: str):
+        rmeta = _emp_meta(rid, r_name)
+        dept = rmeta["department"]
+        entry = gen_rep_map.setdefault(rid, {
+            "employeeId": rid,
+            "name": rmeta["name"],
+            "department": dept,
+            "designation": rmeta["designation"],
+            "leaveCount": 0,
+            "trainingCount": 0,
+            "totalCount": 0,
+            "items": [],
+        })
+        if kind == "Leave":
+            entry["leaveCount"] += 1
+        else:
+            entry["trainingCount"] += 1
+        entry["totalCount"] += 1
+        entry["items"].append({
+            "date": d_str,
+            "type": kind,
+            "forEmployee": for_name,
+            "shift": shift_lbl or "-",
+        })
+
+        d_entry = dept_sup_map.setdefault(dept, {
+            "department": dept,
+            "leaveCount": 0,
+            "trainingCount": 0,
+            "supportCount": 0,
+            "_members": set(),
+        })
+        if kind == "Leave":
+            d_entry["leaveCount"] += 1
+        else:
+            d_entry["trainingCount"] += 1
+        d_entry["supportCount"] += 1
+        d_entry["_members"].add(rid)
+
+    for lv in leaves:
+        eid = _clean(lv.get("employeeId"))
+        d_str = _clean(lv.get("date"))[:10]
+        is_shift_applicant = _is_in_shift_group_on(eid, d_str, shift_periods)
+        if is_shift_applicant:
+            leave_approved_shift += 1
+
+        rep = lv.get("replacement") or lv.get("replacementEmployee") or {}
+        rid = _clean(rep.get("employeeId"))
+        if rid:
+            if _is_in_shift_group_on(rid, d_str, shift_periods):
+                leave_rep_other_shift += 1
+                _record_other_shift_breakup(rid, "Leave", _clean(lv.get("assignedDuty") or lv.get("shift") or daily_rep_shift_map.get((rid, d_str)) or ""))
+            else:
+                leave_rep_general += 1
+                _record_general_support(
+                    rid,
+                    _clean(rep.get("name")),
+                    d_str,
+                    "Leave",
+                    _clean(lv.get("name") or eid),
+                    _clean(lv.get("assignedDuty") or lv.get("shift") or ""),
+                )
+
+    # --- 2. Approved Training Days ---
+    trainings = list(training_nomination_history_collection.find({"status": "Approved"}))
+    training_approved_total = 0
+    training_approved_shift = 0
+    tr_rep_other_shift = 0
+    tr_rep_general = 0
+
+    for tr in trainings:
+        dates = list(tr.get("selectedDates") or [])
+        if not dates and tr.get("startDate"):
+            try:
+                s_dt = datetime.strptime(_clean(tr["startDate"])[:10], "%Y-%m-%d").date()
+                e_dt = datetime.strptime(_clean(tr.get("endDate") or tr["startDate"])[:10], "%Y-%m-%d").date()
+                dates = [(s_dt + timedelta(days=i)).strftime("%Y-%m-%d") for i in range((e_dt - s_dt).days + 1)]
+            except Exception:
+                dates = []
+
+        eid = _clean(tr.get("employeeId"))
+        req_dates_set = set(tr.get("replacementRequiredDates") or [])
+        rep_by_date = tr.get("replacementByDate") or {}
+        duty_by_date = tr.get("replacementAssignedDutyByDate") or {}
+
+        for d_raw in dates:
+            d_str = _clean(d_raw)[:10]
+            if not d_str or not (start <= d_str <= end):
+                continue
+            training_approved_total += 1
+            if _is_in_shift_group_on(eid, d_str, shift_periods):
+                training_approved_shift += 1
+
+            rep = rep_by_date.get(d_str) or tr.get("replacementEmployee") or {}
+            rid = _clean(rep.get("employeeId"))
+            has_rep_flag = bool(tr.get("replacementRequired")) or (d_str in req_dates_set) or (d_str in rep_by_date)
+            if rid and has_rep_flag:
+                if _is_in_shift_group_on(rid, d_str, shift_periods):
+                    tr_rep_other_shift += 1
+                    _record_other_shift_breakup(rid, "Training", _clean(duty_by_date.get(d_str) or tr.get("workflowKind") or ""))
+                else:
+                    tr_rep_general += 1
+                    _record_general_support(
+                        rid,
+                        _clean(rep.get("name")),
+                        d_str,
+                        "Training",
+                        _clean(tr.get("employeeName") or eid),
+                        _clean(duty_by_date.get(d_str) or tr.get("workflowKind") or "Training"),
+                    )
+
+    leave_rep_total = leave_rep_other_shift + leave_rep_general
+    training_rep_total = tr_rep_other_shift + tr_rep_general
+    total_approved_shift = leave_approved_shift + training_approved_shift
+    total_approved_all = leave_approved_total + training_approved_total
+    rep_given_total = leave_rep_total + training_rep_total
+    rep_other_shift_total = leave_rep_other_shift + tr_rep_other_shift
+    rep_general_total = leave_rep_general + tr_rep_general
+
+    # --- 3. Department-Wise Rejections / Denials ---
+    denials = list(duty_denial_collection.find({"date": {"$gte": start, "$lte": end}}).sort("date", -1))
+    dept_rej_map: dict[str, dict] = {}
+    for dn in denials:
+        eid = _clean(dn.get("employeeId"))
+        emeta = _emp_meta(eid, _clean(dn.get("employeeName")))
+        dept = emeta["department"]
+        role_d = _clean(dn.get("deniedByRole")).lower()
+        status_d = _clean(dn.get("status") or ("Denied by Admin" if "admin" in role_d else "Denied"))
+        row = dept_rej_map.setdefault(dept, {
+            "department": dept,
+            "totalCount": 0,
+            "adminDenials": 0,
+            "officerDenials": 0,
+            "employeeDenials": 0,
+            "items": [],
+        })
+        row["totalCount"] += 1
+        if "admin" in role_d:
+            row["adminDenials"] += 1
+        elif "employee" in role_d:
+            row["employeeDenials"] += 1
+        else:
+            row["officerDenials"] += 1
+
+        proof = dn.get("proofFile")
+        denied_by_id = _clean(dn.get("deniedBy"))
+        denied_by_meta = _emp_meta(denied_by_id, _clean(dn.get("deniedByName"))) if denied_by_id else {"name": "-"}
+        row["items"].append({
+            "id": str(dn.get("_id") or ""),
+            "employeeId": eid,
+            "employeeName": emeta["name"],
+            "date": _clean(dn.get("date"))[:10],
+            "shift": _clean(dn.get("shift") or "-"),
+            "reason": _clean(dn.get("reason") or "-"),
+            "deniedBy": denied_by_id or "-",
+            "deniedByName": denied_by_meta["name"] if denied_by_id else "-",
+            "deniedByRole": _clean(dn.get("deniedByRole") or "-"),
+            "actedByAdmin": _clean(dn.get("actedByAdmin") or ""),
+            "isAdminRoutineDelete": bool(dn.get("isAdminRoutineDelete")),
+            "status": status_d,
+            "proofUrl": f"/api/crew/special-events/daily-assignment/proof/{dn['_id']}" if proof else None,
+            "proofName": _clean((proof or {}).get("name")),
+        })
+
+    general_shift_replacements = sorted(
+        gen_rep_map.values(),
+        key=lambda x: (-x["totalCount"], x["department"], x["name"]),
+    )
+    for g in general_shift_replacements:
+        g["items"].sort(key=lambda x: x["date"], reverse=True)
+
+    department_support = []
+    for d_entry in dept_sup_map.values():
+        cnt = d_entry["supportCount"]
+        department_support.append({
+            "department": d_entry["department"],
+            "leaveCount": d_entry["leaveCount"],
+            "trainingCount": d_entry["trainingCount"],
+            "supportCount": cnt,
+            "uniqueMembers": len(d_entry["_members"]),
+            "sharePct": round((cnt / rep_general_total) * 100.0, 1) if rep_general_total > 0 else 0.0,
+        })
+    department_support.sort(key=lambda x: (-x["supportCount"], x["department"]))
+
+    department_rejections = sorted(
+        dept_rej_map.values(),
+        key=lambda x: (-x["totalCount"], x["department"]),
+    )
+
+    # --- 4. Crew Manager Scorecard ---
+    deployment_ratio_pct = round((rep_given_total / total_approved_shift) * 100.0, 1) if total_approved_shift > 0 else 0.0
+    less_deployment_score = round(max(0.0, 100.0 - deployment_ratio_pct), 1)
+    other_dept_deployments = sum(
+        d["supportCount"] for d in department_support
+        if str(d["department"]).strip().lower() != "system operation"
+    )
+    so_general_deployments = sum(
+        d["supportCount"] for d in department_support
+        if str(d["department"]).strip().lower() == "system operation"
+    )
+    other_dept_share_pct = round((other_dept_deployments / rep_general_total) * 100.0, 1) if rep_general_total > 0 else 0.0
+    other_dept_score = round(min(100.0, other_dept_share_pct * 2.0), 1)
+    overall_manager_score = round((0.6 * less_deployment_score) + (0.4 * other_dept_score), 1)
+
+    crew_manager_scorecard = {
+        "overallScore": overall_manager_score,
+        "lessDeploymentScore": less_deployment_score,
+        "deploymentRatioPct": deployment_ratio_pct,
+        "otherDeptScore": other_dept_score,
+        "otherDeptSharePct": other_dept_share_pct,
+        "otherDeptDeployments": other_dept_deployments,
+        "soGeneralDeployments": so_general_deployments,
+        "totalShiftAbsences": total_approved_shift,
+        "replacementGivenTotal": rep_given_total,
+    }
+
+    # --- 5. Reporting Officer Rejection-Wise Score ---
+    ro_map: dict[str, dict] = {}
+
+    def _ensure_ro(oid: str) -> dict:
+        meta = _emp_meta(oid)
+        return ro_map.setdefault(oid, {
+            "officerId": oid,
+            "name": meta["name"],
+            "department": meta["department"],
+            "designation": meta["designation"],
+            "dutyDenials": 0,
+            "leaveRejections": 0,
+            "totalRejections": 0,
+            "roles": set(),
+        })
+
+    # Seed known reporting officers from employees & leave requests
+    for emp_doc in employee_collection.find({}, {"userId": 1, "reportingOfficer": 1, "reportingOfficerId": 1}):
+        for rf in (emp_doc.get("reportingOfficerId"), (emp_doc.get("reportingOfficer") or {}).get("employeeId") if isinstance(emp_doc.get("reportingOfficer"), dict) else None):
+            rf_id = _clean(rf)
+            if rf_id:
+                _ensure_ro(rf_id)
+
+    for dn in denials:
+        if dn.get("isAdminRoutineDelete"):
+            continue
+        role_d = _clean(dn.get("deniedByRole")).lower()
+        if role_d == "employee":
+            continue
+        by_id = _clean(dn.get("deniedBy"))
+        if not by_id:
+            continue
+        row = _ensure_ro(by_id)
+        row["dutyDenials"] += 1
+        row["totalRejections"] += 1
+        if dn.get("deniedByRole"):
+            row["roles"].add(_clean(dn.get("deniedByRole")))
+
+    for lv_rej in leave_request_collection.find({
+        "finalStatus": "Rejected",
+        "date": {"$gte": start, "$lte": end},
+    }, {"rejectedBy": 1}):
+        by_id = _clean(lv_rej.get("rejectedBy"))
+        if not by_id:
+            continue
+        row = _ensure_ro(by_id)
+        row["leaveRejections"] += 1
+        row["totalRejections"] += 1
+
+    max_ro_rej = max((r["totalRejections"] for r in ro_map.values()), default=0)
+    reporting_officer_rejections = []
+    for r in ro_map.values():
+        tot = r["totalRejections"]
+        rej_pct_of_max = round((tot / max_ro_rej) * 100.0, 1) if max_ro_rej > 0 else 0.0
+        discipline_score = round(max(0.0, 100.0 - tot * 5.0), 1)
+        reporting_officer_rejections.append({
+            "officerId": r["officerId"],
+            "name": r["name"],
+            "department": r["department"],
+            "designation": r["designation"],
+            "dutyDenials": r["dutyDenials"],
+            "leaveRejections": r["leaveRejections"],
+            "totalRejections": tot,
+            "rejectionIntensityPct": rej_pct_of_max,
+            "disciplineScore": discipline_score,
+            "roles": sorted(r["roles"]),
+        })
+    reporting_officer_rejections.sort(key=lambda x: (-x["totalRejections"], x["name"]))
+
+    other_shift_shift_list = [
+        v for v in other_shift_by_shift.values()
+        if v["totalCount"] > 0 or v["shift"] in {"Morning", "Evening", "Night"}
+    ]
+    other_shift_group_list = sorted(other_shift_by_group.values(), key=lambda x: (-x["totalCount"], x["groupName"]))
+
+    return {
+        "startDate": start,
+        "endDate": end,
+        "summary": {
+            "leaveApprovedTotal": leave_approved_total,
+            "leaveApprovedShift": leave_approved_shift,
+            "leaveReplacementGiven": leave_rep_total,
+            "leaveRepOtherShift": leave_rep_other_shift,
+            "leaveRepGeneral": leave_rep_general,
+            "trainingApprovedTotal": training_approved_total,
+            "trainingApprovedShift": training_approved_shift,
+            "trainingReplacementGiven": training_rep_total,
+            "trRepOtherShift": tr_rep_other_shift,
+            "trRepGeneral": tr_rep_general,
+            "totalApprovedShift": total_approved_shift,
+            "totalApprovedAll": total_approved_all,
+            "replacementGivenTotal": rep_given_total,
+            "repFromOtherShift": rep_other_shift_total,
+            "repFromGeneralShift": rep_general_total,
+            "withoutReplacementShift": max(0, total_approved_shift - rep_given_total),
+            "coveragePctShift": deployment_ratio_pct,
+            "totalRejections": len(denials),
+        },
+        "otherShiftByShift": other_shift_shift_list,
+        "otherShiftByGroup": other_shift_group_list,
+        "crewManagerScorecard": crew_manager_scorecard,
+        "reportingOfficerRejections": reporting_officer_rejections,
+        "generalShiftReplacements": general_shift_replacements,
+        "departmentSupport": department_support,
+        "departmentRejections": department_rejections,
+    }
+
+
+@router.put("/duty-denials/{denial_id}/on-behalf")
+def update_duty_denial_on_behalf(
+    denial_id: str,
+    payload: dict,
+    user=Depends(get_authenticated_user),
+):
+    """Admin-only: reassign `onBehalfOf` / `deniedBy` on an existing duty denial record."""
+    if not is_admin(user):
+        raise HTTPException(status_code=403, detail="Administrator access required.")
+    from bson import ObjectId
+    from crew_legacy.database.database_mongo import duty_denial_collection
+    if not ObjectId.is_valid(denial_id):
+        raise HTTPException(status_code=400, detail="Invalid denial ID.")
+
+    ob_id = _clean((payload or {}).get("onBehalfOfEmployeeId"))
+    mark_routine = bool((payload or {}).get("isAdminRoutineDelete", False))
+    actor_id = _clean(user.get("employeeId") or user.get("userId") or "ADMIN")
+
+    if mark_routine or not ob_id:
+        duty_denial_collection.update_one(
+            {"_id": ObjectId(denial_id)},
+            {"$set": {
+                "isAdminRoutineDelete": True,
+                "actedByAdmin": actor_id,
+                "onBehalfOf": None,
+            }},
+        )
+        return {"success": True, "message": "Marked as routine Admin deletion."}
+
+    emp_doc = employee_collection.find_one({"$or": [{"userId": ob_id}, {"employeeId": ob_id}]}) or {}
+    ob_name = _clean(emp_doc.get("name")) or ob_id
+    ob_dept = _clean(emp_doc.get("department")) or "-"
+    ob_role = _clean((payload or {}).get("role")) or "Reporting/HOD Officer"
+    duty_denial_collection.update_one(
+        {"_id": ObjectId(denial_id)},
+        {"$set": {
+            "deniedBy": ob_id,
+            "deniedByName": ob_name,
+            "deniedByRole": ob_role,
+            "actedByAdmin": actor_id,
+            "onBehalfOf": {
+                "employeeId": ob_id,
+                "name": ob_name,
+                "department": ob_dept,
+                "role": ob_role,
+            },
+            "isAdminRoutineDelete": False,
+        }},
+    )
+    return {"success": True, "message": f"Updated rejection attribution to {ob_name} ({ob_id})."}
