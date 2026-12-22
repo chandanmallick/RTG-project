@@ -488,7 +488,6 @@ export default function AdminReplacementStats({ embedded = false, refreshTrigger
                         <TableCell sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Reporting Officer</TableCell>
                         <TableCell sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Department</TableCell>
                         <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Duty Denials</TableCell>
-                        <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Leave Rej.</TableCell>
                         <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Total Rej.</TableCell>
                         <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Max Rej. Index %</TableCell>
                         <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Discipline Score</TableCell>
@@ -502,7 +501,6 @@ export default function AdminReplacementStats({ embedded = false, refreshTrigger
                           </TableCell>
                           <TableCell>{r.department}</TableCell>
                           <TableCell align="right">{r.dutyDenials}</TableCell>
-                          <TableCell align="right">{r.leaveRejections}</TableCell>
                           <TableCell align="right" sx={{ fontWeight: 900, color: r.totalRejections > 0 ? "#BE123C" : "#047857" }}>
                             {r.totalRejections}
                           </TableCell>

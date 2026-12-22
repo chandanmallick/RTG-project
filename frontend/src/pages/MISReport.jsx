@@ -16,6 +16,7 @@ import {
 import { BarChart3, Calendar, ChevronDown, Download, FileSpreadsheet, Info, Plus, RefreshCw, Trash2 } from "lucide-react";
 
 import AppShell from "../components/layout/AppShell";
+import AllIndiaDemandSection from "../components/mis/AllIndiaDemandSection";
 import CalendarInput from "../components/ui/CalendarInput";
 import API from "../services/api";
 import { CHART_COLORS, CHART_GRID_PROPS, CHART_TOOLTIP_PROPS } from "../theme/chartTheme";
@@ -1132,6 +1133,8 @@ export default function MISReport() {
             </div>
           </div>
         </div>
+
+        <AllIndiaDemandSection />
 
         <div className="theme-glass-card p-2 mb-3">
           <div className="d-flex align-items-center justify-content-between gap-2 flex-wrap mb-1">

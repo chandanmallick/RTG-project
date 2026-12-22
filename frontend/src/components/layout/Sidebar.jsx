@@ -76,6 +76,12 @@ const menus = [
   },
 
   {
+    label: "Weather Data",
+    path: "/analytics/weather-data",
+    icon: <InsightsRoundedIcon />,
+  },
+
+  {
     label: "Old Logbook",
     path: "/old-logbook",
     icon: <StorageRoundedIcon />,

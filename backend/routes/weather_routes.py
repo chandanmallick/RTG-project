@@ -1,9 +1,14 @@
+from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import BaseModel
-from typing import List, Optional
+from pymongo import ASCENDING, UpdateOne
+from typing import Any, Dict, List, Optional
 import json
 import logging
 from services.weather_service import WeatherService
+from services.db_handler import MongoService
+
+SAVED_COLLECTION = "weather_saved_data"
 
 logger = logging.getLogger("weather_routes")
 
@@ -139,4 +144,177 @@ async def export_nasa_power_json(
     except Exception as e:
         logger.error(f"Error exporting weather data: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Export failed: {str(e)}")
+
+
+class SaveWeatherDatasetRequest(BaseModel):
+    city_name: str
+    latitude: float
+    longitude: float
+    records: List[Dict[str, Any]]
+    source: Optional[str] = "nasa_power_live"
+
+
+def _saved_col():
+    col = MongoService().db[SAVED_COLLECTION]
+    col.create_index([("city_key", ASCENDING), ("date", ASCENDING)], unique=True)
+    return col
+
+
+def _city_key(city_name: str, latitude: float, longitude: float) -> str:
+    clean = str(city_name or "").strip().upper() or "CUSTOM"
+    return f"{clean}:{round(float(latitude), 4)}:{round(float(longitude), 4)}"
+
+
+@router.post("/saved")
+async def save_weather_dataset(req: SaveWeatherDatasetRequest):
+    """Persist fetched NASA POWER daily weather records for a city & period in MongoDB."""
+    try:
+        if not req.records:
+            return {"success": False, "message": "No weather records provided to save."}
+        col = _saved_col()
+        ck = _city_key(req.city_name, req.latitude, req.longitude)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        ops = []
+        valid_dates = []
+        for rec in req.records:
+            d_str = str(rec.get("date") or "").strip()
+            if not d_str:
+                continue
+            valid_dates.append(d_str)
+            doc = {
+                "city_key": ck,
+                "city_name": str(req.city_name or "").strip() or "Custom Location",
+                "latitude": round(float(req.latitude), 4),
+                "longitude": round(float(req.longitude), 4),
+                "date": d_str,
+                "date_raw": rec.get("date_raw") or d_str.replace("-", ""),
+                "t2m": rec.get("t2m"),
+                "t2m_max": rec.get("t2m_max"),
+                "t2m_min": rec.get("t2m_min"),
+                "t2m_range": rec.get("t2m_range"),
+                "t2mdew": rec.get("t2mdew"),
+                "t2mwet": rec.get("t2mwet"),
+                "ts": rec.get("ts"),
+                "source": req.source or "nasa_power_live",
+                "saved_at": now_iso,
+            }
+            ops.append(UpdateOne({"city_key": ck, "date": d_str}, {"$set": doc}, upsert=True))
+        if not ops:
+            return {"success": False, "message": "No valid dated records found to save."}
+        col.bulk_write(ops, ordered=False)
+        valid_dates.sort()
+        return {
+            "success": True,
+            "city_key": ck,
+            "city_name": req.city_name,
+            "saved_count": len(ops),
+            "start_date": valid_dates[0],
+            "end_date": valid_dates[-1],
+            "saved_at": now_iso,
+        }
+    except Exception as e:
+        logger.error(f"Error saving weather dataset: {e}", exc_info=True)
+        return {"success": False, "message": f"Failed to save weather data: {str(e)}"}
+
+
+@router.get("/saved/summary")
+async def get_saved_weather_summary():
+    """Return summary of all saved weather datasets in MongoDB."""
+    try:
+        col = _saved_col()
+        pipeline = [
+            {
+                "$group": {
+                    "_id": "$city_key",
+                    "city_name": {"$first": "$city_name"},
+                    "latitude": {"$first": "$latitude"},
+                    "longitude": {"$first": "$longitude"},
+                    "min_date": {"$min": "$date"},
+                    "max_date": {"$max": "$date"},
+                    "day_count": {"$sum": 1},
+                    "last_saved_at": {"$max": "$saved_at"},
+                    "source": {"$first": "$source"},
+                }
+            },
+            {"$sort": {"city_name": 1}},
+        ]
+        rows = list(col.aggregate(pipeline))
+        for r in rows:
+            r["city_key"] = r.pop("_id")
+        return {"success": True, "datasets": rows}
+    except Exception as e:
+        logger.error(f"Error loading saved weather summary: {e}", exc_info=True)
+        return {"success": False, "message": str(e), "datasets": []}
+
+
+@router.get("/saved/records")
+async def get_saved_weather_records(
+    city_key: Optional[str] = Query(None),
+    city_name: Optional[str] = Query(None),
+    latitude: Optional[float] = Query(None),
+    longitude: Optional[float] = Query(None),
+    start: Optional[str] = Query(None, description="Start date YYYY-MM-DD or YYYYMMDD"),
+    end: Optional[str] = Query(None, description="End date YYYY-MM-DD or YYYYMMDD"),
+):
+    """Fetch saved weather records from MongoDB for a location and optional date range."""
+    try:
+        col = _saved_col()
+        q: Dict[str, Any] = {}
+        if city_key:
+            q["city_key"] = city_key
+        elif city_name and latitude is not None and longitude is not None:
+            q["city_key"] = _city_key(city_name, latitude, longitude)
+        elif city_name:
+            q["city_name"] = city_name
+
+        def norm_d(d: Optional[str]) -> Optional[str]:
+            if not d:
+                return None
+            s = d.strip()
+            if len(s) == 8 and s.isdigit():
+                return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+            return s
+
+        s_dt = norm_d(start)
+        e_dt = norm_d(end)
+        if s_dt or e_dt:
+            q["date"] = {}
+            if s_dt:
+                q["date"]["$gte"] = s_dt
+            if e_dt:
+                q["date"]["$lte"] = e_dt
+
+        records = list(col.find(q, {"_id": 0}).sort("date", 1))
+        return {
+            "success": True,
+            "count": len(records),
+            "daily_records": records,
+            "source": "mongodb_saved",
+        }
+    except Exception as e:
+        logger.error(f"Error loading saved weather records: {e}", exc_info=True)
+        return {"success": False, "message": str(e), "daily_records": []}
+
+
+@router.delete("/saved")
+async def delete_saved_weather_records(
+    city_key: str = Query(...),
+    start: Optional[str] = Query(None),
+    end: Optional[str] = Query(None),
+):
+    """Delete saved weather records for a city_key (and optional date range)."""
+    try:
+        col = _saved_col()
+        q: Dict[str, Any] = {"city_key": city_key}
+        if start or end:
+            q["date"] = {}
+            if start:
+                q["date"]["$gte"] = start
+            if end:
+                q["date"]["$lte"] = end
+        res = col.delete_many(q)
+        return {"success": True, "deleted_count": res.deleted_count}
+    except Exception as e:
+        logger.error(f"Error deleting saved weather records: {e}", exc_info=True)
+        return {"success": False, "message": str(e)}
 

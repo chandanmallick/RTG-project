@@ -640,6 +640,12 @@ const API = {
     return res.data;
   },
 
+  getPsp2ACurveDiffTrend: async ({ state, metric, startDate, endDate }) => {
+    const params = new URLSearchParams({ state, metric, start_date: startDate, end_date: endDate });
+    const res = await axios.get(`${BASE_URL}/psp/report-checking/excel-deep-check/trend?${params.toString()}`);
+    return res.data;
+  },
+
   getPspExcelDeepCheck: async (dateStr) => {
     const params = new URLSearchParams();
     if (dateStr) params.append("date_str", dateStr);
@@ -774,6 +780,16 @@ const API = {
 
   getMisDiurnalCurve: async (payload) => {
     const res = await axios.post(`${BASE_URL}/psp/mis/diurnal-curve`, payload);
+    return res.data;
+  },
+
+  getMisAllIndiaDemandCoverage: async () => {
+    const res = await axios.get(`${BASE_URL}/psp/mis/all-india-demand/coverage`);
+    return res.data;
+  },
+
+  analyzeMisAllIndiaDemand: async (payload) => {
+    const res = await axios.post(`${BASE_URL}/psp/mis/all-india-demand/analysis`, payload);
     return res.data;
   },
 
@@ -1505,6 +1521,26 @@ const API = {
 
   getNasaPowerExportUrl: (latitude, longitude, start = "20240101", end = "20241231", parameters = "T2M,T2MDEW,T2MWET,TS,T2M_RANGE,T2M_MAX,T2M_MIN") => {
     return `${BASE_URL}/weather/nasa-power/export?latitude=${latitude}&longitude=${longitude}&start=${start}&end=${end}&parameters=${parameters}`;
+  },
+
+  saveWeatherDataset: async (payload) => {
+    const res = await axios.post(`${BASE_URL}/weather/saved`, payload);
+    return res.data;
+  },
+
+  getSavedWeatherSummary: async () => {
+    const res = await axios.get(`${BASE_URL}/weather/saved/summary`);
+    return res.data;
+  },
+
+  getSavedWeatherRecords: async (params) => {
+    const res = await axios.get(`${BASE_URL}/weather/saved/records`, { params });
+    return res.data;
+  },
+
+  deleteSavedWeatherRecords: async (params) => {
+    const res = await axios.delete(`${BASE_URL}/weather/saved`, { params });
+    return res.data;
   },
 };
 

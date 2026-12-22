@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 import xlrd
@@ -421,12 +421,26 @@ def parse_psp_excel(filepath: str, fallback_date: str) -> Dict[str, Any]:
                     "peak": [r"19:00|PEAK\s*MW"],
                     "off_peak": [r"03:00|OFF\s*PEAK"],
                     "day_peak": [r"DAY\s*PEAK"],
-                    "day_peak_hrs": [r"DAY\s*PEAK.*HRS|\bHRS\b"],
                     "min_gen": [r"MIN\s*GENERATION"],
                     "gross_mu": [r"GROSS\s*\(MU\)"],
                     "net_mu": [r"NET\s*\(MU\)"],
                     "avg_mw": [r"AVG"],
                 })
+                dp_col = cmap.get("day_peak")
+                mg_col = cmap.get("min_gen")
+                if dp_col is not None:
+                    hi = mg_col if (mg_col is not None and mg_col > dp_col) else sh.ncols
+                    dp_hrs_col = None
+                    for hr_r in range(r, min(e, r + 4)):
+                        for hr_c in range(dp_col + 1, hi):
+                            cell_u = str(_safe_cell(sh, hr_r, hr_c) or "").upper().strip()
+                            if "HRS" in cell_u or "TIME" in cell_u:
+                                dp_hrs_col = hr_c
+                                break
+                        if dp_hrs_col is not None:
+                            break
+                    if dp_hrs_col is not None:
+                        cmap["day_peak_hrs"] = dp_hrs_col
                 continue
             if not col0 or col0.upper().startswith("STATION") or not row_vals:
                 continue
@@ -476,6 +490,7 @@ def parse_psp_excel(filepath: str, fallback_date: str) -> Dict[str, Any]:
                 "off_peak_mw": _clean_num_zero(_safe_cell(sh, r, cmap.get("off_peak"))),
                 "day_peak_mw": _clean_num_zero(_safe_cell(sh, r, cmap.get("day_peak"))),
                 "day_peak_raw": _clean_num(_safe_cell(sh, r, cmap.get("day_peak"))),
+                "day_peak_time": _clean_time(_safe_cell(sh, r, cmap.get("day_peak_hrs"))) if cmap.get("day_peak_hrs") is not None else "",
                 "min_gen_mw": _clean_num(_safe_cell(sh, r, cmap.get("min_gen"))),
                 "net_mu": _clean_num_zero(_safe_cell(sh, r, cmap.get("net_mu"))),
                 "gross_mu": _clean_num_zero(_safe_cell(sh, r, cmap.get("gross_mu"))),
@@ -918,6 +933,35 @@ def run_psp_excel_deep_check(db: Any, target_date_str: str) -> Dict[str, Any]:
     # Map plant names from frequency_mapping & station_mapping to outage keys
     fm_docs = list(db.db["frequency_mapping"].find({}, {"_id": 0, "plant_name": 1, "mis_name": 1, "crms_utility_name": 1, "wbes_name": 1, "is_state": 1}))
     sm_docs = list(db.db["station_mapping"].find({}, {"_id": 0, "plant_name": 1, "outage_key": 1, "state_name": 1}))
+    units_docs = list(db.db["units_data"].find(
+        {"ACTIVE": 1},
+        {"_id": 0, "Generating_Station_Name": 1, "Unit_Number": 1, "rtg_plant_id": 1, "rtg_plant_name": 1, "plant_id": 1},
+    ))
+    unit_to_pid: Dict[Tuple[str, int], str] = {}
+    name_to_pids: Dict[str, set] = {}
+    for ud in units_docs:
+        pid = str(ud.get("rtg_plant_id") or ud.get("plant_id") or "").strip()
+        if not pid:
+            continue
+        gs_n = _norm_plant_token(ud.get("Generating_Station_Name"))
+        try:
+            u_num = int(str(ud.get("Unit_Number") or "").strip())
+        except ValueError:
+            u_num = None
+        if gs_n and u_num is not None:
+            unit_to_pid[(gs_n, u_num)] = pid
+        for nm_key in (ud.get("rtg_plant_name"),):
+            nm_n = _norm_plant_token(nm_key)
+            if nm_n:
+                name_to_pids.setdefault(nm_n, set()).add(pid)
+    for fm in fm_docs:
+        pid = str(fm.get("rtg_plant_id") or fm.get("plant_id") or "").strip()
+        if not pid:
+            continue
+        for nm_key in (fm.get("plant_name"), fm.get("mis_name"), fm.get("crms_utility_name")):
+            nm_n = _norm_plant_token(nm_key)
+            if nm_n:
+                name_to_pids.setdefault(nm_n, set()).add(pid)
 
     crms_alias_by_plant: Dict[str, List[str]] = {}
     for fm in fm_docs:
@@ -935,19 +979,44 @@ def run_psp_excel_deep_check(db: Any, target_date_str: str) -> Dict[str, Any]:
         if pk and ok:
             crms_alias_by_plant.setdefault(pk, [pk]).append(ok)
 
-    def _calc_outage_mw(state_name: str, station_key: str) -> Tuple[float, str]:
+    def _parse_outage_dt(d_val: Any, t_val: Any) -> Optional[datetime]:
+        ds = str(d_val or "").strip()
+        if not ds or ds.lower() in ("none", "null", "-"):
+            return None
+        ts = _clean_time(t_val) or "00:00"
+        if ts == "24:00":
+            ts = "23:59"
+        for dfmt in ("%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y"):
+            try:
+                return datetime.strptime(f"{ds[:10]} {ts[:5]}", f"{dfmt} %H:%M")
+            except Exception:
+                continue
+        return None
+
+    def _parse_moment_dt(base_date_str: str, time_str: str) -> Optional[datetime]:
+        t = _clean_time(time_str)
+        if not t:
+            return None
+        try:
+            d0 = datetime.strptime(base_date_str, "%Y-%m-%d")
+            if t == "24:00":
+                return d0 + timedelta(hours=23, minutes=59)
+            hh, mm = [int(p) for p in t.split(":")[:2]]
+            return d0.replace(hour=max(0, min(23, hh)), minute=max(0, min(59, mm)))
+        except Exception:
+            return None
+
+    def _matched_outage_rows(state_name: str, station_key: str) -> List[Dict[str, Any]]:
         sk_norm = _norm_plant_token(station_key)
         if not sk_norm:
-            return 0.0, ""
+            return []
         aliases = set(crms_alias_by_plant.get(sk_norm, [sk_norm]))
-        # Strip trailing TPS/STPS/HPP/TPP for matching CRMS ELEMENT_NAME (e.g. BAKRESHWAR)
         base_tokens = set(aliases)
         for a in list(aliases):
             stripped = re.sub(r"\b(TPS|STPS|TPP|HPP|HES|GPS|TPP\s*STAGE.*)$", "", a).strip()
             if len(stripped) >= 3:
                 base_tokens.add(stripped)
-        matched_mw = 0.0
-        matched_names: List[str] = []
+        matched = []
         for r in outage_rows:
             if str(r.get("SECTOR") or "").upper() == "CENTRAL SECTOR":
                 continue
@@ -957,10 +1026,45 @@ def run_psp_excel_deep_check(db: Any, target_date_str: str) -> Dict[str, Any]:
             el_norm = _norm_plant_token(r.get("ELEMENT_NAME"))
             if not el_norm:
                 continue
+            target_pids = name_to_pids.get(sk_norm) or set()
+            if not target_pids:
+                for a in aliases:
+                    target_pids.update(name_to_pids.get(a, set()))
+            try:
+                unit_num = int(str(r.get("UNIT_NUMBER") or "").strip())
+            except ValueError:
+                unit_num = None
+            unit_pid = unit_to_pid.get((el_norm, unit_num)) if unit_num is not None else None
+            # Prefer dynamic Unit Master (units_data.rtg_plant_id) stage match when both sides resolve
+            if target_pids and unit_pid:
+                if unit_pid in target_pids:
+                    matched.append(r)
+                continue
             if any(tok == el_norm or (len(tok) >= 4 and (tok in el_norm or el_norm in tok)) for tok in base_tokens):
-                matched_mw += _clean_num_zero(r.get("INSTALLED_CAPACITY"))
-                matched_names.append(f"{r.get('ELEMENT_NAME')} U{r.get('UNIT_NUMBER')} ({r.get('INSTALLED_CAPACITY')} MW)")
-        return round(matched_mw, 2), ", ".join(matched_names)
+                matched.append(r)
+        return matched
+
+    def _calc_outage_at_moment(matched: List[Dict[str, Any]], moment_dt: Optional[datetime]) -> Tuple[float, str]:
+        mw = 0.0
+        names: List[str] = []
+        for r in matched:
+            out_dt = _parse_outage_dt(r.get("OUTAGE_DATE"), r.get("OUTAGE_TIME"))
+            rev_dt = _parse_outage_dt(r.get("REVIVAL_DATE"), r.get("REVIVAL_TIME"))
+            if moment_dt is not None and out_dt is not None:
+                is_out = (out_dt <= moment_dt) and (rev_dt is None or moment_dt < rev_dt)
+            else:
+                # If no timestamp available, consider unit out for the day
+                is_out = True
+            if is_out:
+                cap = _clean_num_zero(r.get("INSTALLED_CAPACITY"))
+                mw += cap
+                trip_s = f"{r.get('OUTAGE_DATE') or ''} {r.get('OUTAGE_TIME') or ''}".strip() or "N/A"
+                rev_s = f"{r.get('REVIVAL_DATE') or ''} {r.get('REVIVAL_TIME') or ''}".strip() or "Ongoing"
+                names.append(f"{r.get('ELEMENT_NAME')} U{r.get('UNIT_NUMBER')} ({cap:g} MW | Out: {trip_s} | Rev: {rev_s})")
+        return round(mw, 2), "; ".join(names)
+
+    dt_1900 = _parse_moment_dt(target_date_str, "19:00")
+    dt_0300 = _parse_moment_dt(target_date_str, "03:00")
 
     # --- 3. Section 3A Checks ---
     BYPASSED_3A_GENERATORS = {"MACHKUND", "PURULIA PSP"}
@@ -974,13 +1078,24 @@ def run_psp_excel_deep_check(db: Any, target_date_str: str) -> Dict[str, Any]:
         day_peak_raw = row.get("day_peak_raw")
         has_day_peak = day_peak_raw is not None
         day_peak_mw = day_peak_raw
+        day_peak_time = _clean_time(row.get("day_peak_time")) or ""
         avg_mw = row["avg_mw"]
         min_gen_mw = row.get("min_gen_mw")
         gross_mu = row["gross_mu"]
         net_mu = row["net_mu"]
 
-        outage_mw, outage_units = _calc_outage_mw(row["state"], row["station_key"])
-        cap_on_bar = round(max(0.0, inst_cap - outage_mw), 2) if inst_cap > 0 else 0.0
+        dt_dp = _parse_moment_dt(target_date_str, day_peak_time) if day_peak_time else None
+        matched_out = _matched_outage_rows(row["state"], row["station_key"])
+        out_mw_dp, out_units_dp = _calc_outage_at_moment(matched_out, dt_dp)
+        out_mw_19, out_units_19 = _calc_outage_at_moment(matched_out, dt_1900)
+        out_mw_03, out_units_03 = _calc_outage_at_moment(matched_out, dt_0300)
+
+        # Union tooltip detailing all matched unit outages with trip & restoration times
+        _, out_units_all = _calc_outage_at_moment(matched_out, None)
+
+        cap_bar_dp = round(max(0.0, inst_cap - out_mw_dp), 2) if inst_cap > 0 else 0.0
+        cap_bar_19 = round(max(0.0, inst_cap - out_mw_19), 2) if inst_cap > 0 else 0.0
+        cap_bar_03 = round(max(0.0, inst_cap - out_mw_03), 2) if inst_cap > 0 else 0.0
 
         chk_day_peak_ge = True if (is_bypassed_gen or not has_day_peak) else (
             day_peak_mw + 0.5 >= peak_mw
@@ -995,7 +1110,11 @@ def run_psp_excel_deep_check(db: Any, target_date_str: str) -> Dict[str, Any]:
         else:
             chk_gross_gt_net = round(gross_mu, 4) >= round(net_mu, 4)
         chk_day_peak_gt_min = True if (is_bypassed_gen or not has_day_peak or min_gen_mw is None or min_gen_mw <= 0) else (day_peak_mw > min_gen_mw)
-        chk_cap_on_bar = True if (is_bypassed_gen or not has_day_peak or cap_on_bar <= 0) else (day_peak_mw <= cap_on_bar + 0.5)
+
+        chk_cap_dp = True if (is_bypassed_gen or not has_day_peak or cap_bar_dp <= 0) else (day_peak_mw <= cap_bar_dp + 0.5)
+        chk_cap_19 = True if (is_bypassed_gen or cap_bar_19 <= 0) else (peak_mw <= cap_bar_19 + 0.5)
+        chk_cap_03 = True if (is_bypassed_gen or cap_bar_03 <= 0) else (off_peak_mw <= cap_bar_03 + 0.5)
+        chk_cap_on_bar = chk_cap_dp and chk_cap_19 and chk_cap_03
 
         reasons = []
         if not chk_day_peak_ge:
@@ -1004,8 +1123,12 @@ def run_psp_excel_deep_check(db: Any, target_date_str: str) -> Dict[str, Any]:
             reasons.append("Gross MU <= Net MU (Thermal)" if is_thermal else "Gross MU < Net MU")
         if not chk_day_peak_gt_min:
             reasons.append("Day Peak <= Min Gen")
-        if not chk_cap_on_bar:
-            reasons.append("Day Peak > Cap on Bar")
+        if not chk_cap_dp:
+            reasons.append(f"Day Peak > Cap on Bar ({f'at {day_peak_time}' if day_peak_time else 'DP'})")
+        if not chk_cap_19:
+            reasons.append("19:00 Peak > Cap on Bar")
+        if not chk_cap_03:
+            reasons.append("03:00 Off-Peak > Cap on Bar")
 
         overall_ok = chk_day_peak_ge and chk_gross_gt_net and chk_day_peak_gt_min and chk_cap_on_bar
         checks_3a.append({
@@ -1015,9 +1138,19 @@ def run_psp_excel_deep_check(db: Any, target_date_str: str) -> Dict[str, Any]:
             "fuel_category": row.get("fuel_category"),
             "is_thermal": is_thermal,
             "inst_cap": inst_cap,
-            "outage_mw": outage_mw,
-            "outage_units": outage_units,
-            "cap_on_bar": cap_on_bar,
+            "day_peak_time": day_peak_time,
+            "outage_mw": out_mw_dp,
+            "outage_mw_day_peak": out_mw_dp,
+            "outage_mw_peak": out_mw_19,
+            "outage_mw_off_peak": out_mw_03,
+            "outage_units": out_units_all or out_units_dp or out_units_19 or out_units_03,
+            "cap_on_bar": cap_bar_dp,
+            "cap_on_bar_day_peak": cap_bar_dp,
+            "cap_on_bar_peak": cap_bar_19,
+            "cap_on_bar_off_peak": cap_bar_03,
+            "chk_cap_dp": chk_cap_dp,
+            "chk_cap_19": chk_cap_19,
+            "chk_cap_03": chk_cap_03,
             "peak_mw": peak_mw,
             "off_peak_mw": off_peak_mw,
             "day_peak_mw": day_peak_mw,
@@ -1073,7 +1206,10 @@ def run_psp_excel_deep_check(db: Any, target_date_str: str) -> Dict[str, Any]:
             ("TOTAL RES", "renewable", "3A Total RES vs 2A Renewable"),
         ]:
             if label_3a in subs:
-                v3 = round(subs[label_3a], 3)
+                v3 = subs[label_3a]
+                if st == "WEST BENGAL" and label_3a == "TOTAL THERMAL":
+                    v3 += subs.get("TOTAL CESC", 0.0)
+                v3 = round(v3, 3)
                 v2 = round(row2a[key_2a], 3)
                 diff = round(v3 - v2, 3)
                 checks_3a_2a.append({
@@ -1191,7 +1327,7 @@ def run_psp_excel_deep_check(db: Any, target_date_str: str) -> Dict[str, Any]:
         sch_2a = round(row2a["drawal_schedule"], 3)
         sch_cv = curve_sched_net.get(st)
         sch_diff = round(sch_2a - sch_cv, 3) if sch_cv is not None else None
-        sch_ok, sch_err_pct = _within_pct(sch_2a, sch_cv, 2.0)
+        sch_ok, sch_err_pct = _within_pct(sch_2a, sch_cv, 0.5)
 
         drw_2a = round(row2a["actual_drawal"], 3)
         drw_cv = curve_drawal.get(st)
@@ -1251,6 +1387,7 @@ def run_psp_excel_deep_check(db: Any, target_date_str: str) -> Dict[str, Any]:
         },
         "curve_file": os.path.basename(curve_path) if curve_path else None,
         "curve_error": curve_error,
+        "tolerances": {"schedule_pct": 0.5, "drawal_pct": 2.0},
         "summary": {
             "3a_total": len(checks_3a),
             "3a_mismatches": sum(1 for r in checks_3a if not r["overall_ok"]),
@@ -1262,4 +1399,130 @@ def run_psp_excel_deep_check(db: Any, target_date_str: str) -> Dict[str, Any]:
         "checks_3a": checks_3a,
         "checks_3a_2a": checks_3a_2a,
         "checks_2a_crosscheck": checks_2a_crosscheck,
+    }
+
+
+def build_2a_curve_diff_trend(
+    db: Any,
+    state_name: str,
+    metric: str,
+    start_date_str: str,
+    end_date_str: str,
+) -> Dict[str, Any]:
+    """Build daily Curve vs 2A PSP difference trend (MU & %) for a state and date range."""
+    st_canon = _canon_state(state_name)
+    m_key = "schedule" if str(metric or "").strip().lower().startswith("sch") else "drawal"
+    tol_pct = 0.5 if m_key == "schedule" else 2.0
+
+    s_dt = datetime.strptime(start_date_str, "%Y-%m-%d").date()
+    e_dt = datetime.strptime(end_date_str, "%Y-%m-%d").date()
+    if s_dt > e_dt:
+        s_dt, e_dt = e_dt, s_dt
+    # Cap range to 62 days for responsive on-the-fly Excel parsing
+    if (e_dt - s_dt).days > 62:
+        s_dt = e_dt - timedelta(days=62)
+
+    fm_docs = list(db.db["frequency_mapping"].find({}, {"_id": 0, "plant_name": 1, "is_state": 1, "wbes_name": 1}))
+    wbes_by_state: Dict[str, str] = {}
+    for fm in fm_docs:
+        if fm.get("is_state") and fm.get("wbes_name"):
+            wbes_by_state[_canon_state(fm.get("plant_name"))] = str(fm["wbes_name"]).strip().upper()
+    target_wbes = wbes_by_state.get(st_canon)
+
+    drawal_alias = {
+        "bseb": "BIHAR",
+        "jseb": "JHARKHAND",
+        "dvc": "DVC",
+        "gridco": "ODISHA",
+        "wbseb": "WEST BENGAL",
+        "sikkim": "SIKKIM",
+    }
+
+    rows: List[Dict[str, Any]] = []
+    curr = s_dt
+    while curr <= e_dt:
+        d_str = curr.isoformat()
+        curr += timedelta(days=1)
+
+        psp_val: Optional[float] = None
+        curve_val: Optional[float] = None
+
+        fmeta = resolve_latest_psp_excel(d_str)
+        if fmeta:
+            try:
+                parsed = parse_psp_excel(fmeta["filepath"], d_str)
+                for r2a in parsed.get("section_2a") or []:
+                    if _canon_state(r2a.get("state")) == st_canon:
+                        psp_val = round(float(r2a["drawal_schedule"] if m_key == "schedule" else r2a["actual_drawal"]), 3)
+                        break
+            except Exception:
+                pass
+
+        cpath = _find_curve_file(d_str)
+        if cpath:
+            try:
+                cwb = load_workbook(cpath, data_only=True, read_only=True)
+                if m_key == "schedule" and target_wbes and "SCHD&DC" in cwb.sheetnames:
+                    ws_sch = cwb["SCHD&DC"]
+                    sch_rows = list(ws_sch.iter_rows(min_row=1, max_row=105, values_only=True))
+                    h_idx = None
+                    col_idx = None
+                    target_col = f"{target_wbes}_SCHED_NET"
+                    for ri in range(min(5, len(sch_rows))):
+                        for ci, val in enumerate(sch_rows[ri] or []):
+                            vs = str(val or "").strip().upper()
+                            if vs == target_col:
+                                h_idx = ri
+                                col_idx = ci
+                                break
+                        if col_idx is not None:
+                            break
+                    if h_idx is not None and col_idx is not None:
+                        data_rows = sch_rows[h_idx + 1: h_idx + 97]
+                        vals = [_clean_num(r[col_idx]) for r in data_rows if r and col_idx < len(r) and _clean_num(r[col_idx]) is not None]
+                        if vals:
+                            curve_val = round(sum(vals) / 4000.0, 3)
+                elif m_key == "drawal" and "30SEC" in cwb.sheetnames:
+                    ws_30 = cwb["30SEC"]
+                    r30 = list(ws_30.iter_rows(min_row=5, max_row=2887, min_col=49, max_col=55, values_only=True))
+                    if len(r30) >= 4:
+                        state_hdr = r30[1]
+                        data_rows = r30[3:]
+                        for ci, h in enumerate(state_hdr):
+                            hs = str(h or "").strip().lower()
+                            if drawal_alias.get(hs) == st_canon:
+                                vals = [_clean_num(r[ci]) for r in data_rows if r and ci < len(r) and _clean_num(r[ci]) is not None]
+                                if vals:
+                                    curve_val = round(sum(vals) / 120000.0, 3)
+                                break
+                cwb.close()
+            except Exception:
+                pass
+
+        diff_mu = None
+        diff_pct = None
+        ok = False
+        if psp_val is not None and curve_val is not None:
+            diff_mu = round(psp_val - curve_val, 3)
+            denom = max(abs(psp_val), abs(curve_val))
+            diff_pct = 0.0 if denom < 1e-6 else round((psp_val - curve_val) / denom * 100.0, 2)
+            ok = abs(diff_pct) <= tol_pct
+
+        rows.append({
+            "date": d_str,
+            "psp_mu": psp_val,
+            "curve_mu": curve_val,
+            "diff_mu": diff_mu,
+            "diff_pct": diff_pct,
+            "ok": ok,
+        })
+
+    return {
+        "state": st_canon,
+        "metric": m_key,
+        "metric_label": "Schedule (Net SCH)" if m_key == "schedule" else "Drawal",
+        "tolerance_pct": tol_pct,
+        "start_date": s_dt.isoformat(),
+        "end_date": e_dt.isoformat(),
+        "rows": rows,
     }

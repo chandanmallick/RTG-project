@@ -3131,27 +3131,61 @@ def build_report_checking_rows(db, target_date_str: str, curve_metrics: dict):
         ("off_peak_demand", "Off Peak Demand", "pspstatedemandforecast.OFF_PEAK_MAX_DEMAND_MET", "configured off-peak hour from curve file", "off_peak_demand_time"),
         ("min_demand", "Min Demand", "pspstatedemandrequirement.MIN_DEMAND_MET", "minimum value from mapped 30-sec curve column", None),
     ]
-    try:
-        hourly_demand_data = get_hourly_demand_lookup(db, target_date_str)
-        hourly_demand_lookup = hourly_demand_data.get("hourly", {})
-        hourly_min_lookup = hourly_demand_data.get("min", {})
-        hourly_demand_error = None
-    except Exception as exc:
-        hourly_demand_lookup = {}
-        hourly_min_lookup = {}
-        hourly_demand_error = str(exc)
+    shortage_cc = build_shortage_excel_crosscheck(db, target_date_str)
+    demand_15m_lookup: Dict[str, Dict[str, Optional[float]]] = {}
+    demand_15m_min_lookup: Dict[str, Optional[float]] = {}
+    demand_15m_time_totals: Dict[str, List[float]] = {}
+    for sc_row in shortage_cc.get("rows") or []:
+        st_upper = _norm_shortage_state(sc_row.get("state") or "").upper()
+        if not st_upper:
+            continue
+        t_map: Dict[str, Optional[float]] = {}
+        vals_only: List[float] = []
+        for blk in sc_row.get("blockwise_series") or []:
+            t_key = str(blk.get("time") or "").strip()
+            d_val = blk.get("demand_mw")
+            if t_key:
+                t_map[t_key] = to_float(d_val) if d_val is not None else None
+                if d_val is not None and st_upper != "RAILWAYS_ER ISTS":
+                    demand_15m_time_totals.setdefault(t_key, []).append(to_float(d_val))
+            if d_val is not None:
+                vals_only.append(to_float(d_val))
+        demand_15m_lookup[st_upper] = t_map
+        demand_15m_min_lookup[st_upper] = round(min(vals_only), 2) if vals_only else None
+    if demand_15m_time_totals:
+        er_map = {t_key: round(sum(vlist), 2) for t_key, vlist in demand_15m_time_totals.items() if vlist}
+        demand_15m_lookup["ER"] = er_map
+        demand_15m_min_lookup["ER"] = round(min(er_map.values()), 2) if er_map else None
+
+    def _norm_hhmm(val) -> Optional[str]:
+        if val is None:
+            return None
+        s = str(val).strip()
+        m = re.match(r"^(\d{1,2})[:.](\d{1,2})", s)
+        if not m:
+            return None
+        hh, mm = int(m.group(1)), int(m.group(2))
+        if 0 <= hh <= 23 and 0 <= mm <= 59:
+            return f"{hh:02d}:{mm:02d}"
+        return None
+
+    sc_errors = shortage_cc.get("errors")
+    hourly_demand_error = "; ".join(sc_errors) if sc_errors else None
     demand_rows = []
     for state in states:
         state_values = target_values.get(state, {})
+        st_upper = _norm_shortage_state(state).upper()
+        state_15m_map = demand_15m_lookup.get(st_upper, {})
         row = {"state": state}
-        for metric_key, _, _, _, time_key in demand_metrics:
+        for metric_key, metric_label, _, _, time_key in demand_metrics:
             operational_value = state_values.get(metric_key)
             curve_value = curve_metrics.get(state, {}).get(metric_key)
             time_value = state_values.get(time_key) if time_key else None
-            hour = hourly_boundary_hour(time_value)
-            hourly_value = hourly_demand_lookup.get((state, hour)) if hour is not None else None
+            hhmm = _norm_hhmm(time_value)
             if metric_key == "min_demand":
-                hourly_value = hourly_min_lookup.get(state)
+                file_15m_value = demand_15m_min_lookup.get(st_upper)
+            else:
+                file_15m_value = state_15m_map.get(hhmm) if hhmm else None
             row[f"{metric_key}_operational"] = operational_value
             row[f"{metric_key}_yesterday"] = yesterday_values.get(state, {}).get(metric_key)
             row[f"{metric_key}_time"] = time_value
@@ -3163,27 +3197,31 @@ def build_report_checking_rows(db, target_date_str: str, curve_metrics: dict):
                 ]
             row[f"{metric_key}_same_day_last_week"] = last_week_values.get(state, {}).get(metric_key)
             row[f"{metric_key}_same_day_last_year"] = last_year_values.get(state, {}).get(metric_key)
-            row[f"{metric_key}_hourly_api"] = hourly_value
+            row[f"{metric_key}_hourly_api"] = file_15m_value
+            row[f"{metric_key}_15m_file"] = file_15m_value
             row[f"{metric_key}_hourly_diff"] = (
-                round(to_float(operational_value) - to_float(hourly_value), 3)
-                if operational_value is not None and hourly_value is not None
+                round(to_float(operational_value) - to_float(file_15m_value), 3)
+                if operational_value is not None and file_15m_value is not None
                 else None
             )
-            if metric_key == "max_demand":
+            if metric_key in {"max_demand", "peak_demand", "off_peak_demand"}:
                 tolerance_mw = 1.0
-                if hour is None:
-                    row["max_demand_hourly_status"] = None
-                    row["max_demand_hourly_reason"] = f"PSP max demand time {time_value or 'N/A'} is not an hourly boundary, so HOUR_DEMAND cross-check is skipped."
-                elif hourly_value is None:
-                    row["max_demand_hourly_status"] = False
-                    row["max_demand_hourly_reason"] = f"No HOUR_DEMAND found for {state} at {hour:02d}:00."
+                if not state_15m_map:
+                    row[f"{metric_key}_hourly_status"] = None
+                    row[f"{metric_key}_hourly_reason"] = f"15-min file data not available for {state}."
+                elif not hhmm:
+                    row[f"{metric_key}_hourly_status"] = None
+                    row[f"{metric_key}_hourly_reason"] = f"PSP {metric_label} time {time_value or 'N/A'} could not be parsed for 15-min file lookup."
+                elif file_15m_value is None:
+                    row[f"{metric_key}_hourly_status"] = False
+                    row[f"{metric_key}_hourly_reason"] = f"No 15-min file value found for {state} at {hhmm}."
                 else:
-                    diff = abs(to_float(operational_value) - to_float(hourly_value))
-                    row["max_demand_hourly_status"] = diff <= tolerance_mw
-                    row["max_demand_hourly_reason"] = (
-                        f"Matched HOUR_DEMAND at {hour:02d}:00 within {tolerance_mw} MW tolerance. PSP {operational_value}, hourly {hourly_value}, diff {round(diff, 3)}."
+                    diff = abs(to_float(operational_value) - to_float(file_15m_value))
+                    row[f"{metric_key}_hourly_status"] = diff <= tolerance_mw
+                    row[f"{metric_key}_hourly_reason"] = (
+                        f"Matched 15-min file at {hhmm} within {tolerance_mw} MW tolerance. PSP {operational_value}, 15-min file {round(to_float(file_15m_value), 2)}, diff {round(diff, 3)}."
                         if diff <= tolerance_mw
-                        else f"Mismatch at {hour:02d}:00 beyond {tolerance_mw} MW tolerance. PSP {operational_value}, hourly {hourly_value}, diff {round(diff, 3)}."
+                        else f"Mismatch vs 15-min file at {hhmm} beyond {tolerance_mw} MW tolerance. PSP {operational_value}, 15-min file {round(to_float(file_15m_value), 2)}, diff {round(diff, 3)}."
                     )
             row[f"{metric_key}_curve"] = curve_value
             row[f"{metric_key}_diff"] = (
@@ -3198,8 +3236,8 @@ def build_report_checking_rows(db, target_date_str: str, curve_metrics: dict):
         "unit": "MW",
         "table_type": "demand",
         "include_curve_columns": True,
-        "source_key": "Single demand section. PSP operational sources: MAX_DEMAND, PEAK_MAX_DEMAND_MET, OFF_PEAK_MAX_DEMAND_MET, MIN_DEMAND_MET. Hourly cross-check uses Loadshed API HOUR_DEMAND when PSP time is exactly HH:00. Curve uses configured peak/off-peak hours and mapped 30-sec columns.",
-        "hourly_demand_source": "loadshed_api_url / HOUR_DEMAND",
+        "source_key": "Single demand section. PSP operational sources: MAX_DEMAND, PEAK_MAX_DEMAND_MET, OFF_PEAK_MAX_DEMAND_MET, MIN_DEMAND_MET. 15-min cross-check compares Max/Peak/Off-Peak against DemandAndShortageData_dd_mm_yyyy.xlsx (A20:CS27) at PSP time. Curve uses configured peak/off-peak hours and mapped 30-sec columns.",
+        "hourly_demand_source": "DemandAndShortageData_dd_mm_yyyy.xlsx (15-min Demand A20:CS27)",
         "hourly_demand_error": hourly_demand_error,
         "logic": [
             {"type": label, "psp_source": psp_source, "curve_source": curve_source}
@@ -3238,7 +3276,7 @@ def build_report_checking_rows(db, target_date_str: str, curve_metrics: dict):
         {"_id": 0, "date": 1, "pspTransnationalExchangeState": 1, "pspTransnationalExchangeLine": 1}
     )
     tables.append(build_transnational_exchange_check(exchange_doc))
-    tables.append(build_shortage_excel_crosscheck(db, target_date_str))
+    tables.append(shortage_cc)
     return tables
 
 def get_power_system_base_rows(db, target_date_str: str):
@@ -3555,6 +3593,31 @@ async def get_psp_report_checking(date_str: str = None, include_curve: bool = Fa
         }
     except ValueError:
         return {"success": False, "message": "Invalid date_str. Use YYYY-MM-DD."}
+    except Exception as exc:
+        traceback.print_exc()
+        return {"success": False, "message": str(exc)}
+
+
+@router.get("/report-checking/excel-deep-check/trend")
+async def get_psp_2a_curve_diff_trend(
+    state: str,
+    metric: str = "drawal",
+    start_date: str = None,
+    end_date: str = None,
+):
+    """On-the-fly Curve vs 2A PSP difference trend (MU & %) over a date range."""
+    try:
+        from services.psp_excel_parser import build_2a_curve_diff_trend
+
+        db = MongoService()
+        e_str = end_date or date.today().strftime("%Y-%m-%d")
+        s_str = start_date or (date.fromisoformat(e_str) - timedelta(days=6)).isoformat()
+        date.fromisoformat(s_str)
+        date.fromisoformat(e_str)
+        result = build_2a_curve_diff_trend(db, state, metric, s_str, e_str)
+        return {"success": True, **result}
+    except ValueError:
+        return {"success": False, "message": "Invalid date format. Use YYYY-MM-DD."}
     except Exception as exc:
         traceback.print_exc()
         return {"success": False, "message": str(exc)}
@@ -7528,6 +7591,374 @@ async def get_mis_psp_snapshot_output(
         }
     except ValueError:
         return {"success": False, "message": "Invalid date. Use YYYY-MM-DD."}
+    except Exception as exc:
+        traceback.print_exc()
+        return {"success": False, "message": str(exc)}
+
+
+# ======================================================================
+# ALL INDIA 15-MIN DEMAND HISTORICAL & LIVE ANALYSIS (MIS REPORT)
+# ======================================================================
+
+ALL_INDIA_15MIN_COLLECTION = "all_india_15min_demand"
+
+
+class AllIndiaDemandRangeItem(BaseModel):
+    label: str | None = None
+    start_date: str
+    end_date: str
+
+
+class AllIndiaDemandAnalysisRequest(BaseModel):
+    mode: str = "range_compare"  # "range_compare" | "cross_year" | "block_profile"
+    ranges: list[AllIndiaDemandRangeItem] | None = None
+    cross_year_start: str | None = "04-01"  # MM-DD
+    cross_year_end: str | None = "06-30"    # MM-DD
+    years: list[int] | None = None
+    profile_dates: list[str] | None = None
+    metric: str = "max_demand"  # "max_demand" | "max_solar_demand" | "max_non_solar_demand"
+
+
+def _block_to_time_str(block_num: int) -> str:
+    total_mins = int(block_num) * 15
+    hh, mm = divmod(total_mins, 60)
+    return f"{hh:02d}:{mm:02d}"
+
+
+def _build_all_india_doc_from_psp_live(live_doc: dict) -> dict | None:
+    """Fallback builder for dates newer than the historical Excel import using India_15_Min_Demand."""
+    raw_rows = live_doc.get("raw_rows") or []
+    date_str = live_doc.get("date")
+    if not date_str or not raw_rows:
+        return None
+    blocks = [None] * 96
+    for idx, row in enumerate(raw_rows[:96]):
+        val = (
+            float(row.get("AI_GAS") or 0)
+            + float(row.get("AI_HYD") or 0)
+            + float(row.get("AI_NUC") or 0)
+            + float(row.get("AI_TH") or 0)
+            + float(row.get("AI_WIND") or 0)
+            + float(row.get("AI_SOLAR") or 0)
+            + float(row.get("AI_OTHERS") or 0)
+            + float(row.get("NET_TRANSNATIONAL_EXCHANGE") or 0)
+        )
+        blocks[idx] = round(val, 2)
+
+    valid_pairs = [(i + 1, v) for i, v in enumerate(blocks) if v is not None]
+    if not valid_pairs:
+        return None
+    solar_pairs = [(b, v) for b, v in valid_pairs if 37 <= b <= 68]
+    non_solar_pairs = [(b, v) for b, v in valid_pairs if b < 37 or b > 68]
+    max_b, max_v = max(valid_pairs, key=lambda x: x[1])
+    min_b, min_v = min(valid_pairs, key=lambda x: x[1])
+    sol_b, sol_v = max(solar_pairs, key=lambda x: x[1]) if solar_pairs else (None, None)
+    non_sol_b, non_sol_v = max(non_solar_pairs, key=lambda x: x[1]) if non_solar_pairs else (None, None)
+    vals = [v for _, v in valid_pairs]
+    dt = date.fromisoformat(date_str)
+    return {
+        "date": date_str,
+        "date_key": int(date_str.replace("-", "")),
+        "year": dt.year,
+        "month": dt.month,
+        "day": dt.day,
+        "blocks": blocks,
+        "block_count": len(valid_pairs),
+        "max_demand": max_v,
+        "max_demand_block": max_b,
+        "max_demand_time": _block_to_time_str(max_b),
+        "max_solar_demand": sol_v,
+        "max_solar_block": sol_b,
+        "max_solar_time": _block_to_time_str(sol_b) if sol_b else None,
+        "max_non_solar_demand": non_sol_v,
+        "max_non_solar_block": non_sol_b,
+        "max_non_solar_time": _block_to_time_str(non_sol_b) if non_sol_b else None,
+        "min_demand": min_v,
+        "min_demand_block": min_b,
+        "min_demand_time": _block_to_time_str(min_b),
+        "avg_demand": round(sum(vals) / len(vals), 2),
+        "energy_mu": round(sum(vals) / 4000.0, 3),
+        "source": "India_15_Min_Demand",
+    }
+
+
+def _fetch_all_india_demand_docs(db: MongoService, start_date: str, end_date: str, include_blocks: bool = False) -> list[dict]:
+    proj = {"_id": 0}
+    if not include_blocks:
+        proj["blocks"] = 0
+    col = db.db[ALL_INDIA_15MIN_COLLECTION]
+    docs = list(col.find({"date": {"$gte": start_date, "$lte": end_date}}, proj).sort("date", 1))
+    seen_dates = {d["date"] for d in docs}
+
+    # Auto-fallback to live India_15_Min_Demand for any future dates not in historical import
+    live_cursor = db.india_15_min_demand_collection.find(
+        {"date": {"$gte": start_date, "$lte": end_date}},
+        {"_id": 0, "date": 1, "raw_rows": 1},
+    )
+    for live_doc in live_cursor:
+        d_str = live_doc.get("date")
+        if d_str and d_str not in seen_dates:
+            built = _build_all_india_doc_from_psp_live(live_doc)
+            if built:
+                if not include_blocks:
+                    built.pop("blocks", None)
+                docs.append(built)
+                seen_dates.add(d_str)
+
+    docs.sort(key=lambda x: x["date"])
+    return docs
+
+
+def _summarize_demand_docs(docs: list[dict], label: str, start_date: str, end_date: str) -> dict:
+    if not docs:
+        return {
+            "label": label,
+            "start_date": start_date,
+            "end_date": end_date,
+            "days_with_data": 0,
+            "max_demand": None,
+            "max_demand_date": None,
+            "max_demand_time": None,
+            "max_solar_demand": None,
+            "max_solar_date": None,
+            "max_solar_time": None,
+            "max_non_solar_demand": None,
+            "max_non_solar_date": None,
+            "max_non_solar_time": None,
+            "min_demand": None,
+            "min_demand_date": None,
+            "avg_daily_max": None,
+            "avg_daily_energy_mu": None,
+            "total_energy_mu": None,
+        }
+    max_doc = max((d for d in docs if d.get("max_demand") is not None), key=lambda d: d["max_demand"], default=None)
+    sol_doc = max((d for d in docs if d.get("max_solar_demand") is not None), key=lambda d: d["max_solar_demand"], default=None)
+    nonsol_doc = max((d for d in docs if d.get("max_non_solar_demand") is not None), key=lambda d: d["max_non_solar_demand"], default=None)
+    min_doc = min((d for d in docs if d.get("min_demand") is not None), key=lambda d: d["min_demand"], default=None)
+    daily_maxes = [d["max_demand"] for d in docs if d.get("max_demand") is not None]
+    energies = [d["energy_mu"] for d in docs if d.get("energy_mu") is not None]
+    return {
+        "label": label,
+        "start_date": start_date,
+        "end_date": end_date,
+        "days_with_data": len(docs),
+        "max_demand": max_doc["max_demand"] if max_doc else None,
+        "max_demand_date": max_doc["date"] if max_doc else None,
+        "max_demand_time": max_doc.get("max_demand_time") if max_doc else None,
+        "max_solar_demand": sol_doc["max_solar_demand"] if sol_doc else None,
+        "max_solar_date": sol_doc["date"] if sol_doc else None,
+        "max_solar_time": sol_doc.get("max_solar_time") if sol_doc else None,
+        "max_non_solar_demand": nonsol_doc["max_non_solar_demand"] if nonsol_doc else None,
+        "max_non_solar_date": nonsol_doc["date"] if nonsol_doc else None,
+        "max_non_solar_time": nonsol_doc.get("max_non_solar_time") if nonsol_doc else None,
+        "min_demand": min_doc["min_demand"] if min_doc else None,
+        "min_demand_date": min_doc["date"] if min_doc else None,
+        "avg_daily_max": round(sum(daily_maxes) / len(daily_maxes), 2) if daily_maxes else None,
+        "avg_daily_energy_mu": round(sum(energies) / len(energies), 2) if energies else None,
+        "total_energy_mu": round(sum(energies), 2) if energies else None,
+    }
+
+
+@router.get("/mis/all-india-demand/coverage")
+async def get_all_india_demand_coverage():
+    """Return available date coverage & years in all_india_15min_demand + India_15_Min_Demand."""
+    try:
+        db = MongoService()
+        col = db.db[ALL_INDIA_15MIN_COLLECTION]
+        hist_first = col.find_one(sort=[("date", 1)], projection={"date": 1, "_id": 0})
+        hist_last = col.find_one(sort=[("date", -1)], projection={"date": 1, "_id": 0})
+        hist_count = col.count_documents({})
+        hist_years = sorted(col.distinct("year"))
+
+        live_first = db.india_15_min_demand_collection.find_one(sort=[("date", 1)], projection={"date": 1, "_id": 0})
+        live_last = db.india_15_min_demand_collection.find_one(sort=[("date", -1)], projection={"date": 1, "_id": 0})
+        live_count = db.india_15_min_demand_collection.count_documents({})
+
+        min_candidates = [d["date"] for d in (hist_first, live_first) if d and d.get("date")]
+        max_candidates = [d["date"] for d in (hist_last, live_last) if d and d.get("date")]
+        min_date = min(min_candidates) if min_candidates else None
+        max_date = max(max_candidates) if max_candidates else None
+        if max_date:
+            max_yr = int(max_date[:4])
+            if max_yr not in hist_years:
+                hist_years.append(max_yr)
+                hist_years.sort()
+
+        return {
+            "success": True,
+            "min_date": min_date,
+            "max_date": max_date,
+            "years": hist_years,
+            "historical_collection": {
+                "name": ALL_INDIA_15MIN_COLLECTION,
+                "count": hist_count,
+                "min_date": hist_first.get("date") if hist_first else None,
+                "max_date": hist_last.get("date") if hist_last else None,
+            },
+            "live_psp_collection": {
+                "name": "India_15_Min_Demand",
+                "count": live_count,
+                "min_date": live_first.get("date") if live_first else None,
+                "max_date": live_last.get("date") if live_last else None,
+            },
+        }
+    except Exception as exc:
+        traceback.print_exc()
+        return {"success": False, "message": str(exc)}
+
+
+@router.post("/mis/all-india-demand/analysis")
+async def analyze_all_india_15min_demand(req: AllIndiaDemandAnalysisRequest):
+    """Compare All India Max, Solar (09:00-17:00), and Non-Solar demand across date ranges, years, or 15-min blocks."""
+    try:
+        db = MongoService()
+        mode = (req.mode or "range_compare").strip().lower()
+
+        if mode == "range_compare":
+            ranges = req.ranges or [
+                AllIndiaDemandRangeItem(
+                    label="Last 30 Days",
+                    start_date=(date.today() - timedelta(days=30)).isoformat(),
+                    end_date=date.today().isoformat(),
+                )
+            ]
+            range_summaries = []
+            series_by_range = []
+            max_len = 0
+            for idx, r in enumerate(ranges):
+                s_dt = date.fromisoformat(r.start_date)
+                e_dt = date.fromisoformat(r.end_date)
+                if s_dt > e_dt:
+                    s_dt, e_dt = e_dt, s_dt
+                label = (r.label or "").strip() or f"{s_dt.isoformat()} to {e_dt.isoformat()}"
+                docs = _fetch_all_india_demand_docs(db, s_dt.isoformat(), e_dt.isoformat(), include_blocks=False)
+                range_summaries.append(_summarize_demand_docs(docs, label, s_dt.isoformat(), e_dt.isoformat()))
+                series_by_range.append({"key": f"r{idx}", "label": label, "docs": docs})
+                max_len = max(max_len, len(docs))
+
+            # Aligned comparison rows by day index (for multi-range overlay)
+            compare_chart_rows = []
+            for day_idx in range(max_len):
+                row = {"day_index": day_idx + 1, "day_label": f"Day {day_idx + 1}"}
+                for s in series_by_range:
+                    if day_idx < len(s["docs"]):
+                        d = s["docs"][day_idx]
+                        row[f"{s['key']}_date"] = d["date"]
+                        row[f"{s['key']}_max"] = d.get("max_demand")
+                        row[f"{s['key']}_solar"] = d.get("max_solar_demand")
+                        row[f"{s['key']}_non_solar"] = d.get("max_non_solar_demand")
+                        row[f"{s['key']}_energy"] = d.get("energy_mu")
+                compare_chart_rows.append(row)
+
+            daily_rows = series_by_range[0]["docs"] if series_by_range else []
+            return {
+                "success": True,
+                "mode": "range_compare",
+                "range_summaries": range_summaries,
+                "daily_rows": daily_rows,
+                "compare_chart_rows": compare_chart_rows,
+                "series_meta": [{"key": s["key"], "label": s["label"]} for s in series_by_range],
+            }
+
+        if mode == "cross_year":
+            start_mmdd = (req.cross_year_start or "04-01").strip()
+            end_mmdd = (req.cross_year_end or "06-30").strip()
+            sm, sd = map(int, start_mmdd.split("-"))
+            em, ed = map(int, end_mmdd.split("-"))
+            wraps_year = (sm, sd) > (em, ed)
+
+            avail_years = sorted(db.db[ALL_INDIA_15MIN_COLLECTION].distinct("year"))
+            years = sorted({int(y) for y in (req.years or avail_years[-5:])})
+
+            yearly_summaries = []
+            chart_by_mmdd: dict[str, dict] = {}
+            prev_summary = None
+
+            for yr in years:
+                s_date = f"{yr:04d}-{sm:02d}-{sd:02d}"
+                e_yr = yr + 1 if wraps_year else yr
+                e_date = f"{e_yr:04d}-{em:02d}-{ed:02d}"
+                docs = _fetch_all_india_demand_docs(db, s_date, e_date, include_blocks=False)
+                summary = _summarize_demand_docs(docs, str(yr), s_date, e_date)
+                summary["year"] = yr
+                for field, yoy_key in (
+                    ("max_demand", "yoy_max_pct"),
+                    ("max_solar_demand", "yoy_solar_pct"),
+                    ("max_non_solar_demand", "yoy_non_solar_pct"),
+                ):
+                    cur_v = summary.get(field)
+                    prev_v = prev_summary.get(field) if prev_summary else None
+                    summary[yoy_key] = (
+                        round(((cur_v - prev_v) / prev_v) * 100.0, 2)
+                        if cur_v is not None and prev_v not in (None, 0)
+                        else None
+                    )
+                if summary["days_with_data"] > 0:
+                    prev_summary = summary
+                yearly_summaries.append(summary)
+
+                for d in docs:
+                    mm_dd = d["date"][5:]
+                    if mm_dd == "02-29":
+                        continue
+                    sort_key = (0 if not wraps_year or int(mm_dd[:2]) >= sm else 1, mm_dd)
+                    entry = chart_by_mmdd.setdefault(mm_dd, {"mm_dd": mm_dd, "_sort": sort_key})
+                    entry[f"y{yr}_max_demand"] = d.get("max_demand")
+                    entry[f"y{yr}_max_solar_demand"] = d.get("max_solar_demand")
+                    entry[f"y{yr}_max_non_solar_demand"] = d.get("max_non_solar_demand")
+                    entry[f"y{yr}_date"] = d["date"]
+
+            cross_year_chart_rows = [
+                {k: v for k, v in row.items() if k != "_sort"}
+                for row in sorted(chart_by_mmdd.values(), key=lambda r: r["_sort"])
+            ]
+            return {
+                "success": True,
+                "mode": "cross_year",
+                "window": f"{start_mmdd} to {end_mmdd}",
+                "years": years,
+                "yearly_summaries": yearly_summaries,
+                "cross_year_chart_rows": cross_year_chart_rows,
+            }
+
+        if mode == "block_profile":
+            dates = sorted({d.strip() for d in (req.profile_dates or []) if d and d.strip()})
+            if not dates:
+                dates = [(date.today() - timedelta(days=1)).isoformat()]
+            docs_by_date = {}
+            for d_str in dates:
+                fetched = _fetch_all_india_demand_docs(db, d_str, d_str, include_blocks=True)
+                if fetched:
+                    docs_by_date[d_str] = fetched[0]
+
+            block_rows = []
+            for b in range(1, 97):
+                row = {
+                    "block": b,
+                    "time": _block_to_time_str(b),
+                    "is_solar": 37 <= b <= 68,
+                }
+                for d_str in dates:
+                    doc = docs_by_date.get(d_str)
+                    blocks = (doc or {}).get("blocks") or []
+                    row[d_str] = blocks[b - 1] if b - 1 < len(blocks) else None
+                block_rows.append(row)
+
+            summaries = [
+                _summarize_demand_docs([docs_by_date[d]] if d in docs_by_date else [], d, d, d)
+                for d in dates
+            ]
+            return {
+                "success": True,
+                "mode": "block_profile",
+                "dates": dates,
+                "block_rows": block_rows,
+                "summaries": summaries,
+            }
+
+        return {"success": False, "message": f"Unsupported mode: {mode}"}
+    except ValueError as exc:
+        return {"success": False, "message": f"Invalid date/window format: {exc}"}
     except Exception as exc:
         traceback.print_exc()
         return {"success": False, "message": str(exc)}

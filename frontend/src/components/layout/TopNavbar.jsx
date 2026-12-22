@@ -181,6 +181,7 @@ export default function TopNavbar() {
     location.pathname === "/analytics/data-validation" ||
     location.pathname === "/outage-analysis" ||
     location.pathname === "/outage-analysis/ml-training" ||
+    location.pathname === "/analytics/weather-data" ||
     location.pathname === "/mis-report" ||
     location.pathname === "/analytics/power-map" ||
     location.pathname.startsWith("/analytics/data-validation");
@@ -536,6 +537,16 @@ export default function TopNavbar() {
                     iconBg="#F0FDFA"
                     path="/analytics/power-map"
                     active={location.pathname === "/analytics/power-map"}
+                    onClick={handleNavigate}
+                  />
+                  <DropdownItem
+                    title="Weather Data"
+                    description="Historical NASA POWER temperature fetch & DB archive"
+                    icon={Activity}
+                    iconColor="#03624C"
+                    iconBg="#E6F4F1"
+                    path="/analytics/weather-data"
+                    active={location.pathname === "/analytics/weather-data"}
                     onClick={handleNavigate}
                   />
                 </Box>

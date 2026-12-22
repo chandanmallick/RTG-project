@@ -30,6 +30,7 @@ from crew_legacy.admin_logic.notification_service import (
 logger = logging.getLogger("replacement_roster_service")
 KOLKATA_TZ = ZoneInfo("Asia/Kolkata")
 CONFIG_ID = "replacement-roster-config"
+SEQUENCE_START_DATE = "2026-11-16"
 
 
 def clean_id(value) -> str:
@@ -690,9 +691,9 @@ def get_candidate_cycle_rejections(
     if cooldown_target < 4 and cfg.get("denialCooldownIterations") is None:
         cooldown_target = 4
 
-    # Find latest replacement duty in employee_daily_collection to anchor the current cycle
+    # Find latest replacement duty on or after SEQUENCE_START_DATE to anchor the current cycle
     latest_rep = employee_daily_collection.find_one(
-        {"employeeId": cid, "replacementDuty": True},
+        {"employeeId": cid, "replacementDuty": True, "date": {"$gte": SEQUENCE_START_DATE}},
         sort=[("date", -1), ("updatedAt", -1)],
     )
     cycle_anchor_dt = None
@@ -757,6 +758,8 @@ def get_candidate_cycle_rejections(
 
     cycle_denials = []
     for item in raw_denials:
+        if item["date"] and item["date"] < SEQUENCE_START_DATE:
+            continue
         if cycle_anchor_dt and item["timestamp"]:
             if item["timestamp"] <= cycle_anchor_dt:
                 continue
@@ -827,12 +830,28 @@ def get_employee_duty_matrix(month: str = None) -> Dict[str, Any]:
     cooldown_target = int(config.get("denialCooldownIterations") or 4)
     rejection_counters = config.get("rejectionCounters") or {}
 
+    excluded_shift_group_ids = get_active_shift_group_member_ids()
+    eligible_emp_docs = {}
+    for emp in employee_collection.find({"isActive": {"$ne": False}}):
+        if str(emp.get("dutyType") or "").strip().lower() != "replacement":
+            continue
+        emp_ids = [clean_id(emp.get("userId")), clean_id(emp.get("employeeId"))]
+        emp_ids = [x for x in emp_ids if x]
+        if not emp_ids or any(x in excluded_shift_group_ids for x in emp_ids):
+            continue
+        primary_id = emp_ids[0]
+        eligible_emp_docs[primary_id] = emp
+        for x in emp_ids:
+            eligible_emp_docs[x] = emp
+
     sic_pool = config.get("sicPool") or []
     shift_eng_pool = config.get("shiftEngineerPool") or []
 
     all_pool_employees = {}
     for item in sic_pool:
         eid = clean_id(item.get("employeeId"))
+        if eid not in eligible_emp_docs:
+            continue
         all_pool_employees[eid] = {
             "employeeId": eid,
             "name": item.get("name"),
@@ -843,6 +862,8 @@ def get_employee_duty_matrix(month: str = None) -> Dict[str, Any]:
         }
     for item in shift_eng_pool:
         eid = clean_id(item.get("employeeId"))
+        if eid not in eligible_emp_docs:
+            continue
         if eid not in all_pool_employees:
             all_pool_employees[eid] = {
                 "employeeId": eid,
@@ -867,14 +888,16 @@ def get_employee_duty_matrix(month: str = None) -> Dict[str, Any]:
             "totalReplacementDuties": 0,
             "dutyTypeBreakdown": {},
             "duties": [],
-            "rejectionCount": rejection_counters.get(eid, 0),
+            "historicalDuties": [],
+            "rejectionCount": 0,
         }
 
     for record in daily_replacements:
         eid = clean_id(record.get("employeeId"))
+        if eid not in eligible_emp_docs:
+            continue
         if eid not in duty_matrix:
-            # Include even if outside current pools
-            emp = employee_collection.find_one({"$or": [{"userId": eid}, {"employeeId": eid}]}) or {}
+            emp = eligible_emp_docs.get(eid) or {}
             duty_matrix[eid] = {
                 "employeeId": eid,
                 "name": clean_id(emp.get("name") or record.get("name") or eid),
@@ -885,19 +908,25 @@ def get_employee_duty_matrix(month: str = None) -> Dict[str, Any]:
                 "totalReplacementDuties": 0,
                 "dutyTypeBreakdown": {},
                 "duties": [],
-                "rejectionCount": rejection_counters.get(eid, 0),
+                "historicalDuties": [],
+                "rejectionCount": 0,
             }
 
         duty_type = clean_id(record.get("assignedDuty") or "Shift")
-        duty_matrix[eid]["totalReplacementDuties"] += 1
-        duty_matrix[eid]["dutyTypeBreakdown"][duty_type] = duty_matrix[eid]["dutyTypeBreakdown"].get(duty_type, 0) + 1
-        duty_matrix[eid]["duties"].append({
-            "date": record.get("date"),
+        rec_date = str(record.get("date") or "").strip()
+        duty_obj = {
+            "date": rec_date,
             "duty": duty_type,
             "groupName": record.get("groupName"),
             "replacedFor": record.get("replacementFor"),
             "isSIC": bool(record.get("isSIC") or record.get("isActingSIC")),
-        })
+        }
+        if rec_date and rec_date < SEQUENCE_START_DATE:
+            duty_matrix[eid]["historicalDuties"].append(duty_obj)
+        else:
+            duty_matrix[eid]["totalReplacementDuties"] += 1
+            duty_matrix[eid]["dutyTypeBreakdown"][duty_type] = duty_matrix[eid]["dutyTypeBreakdown"].get(duty_type, 0) + 1
+            duty_matrix[eid]["duties"].append(duty_obj)
 
     # Query duty denials from duty_denial_collection and duty_notification_collection
     denial_query = {}
@@ -931,6 +960,7 @@ def get_employee_duty_matrix(month: str = None) -> Dict[str, Any]:
         denial_records.append(doc)
 
     recent_rejections = []
+    denials_by_emp = {}
 
     for ddoc in denial_records:
         eid = clean_id(ddoc.get("employeeId"))
@@ -985,9 +1015,11 @@ def get_employee_duty_matrix(month: str = None) -> Dict[str, Any]:
             "timestamp": ts_str,
         }
 
-        # If employee not in matrix, ensure they are added
+        # Exclude current shift group members & non-Replacement dutyType employees from matrix list
+        if eid not in eligible_emp_docs:
+            continue
         if eid not in duty_matrix:
-            emp = employee_collection.find_one({"$or": [{"userId": eid}, {"employeeId": eid}]}) or {}
+            emp = eligible_emp_docs.get(eid) or {}
             duty_matrix[eid] = {
                 "employeeId": eid,
                 "name": clean_id(emp.get("name") or ddoc.get("employeeName") or eid),
@@ -998,12 +1030,16 @@ def get_employee_duty_matrix(month: str = None) -> Dict[str, Any]:
                 "totalReplacementDuties": 0,
                 "dutyTypeBreakdown": {},
                 "duties": [],
+                "historicalDuties": [],
                 "rejectionCount": 0,
             }
 
-        # Append denial item to employee's duties and increment rejection count
-        duty_matrix[eid]["duties"].append(denial_duty_item)
-        duty_matrix[eid]["rejectionCount"] = duty_matrix[eid].get("rejectionCount", 0) + 1
+        # Split pre-sequence (< 2026-11-16) vs sequence (>= 2026-11-16) denials
+        if d_date and d_date < SEQUENCE_START_DATE:
+            duty_matrix[eid]["historicalDuties"].append(denial_duty_item)
+        else:
+            denials_by_emp.setdefault(eid, []).append(denial_duty_item)
+            duty_matrix[eid]["rejectionCount"] = duty_matrix[eid].get("rejectionCount", 0) + 1
 
         recent_rejections.append({
             "_id": str(ddoc.get("_id") or f"denial-{eid}-{d_date}"),
@@ -1026,9 +1062,47 @@ def get_employee_duty_matrix(month: str = None) -> Dict[str, Any]:
     # Sort recent_rejections by timestamp/date desc
     recent_rejections.sort(key=lambda x: str(x.get("timestamp") or x.get("date") or ""), reverse=True)
 
-    # Attach aliases, compute deferral/cooldown status per employee
+    # Pool up to 3 rejections into ONE entry in the same roster line (column) per employee
     for eid, entry in duty_matrix.items():
+        emp_denials = sorted(
+            denials_by_emp.get(eid) or [],
+            key=lambda x: str(x.get("date") or x.get("timestamp") or ""),
+        )
+        for chunk_idx in range(0, len(emp_denials), 3):
+            chunk = emp_denials[chunk_idx:chunk_idx + 3]
+            latest_in_chunk = chunk[-1]
+            entry["duties"].append({
+                "isPooledDenial": True,
+                "isDenied": True,
+                "status": "Denied",
+                "date": latest_in_chunk.get("date"),
+                "duty": f"{len(chunk)}/3 Rej Pooled",
+                "rejectionCount": len(chunk),
+                "lineCompleted": len(chunk) >= 3,
+                "isSIC": any(bool(d.get("isSIC")) for d in chunk),
+                "denialReason": " | ".join(
+                    f"{d.get('date')}: {d.get('denialReason')}" for d in chunk if d.get("denialReason")
+                ),
+                "deniedBy": latest_in_chunk.get("deniedBy"),
+                "deniedByRole": latest_in_chunk.get("deniedByRole"),
+                "replacedFor": latest_in_chunk.get("replacedFor"),
+                "rejections": [
+                    {
+                        "date": d.get("date"),
+                        "duty": d.get("duty"),
+                        "reason": d.get("denialReason"),
+                        "comment": d.get("denialReason"),
+                        "deniedBy": d.get("deniedBy"),
+                        "deniedByRole": d.get("deniedByRole"),
+                        "replacedFor": d.get("replacedFor"),
+                        "timestamp": d.get("timestamp"),
+                    }
+                    for d in chunk
+                ],
+            })
         entry["duties"].sort(key=lambda x: str(x.get("date") or ""), reverse=True)
+        entry["historicalDuties"].sort(key=lambda x: str(x.get("date") or ""), reverse=True)
+        entry["historicalCount"] = len(entry["historicalDuties"])
         entry["employeeName"] = entry.get("name")
         entry["poolCategory"] = entry.get("pool")
         entry["totalDuties"] = entry.get("totalReplacementDuties", 0)
@@ -1041,6 +1115,8 @@ def get_employee_duty_matrix(month: str = None) -> Dict[str, Any]:
         entry["cycleRejectionCount"] = rej_info["count"]
         entry["cycleRejections"] = rej_info["items"]
         entry["denialCooldownIterations"] = rej_info["cooldownTarget"]
+        entry["avoidedForCurrentLine"] = bool(rej_info["count"] >= 3)
+        entry["effectiveDutyCount"] = int(entry.get("totalReplacementDuties") or 0) + (int(rej_info["count"] or 0) // 3)
         if rej_info["count"] > 0:
             entry["hasRecentDenial"] = True
             entry["latestDenial"] = rej_info["latestDenial"]
@@ -1065,7 +1141,7 @@ def get_employee_duty_matrix(month: str = None) -> Dict[str, Any]:
             entry["deferralStatus"] = "Eligible"
 
     rows = list(duty_matrix.values())
-    rows.sort(key=lambda x: (0 if x["pool"] == "SIC" else 1, x["seniorityOrder"], (x.get("name") or "").lower()))
+    rows.sort(key=lambda x: (0 if x["pool"] == "SIC" else 1, (x.get("name") or "").strip().lower(), x["employeeId"]))
 
     # Scan for long duration leaves (consecutive days >= longDurationThreshold)
     today_str = datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat()
@@ -1779,14 +1855,20 @@ def recalculate_sequential_pointers(month: str = None) -> Dict[str, Any]:
 
     config = get_replacement_roster_config()
     cooldown_target = int(config.get("denialCooldownIterations") or 4)
-    sic_pool = [x for x in (config.get("sicPool") or []) if x.get("isActive", True)]
-    se_pool = [x for x in (config.get("shiftEngineerPool") or []) if x.get("isActive", True)]
+    sic_pool = sorted(
+        [x for x in (config.get("sicPool") or []) if x.get("isActive", True)],
+        key=lambda x: (str(x.get("name") or "").strip().lower(), clean_id(x.get("employeeId"))),
+    )
+    se_pool = sorted(
+        [x for x in (config.get("shiftEngineerPool") or []) if x.get("isActive", True)],
+        key=lambda x: (str(x.get("name") or "").strip().lower(), clean_id(x.get("employeeId"))),
+    )
 
     sic_ids = [clean_id(x.get("employeeId")) for x in sic_pool]
     se_ids = [clean_id(x.get("employeeId")) for x in se_pool]
 
-    # Continuous cycle: count all active replacement duties (only filter by month if explicitly requested)
-    query: Dict[str, Any] = {"replacementDuty": True}
+    # Continuous cycle starting from SEQUENCE_START_DATE (2026-11-16)
+    query: Dict[str, Any] = {"replacementDuty": True, "date": {"$gte": SEQUENCE_START_DATE}}
     if month:
         query["date"] = {"$regex": f"^{month}"}
     daily_reps = list(employee_daily_collection.find(query))
@@ -1796,6 +1878,14 @@ def recalculate_sequential_pointers(month: str = None) -> Dict[str, Any]:
         deid = clean_id(doc.get("employeeId"))
         if deid:
             duty_count_map[deid] = duty_count_map.get(deid, 0) + 1
+    for p_ids, p_type in ((sic_ids, "SIC"), (se_ids, "Shift Engineer")):
+        for peid in p_ids:
+            try:
+                rc = int(get_candidate_cycle_rejections(peid, p_type, config=config).get("count") or 0)
+                if rc >= 3:
+                    duty_count_map[peid] = duty_count_map.get(peid, 0) + (rc // 3)
+            except Exception:
+                pass
 
     def _is_in_cooldown(cid: str, pool_type: str) -> bool:
         try:

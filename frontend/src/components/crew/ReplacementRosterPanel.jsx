@@ -186,6 +186,8 @@ export default function ReplacementRosterPanel({ onRefreshReplacements }) {
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedPoolFilter, setSelectedPoolFilter] = useState("ALL");
   const [dutySortAsc, setDutySortAsc] = useState(true);
+  const [lastDutySort, setLastDutySort] = useState("none"); // "none" | "asc" (oldest first) | "desc" (latest first)
+  const [showOldDuties, setShowOldDuties] = useState(false);
   const [cooldownIterations, setCooldownIterations] = useState(2);
   const [updatingCooldown, setUpdatingCooldown] = useState(false);
   const [selectedDepts, setSelectedDepts] = useState(BASE_5_DEPARTMENTS);
@@ -260,7 +262,7 @@ export default function ReplacementRosterPanel({ onRefreshReplacements }) {
       ]);
       setConfig(cfgRes.data || null);
       setMatrixData(matRes.data?.matrix || []);
-      setCooldownIterations(matRes.data?.denialCooldownIterations || cfgRes.data?.denialCooldownIterations || 2);
+      setCooldownIterations(matRes.data?.denialCooldownIterations || cfgRes.data?.denialCooldownIterations || 4);
       setRejections(matRes.data?.rejections || []);
       setLongLeaves(matRes.data?.longDurationLeaves || []);
     } catch (err) {
@@ -567,8 +569,24 @@ export default function ReplacementRosterPanel({ onRefreshReplacements }) {
           (m.designation || "").toLowerCase().includes(q)
       );
     }
+    if (lastDutySort !== "none") {
+      const getLastDutyDate = (row) => {
+        const dates = (row.duties || []).map((d) => String(d.date || "")).filter(Boolean);
+        return dates.length > 0 ? dates.reduce((a, b) => (a > b ? a : b)) : "";
+      };
+      list = [...list].sort((a, b) => {
+        const da = getLastDutyDate(a);
+        const db = getLastDutyDate(b);
+        if (!da && !db) return (a.employeeName || "").localeCompare(b.employeeName || "");
+        if (!da) return lastDutySort === "asc" ? -1 : 1;
+        if (!db) return lastDutySort === "asc" ? 1 : -1;
+        const cmp = da.localeCompare(db);
+        if (cmp !== 0) return lastDutySort === "asc" ? cmp : -cmp;
+        return (a.employeeName || "").localeCompare(b.employeeName || "");
+      });
+    }
     return list;
-  }, [matrixData, searchQuery, selectedPoolFilter]);
+  }, [matrixData, searchQuery, selectedPoolFilter, lastDutySort]);
 
   // Dynamic max duty columns count (at least 5 duty columns)
   const maxDutiesCount = useMemo(() => {
@@ -906,6 +924,56 @@ export default function ReplacementRosterPanel({ onRefreshReplacements }) {
                   </Button>
                 </Tooltip>
 
+                <Tooltip title="Sort rows by each employee's last duty date (Default → Oldest first → Latest first)">
+                  <Button
+                    size="small"
+                    variant={lastDutySort !== "none" ? "contained" : "outlined"}
+                    onClick={() =>
+                      setLastDutySort((prev) => (prev === "none" ? "asc" : prev === "asc" ? "desc" : "none"))
+                    }
+                    startIcon={lastDutySort === "desc" ? <ArrowDown size={14} /> : <ArrowUp size={14} />}
+                    sx={{
+                      textTransform: "none",
+                      fontWeight: 700,
+                      borderRadius: 2,
+                      fontSize: 12,
+                      ...(lastDutySort === "none"
+                        ? { borderColor: "#CBD5E1", color: "#334155" }
+                        : { bgcolor: "#03624C", "&:hover": { bgcolor: "#024D3C" } }),
+                    }}
+                  >
+                    {lastDutySort === "none"
+                      ? "Sort: Last Duty"
+                      : lastDutySort === "asc"
+                      ? "Last Duty: Oldest First"
+                      : "Last Duty: Latest First"}
+                  </Button>
+                </Tooltip>
+
+                <Tooltip title="Toggle pre-16 Nov 2026 historical duties behind Duty 1">
+                  <Button
+                    size="small"
+                    variant={showOldDuties ? "contained" : "outlined"}
+                    onClick={() => setShowOldDuties((prev) => !prev)}
+                    sx={{
+                      textTransform: "none",
+                      fontWeight: 700,
+                      borderRadius: 2,
+                      bgcolor: showOldDuties ? "#475569" : "#FFFFFF",
+                      color: showOldDuties ? "#FFFFFF" : "#475569",
+                      borderColor: "#CBD5E1",
+                    }}
+                  >
+                    {showOldDuties ? "Hide Old Duties (< 16 Nov)" : "Show Old Duties (< 16 Nov)"}
+                  </Button>
+                </Tooltip>
+
+                <Chip
+                  size="small"
+                  label="Sequence: 16-Nov-2026 onwards"
+                  sx={{ fontWeight: 800, fontSize: 11, bgcolor: "#EFF6FF", color: "#1D4ED8", border: "1px solid #BFDBFE" }}
+                />
+
                 <Button
                   variant="contained"
                   size="small"
@@ -1004,6 +1072,12 @@ export default function ReplacementRosterPanel({ onRefreshReplacements }) {
                     <TableCell sx={{ minWidth: 200 }}>Employee</TableCell>
                     <TableCell sx={{ minWidth: 120 }}>Pool</TableCell>
 
+                    {showOldDuties && (
+                      <TableCell align="center" sx={{ minWidth: 165, bgcolor: "#F8FAFC !important", color: "#475569 !important" }}>
+                        Old Duties (&lt; 16 Nov)
+                      </TableCell>
+                    )}
+
                     {/* Dynamic Duty Columns: Duty 1, Duty 2, Duty 3... */}
                     {Array.from({ length: maxDutiesCount }).map((_, i) => (
                       <TableCell key={i} align="center" sx={{ minWidth: 135 }}>
@@ -1020,7 +1094,7 @@ export default function ReplacementRosterPanel({ onRefreshReplacements }) {
                 <TableBody>
                   {filteredMatrix.length === 0 ? (
                     <TableRow>
-                      <TableCell colSpan={maxDutiesCount + 6} align="center" sx={{ py: 6, color: "#64748B" }}>
+                      <TableCell colSpan={maxDutiesCount + (showOldDuties ? 7 : 6)} align="center" sx={{ py: 6, color: "#64748B" }}>
                         {loading ? <CircularProgress size={26} /> : "No replacement duty records found."}
                       </TableCell>
                     </TableRow>
@@ -1055,6 +1129,24 @@ export default function ReplacementRosterPanel({ onRefreshReplacements }) {
                             <Typography variant="caption" sx={{ color: "#64748B", fontSize: 11, display: "block" }}>
                               {item.employeeId} &bull; {item.designation || "Shift Crew"}
                             </Typography>
+                            {item.avoidedForCurrentLine && (
+                              <Tooltip title="3 rejections pooled into current roster line. Candidate is avoided until the rest of the roster line completes.">
+                                <Chip
+                                  size="small"
+                                  label={`Avoided (3+ Rej · Line Done)`}
+                                  sx={{
+                                    mt: 0.4,
+                                    mr: 0.4,
+                                    height: 18,
+                                    fontSize: 9.5,
+                                    fontWeight: 800,
+                                    bgcolor: "#FEE2E2",
+                                    color: "#B91C1C",
+                                    border: "1px solid #FCA5A5",
+                                  }}
+                                />
+                              </Tooltip>
+                            )}
                             {item.isDeferred && (
                               <Tooltip title={`Duty denied on ${item.latestDenial?.date || "recent shift"}. Deferral cooldown active: ${item.allocationsSinceDenial || 0} of ${item.denialCooldownIterations || cooldownIterations} sequential allocations completed. Will be automatically re-considered after ${item.deferralRemaining || 1} more allocation(s).`}>
                                 <Chip
@@ -1117,6 +1209,32 @@ export default function ReplacementRosterPanel({ onRefreshReplacements }) {
                             />
                           </TableCell>
 
+                          {/* Old Duties (< 16 Nov) Column behind Duty 1 */}
+                          {showOldDuties && (
+                            <TableCell align="center" sx={{ p: 0.8, bgcolor: "#F8FAFC", borderRight: "2px solid #E2E8F0" }}>
+                              {(item.historicalDuties || []).length > 0 ? (
+                                <Stack spacing={0.4} alignItems="center">
+                                  {(item.historicalDuties || []).map((hd, hIdx) => (
+                                    <Chip
+                                      key={hIdx}
+                                      size="small"
+                                      label={`${dayjs(hd.date).isValid() ? dayjs(hd.date).format("DD-MMM") : hd.date} · ${hd.duty}${hd.isDenied ? " (Rej)" : ""}`}
+                                      sx={{
+                                        height: 18,
+                                        fontSize: 9.5,
+                                        fontWeight: 700,
+                                        bgcolor: hd.isDenied ? "#FFF1F2" : "#E2E8F0",
+                                        color: hd.isDenied ? "#BE123C" : "#334155",
+                                      }}
+                                    />
+                                  ))}
+                                </Stack>
+                              ) : (
+                                <Typography variant="caption" sx={{ color: "#CBD5E1" }}>—</Typography>
+                              )}
+                            </TableCell>
+                          )}
+
                           {/* Duty Columns: Duty 1, Duty 2, Duty 3... */}
                           {Array.from({ length: maxDutiesCount }).map((_, i) => {
                             const duty = sortedDuties[i];
@@ -1144,7 +1262,57 @@ export default function ReplacementRosterPanel({ onRefreshReplacements }) {
 
                             return (
                               <TableCell key={i} align="center" sx={{ p: 0.8 }}>
-                                {duty.isDenied || duty.status === "Denied" ? (
+                                {duty.isPooledDenial ? (
+                                  <Tooltip title="Click to view all rejections pooled in this roster line">
+                                    <Box
+                                      onClick={() =>
+                                        setAuditDialog({
+                                          open: true,
+                                          employee: item,
+                                          records: duty.rejections || [],
+                                        })
+                                      }
+                                      sx={{
+                                        p: 0.8,
+                                        px: 1,
+                                        borderRadius: 1.8,
+                                        cursor: "pointer",
+                                        bgcolor: duty.lineCompleted ? "#FEF2F2" : "#FFFBEB",
+                                        border: duty.lineCompleted ? "1px solid #FCA5A5" : "1px solid #FCD34D",
+                                        boxShadow: "0 1px 3px rgba(225, 29, 72, 0.08)",
+                                        display: "inline-flex",
+                                        flexDirection: "column",
+                                        gap: 0.35,
+                                        alignItems: "center",
+                                        minWidth: 128,
+                                        "&:hover": { filter: "brightness(0.97)" },
+                                      }}
+                                    >
+                                      <Typography variant="caption" sx={{ fontWeight: 800, color: duty.lineCompleted ? "#991B1B" : "#92400E", fontSize: 11 }}>
+                                        {dutyDateStr}
+                                      </Typography>
+                                      <Chip
+                                        size="small"
+                                        label={
+                                          duty.lineCompleted
+                                            ? `${duty.rejectionCount}/3 Rej · Line Done`
+                                            : `${duty.rejectionCount}/3 Rej (Pooled)`
+                                        }
+                                        sx={{
+                                          height: 18,
+                                          fontSize: 9.5,
+                                          fontWeight: 900,
+                                          bgcolor: duty.lineCompleted ? "#DC2626" : "#FEF3C7",
+                                          color: duty.lineCompleted ? "#FFFFFF" : "#B45309",
+                                          border: duty.lineCompleted ? "1px solid #B91C1C" : "1px solid #F59E0B",
+                                        }}
+                                      />
+                                      <Typography variant="caption" sx={{ fontSize: 9.5, fontWeight: 700, color: "#64748B" }}>
+                                        Click to view ({duty.rejectionCount})
+                                      </Typography>
+                                    </Box>
+                                  </Tooltip>
+                                ) : duty.isDenied || duty.status === "Denied" ? (
                                   <Box
                                     sx={{
                                       p: 0.8,

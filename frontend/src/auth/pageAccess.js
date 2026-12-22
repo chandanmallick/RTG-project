@@ -7,6 +7,7 @@ export const ROUTE_PAGE_KEYS = {
   "/outage-analysis": "outage_analysis",
   "/outage-analysis/ml-training": "outage_analysis",
   "/analytics/power-map": "outage_analysis",
+  "/analytics/weather-data": "outage_analysis",
   "/mis-report": "mis_report",
   "/mis/nldc-plots": "nldc_plots",
   "/mis/schedule-data": "schedule_data",

@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Activity, AlertTriangle, Calendar, CheckCircle2, ChevronDown, ChevronRight, FileSpreadsheet, RefreshCw, TrendingUp, X } from "lucide-react";
 import {
+  Bar,
   CartesianGrid,
+  ComposedChart,
   Legend,
   Line,
   LineChart,
@@ -53,7 +55,7 @@ const diffTone = (value) => {
     : { color: "#047857", background: "#D1FAE5" };
 };
 
-const renderValueWithDiff = (value, operationalValue, unit) => {
+const renderValueWithDiff = (value, operationalValue, unit, diffMode = "abs") => {
   if (value === null || value === undefined || value === "") return "-";
   const parsedVal = Number(value);
   if (!Number.isFinite(parsedVal)) return "-";
@@ -69,27 +71,41 @@ const renderValueWithDiff = (value, operationalValue, unit) => {
   const decimals = unit === "MU" ? 3 : 0;
   const tolerance = unit === "MU" ? 0.0005 : 0.5;
 
-  let diffStr = "";
+  let absStr = "";
   let diffColor = "#64748B";
 
   if (Math.abs(diff) < tolerance) {
-    diffStr = decimals === 3 ? "0.000" : "0";
+    absStr = decimals === 3 ? "0.000" : "0";
     diffColor = "#64748B";
   } else if (diff > 0) {
     const formatted = Math.abs(diff).toLocaleString("en-IN", {
       minimumFractionDigits: decimals,
       maximumFractionDigits: decimals,
     });
-    diffStr = `+${formatted}`;
+    absStr = `+${formatted}`;
     diffColor = "#15803D"; // Green for increase
   } else {
     const formatted = Math.abs(diff).toLocaleString("en-IN", {
       minimumFractionDigits: decimals,
       maximumFractionDigits: decimals,
     });
-    diffStr = `-${formatted}`;
+    absStr = `-${formatted}`;
     diffColor = "#DC2626"; // Red for decrease
   }
+
+  let pctStr = "-";
+  if (Math.abs(parsedVal) >= 0.0001) {
+    const pct = (diff / parsedVal) * 100;
+    if (Math.abs(pct) < 0.005) {
+      pctStr = "0.00%";
+    } else if (pct > 0) {
+      pctStr = `+${pct.toFixed(2)}%`;
+    } else {
+      pctStr = `${pct.toFixed(2)}%`;
+    }
+  }
+
+  const diffStr = diffMode === "pct" ? pctStr : absStr;
 
   return (
     <span className="text-nowrap">
@@ -100,7 +116,7 @@ const renderValueWithDiff = (value, operationalValue, unit) => {
           fontWeight: 700,
           color: diffColor,
         }}
-        title={`Difference from today (Operational - Reference): ${diffStr} ${unit || ""}`}
+        title={`Difference from today (Operational - Reference): ${absStr} ${unit || ""} (${pctStr})`}
       >
         ({diffStr})
       </span>
@@ -121,7 +137,7 @@ const demandGroups = [
       ["average_last_7_days", "Avg 7D"],
       ["same_day_last_week", "Last Week"],
       ["same_day_last_year", "Last Year"],
-      ["hourly_status", "Hr"],
+      ["hourly_status", "15min file"],
       ["curve", "Curve"],
       ["diff", "Diff"],
     ],
@@ -137,6 +153,7 @@ const demandGroups = [
       ["average_last_7_days", "Avg 7D"],
       ["same_day_last_week", "Last Week"],
       ["same_day_last_year", "Last Year"],
+      ["hourly_status", "15min file"],
       ["curve", "Curve"],
       ["diff", "Diff"],
     ],
@@ -152,6 +169,7 @@ const demandGroups = [
       ["average_last_7_days", "Avg 7D"],
       ["same_day_last_week", "Last Week"],
       ["same_day_last_year", "Last Year"],
+      ["hourly_status", "15min file"],
       ["curve", "Curve"],
       ["diff", "Diff"],
     ],
@@ -162,7 +180,7 @@ const demandGroups = [
     color: "#F3E8FF",
     border: "#7C3AED",
     columns: [
-      ["hourly_api", "Hourly"],
+      ["hourly_api", "15min file"],
       ["curve", "Curve"],
     ],
   },
@@ -250,22 +268,70 @@ export default function PSPReportChecking() {
   const [excelDeepData, setExcelDeepData] = useState(null);
   const [excelDeepTab, setExcelDeepTab] = useState("3A");
   const [excelDeepMismatchesOnly, setExcelDeepMismatchesOnly] = useState(false);
+  const [curveDiffModal, setCurveDiffModal] = useState(null);
+
+  const loadCurveDiffTrend = async (stateName, metricKey, startDt, endDt) => {
+    setCurveDiffModal({
+      state: stateName,
+      metric: metricKey,
+      startDate: startDt,
+      endDate: endDt,
+      tolerancePct: metricKey === "schedule" ? 0.5 : 2.0,
+      loading: true,
+      error: "",
+      rows: [],
+    });
+    try {
+      const res = await API.getPsp2ACurveDiffTrend({
+        state: stateName,
+        metric: metricKey,
+        startDate: startDt,
+        endDate: endDt,
+      });
+      if (!res?.success) throw new Error(res?.message || "Failed to load Curve vs PSP trend.");
+      setCurveDiffModal((prev) => ({
+        ...prev,
+        loading: false,
+        tolerancePct: res.tolerance_pct,
+        rows: res.rows || [],
+      }));
+    } catch (err) {
+      setCurveDiffModal((prev) => ({
+        ...prev,
+        loading: false,
+        error: err?.response?.data?.message || err?.message || "Error loading trend.",
+      }));
+    }
+  };
+
+  const openCurveDiffModal = (stateName, metricKey) => {
+    const endDt = data?.date || dateStr || todayIso();
+    const startDt = addDays(endDt, -6);
+    loadCurveDiffTrend(stateName, metricKey, startDt, endDt);
+  };
+  const [highestRecords, setHighestRecords] = useState([]);
+  const [diffDisplayMode, setDiffDisplayMode] = useState("abs");
   const detailSectionRef = useRef(null);
 
   const loadReport = async (nextDate = dateStr, includeCurve = false) => {
     try {
       setLoading(true);
       setError("");
-      const res = await API.getPspReportChecking(nextDate, includeCurve);
+      const [res, ppRes] = await Promise.all([
+        API.getPspReportChecking(nextDate, includeCurve),
+        API.getPspPowerPosition(nextDate).catch(() => null),
+      ]);
       if (!res.success) throw new Error(res.message || "Unable to load report checking data");
       setData(res);
-      if (res.tables?.length && !res.tables.some((table) => table.key === activeTable)) {
+      setHighestRecords(ppRes?.success ? (ppRes.rows || []) : []);
+      if (res.tables?.length && activeTable !== "highest_records" && !res.tables.some((table) => table.key === activeTable)) {
         setActiveTable(res.tables[0].key);
       }
     } catch (err) {
       console.error("Error loading PSP report checking:", err);
       setError(err.message || "Unable to load PSP report checking data.");
       setData(null);
+      setHighestRecords([]);
     } finally {
       setLoading(false);
     }
@@ -381,6 +447,7 @@ export default function PSPReportChecking() {
   const isShortageCrossCheckTable = table?.table_type === "shortage_crosscheck";
   const isDemandTable = table?.table_type === "demand";
   const isTransnationalTable = table?.table_type === "transnational";
+  const isHighestRecordsTable = activeTable === "highest_records";
   const checkSummary = useMemo(() => {
     if (!data) return null;
 
@@ -411,23 +478,45 @@ export default function PSPReportChecking() {
 
     const demandTable = (data.tables || []).find((item) => item.table_type === "demand");
     const demandRows = demandTable?.rows || [];
-    const hourlyMismatch = demandRows.filter((row) => row.max_demand_hourly_status === false);
+    const demand15mSections = [
+      ["max_demand", "Max Demand"],
+      ["peak_demand", "Peak Demand"],
+      ["off_peak_demand", "Off Peak"],
+    ];
+    const demand15mMismatches = [];
+    demandRows.forEach((row) => {
+      demand15mSections.forEach(([key, label]) => {
+        if (row[`${key}_hourly_status`] === false) {
+          demand15mMismatches.push({
+            state: row.state,
+            section: label,
+            time: row[`${key}_time`] || "-",
+            psp: row[`${key}_operational`],
+            file15m: row[`${key}_15m_file`] ?? row[`${key}_hourly_api`],
+            reason: row[`${key}_hourly_reason`] || "-",
+          });
+        }
+      });
+    });
+    const mismatchStates = [...new Set(demand15mMismatches.map((m) => m.state))];
     addGroup(
       "hourly_demand",
-      "Hourly Demand Match",
-      hourlyMismatch.length,
-      hourlyMismatch.length
-        ? hourlyMismatch.map((row) => row.state).slice(0, 4).join(", ")
-        : "All hourly boundary values match within tolerance",
-      hourlyMismatch.length ? "danger" : "success",
+      "15-Min Demand Match",
+      demand15mMismatches.length,
+      demand15mMismatches.length
+        ? mismatchStates.slice(0, 4).join(", ")
+        : "All 15-min file demand values match within tolerance",
+      demand15mMismatches.length ? "danger" : "success",
       {
         tableKey: demandTable?.key,
-        columns: ["State", "PSP MW", "Hourly MW", "Reason"],
-        rows: hourlyMismatch.map((row) => ({
-          State: row.state,
-          "PSP MW": formatValue(row.max_demand_operational, "MW"),
-          "Hourly MW": formatValue(row.max_demand_hourly_api, "MW"),
-          Reason: row.max_demand_hourly_reason || "-",
+        columns: ["State", "Section", "Time", "PSP MW", "15min file MW", "Reason"],
+        rows: demand15mMismatches.map((item) => ({
+          State: item.state,
+          Section: item.section,
+          Time: item.time,
+          "PSP MW": formatValue(item.psp, "MW"),
+          "15min file MW": formatValue(item.file15m, "MW"),
+          Reason: item.reason,
         })),
       }
     );
@@ -743,10 +832,33 @@ export default function PSPReportChecking() {
             <div>
               <h2 className="h6 fw-bold mb-0 text-dark">Report Checking Tables</h2>
               <p className="small text-muted mb-0" style={{ fontSize: "0.73rem" }}>
-                {table?.source_key || "Curve energy is calculated as sum of 30-second MW samples divided by 120000."}
+                {isHighestRecordsTable ? "So far highest Demand met (MW) & Energy met (MU) for ER & each state (source: PSP State-wise Demand & Energy Comparison)." : (table?.source_key || "Curve energy is calculated as sum of 30-second MW samples divided by 120000.")}
               </p>
             </div>
-            <div className="d-flex gap-2 flex-wrap">
+            <div className="d-flex gap-2 flex-wrap align-items-center">
+              <div
+                className="btn-group btn-group-sm"
+                role="group"
+                aria-label="Toggle bracket difference display"
+                title="Switch bracketed difference between absolute (MW/MU) and percentage (%)"
+              >
+                <button
+                  type="button"
+                  className={`btn btn-sm ${diffDisplayMode === "abs" ? "btn-dark text-white fw-bold" : "btn-outline-secondary"}`}
+                  onClick={() => setDiffDisplayMode("abs")}
+                  style={{ fontSize: "0.72rem", padding: "5px 9px" }}
+                >
+                  Diff: MW/MU
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-sm ${diffDisplayMode === "pct" ? "btn-dark text-white fw-bold" : "btn-outline-secondary"}`}
+                  onClick={() => setDiffDisplayMode("pct")}
+                  style={{ fontSize: "0.72rem", padding: "5px 9px" }}
+                >
+                  Diff: %
+                </button>
+              </div>
               <button
                 type="button"
                 className="btn btn-sm theme-btn-outline d-flex align-items-center gap-1"
@@ -770,13 +882,21 @@ export default function PSPReportChecking() {
                 <button
                   key={item.key}
                   type="button"
-                  className={`btn btn-sm ${item.key === table?.key ? "theme-btn-primary" : "theme-btn-outline"}`}
+                  className={`btn btn-sm ${!isHighestRecordsTable && item.key === table?.key ? "theme-btn-primary" : "theme-btn-outline"}`}
                   onClick={() => setActiveTable(item.key)}
                   style={{ fontSize: "0.72rem", padding: "5px 10px" }}
                 >
                   {item.title}
                 </button>
               ))}
+              <button
+                type="button"
+                className={`btn btn-sm ${isHighestRecordsTable ? "theme-btn-primary" : "theme-btn-outline"}`}
+                onClick={() => setActiveTable("highest_records")}
+                style={{ fontSize: "0.72rem", padding: "5px 10px" }}
+              >
+                Highest Records (ER &amp; States)
+              </button>
             </div>
           </div>
 
@@ -787,13 +907,25 @@ export default function PSPReportChecking() {
             </div>
           ) : error ? (
             <div className="alert alert-warning mb-0">{error}</div>
-          ) : !table ? (
+          ) : !isHighestRecordsTable && !table ? (
             <div className="text-center text-muted fw-semibold py-5">No report checking data loaded.</div>
           ) : (
             <div className="table-responsive" style={{ maxHeight: "62vh", overflow: "auto" }}>
-              <table className="table table-hover align-middle theme-table mb-0" style={{ minWidth: isShortageTable ? "820px" : isShortageCrossCheckTable ? "880px" : isDemandTable ? "2150px" : isTransnationalTable ? "1280px" : "1180px" }}>
+              <table className="table table-hover align-middle theme-table mb-0" style={{ minWidth: isHighestRecordsTable ? "1180px" : isShortageTable ? "820px" : isShortageCrossCheckTable ? "880px" : isDemandTable ? "2150px" : isTransnationalTable ? "1280px" : "1180px" }}>
                 <thead style={{ position: "sticky", top: 0, zIndex: 2 }}>
-                  {isDemandTable ? (
+                  {isHighestRecordsTable ? (
+                    <tr>
+                      <th style={{ width: "160px" }}>Constituent</th>
+                      <th className="text-end">Operational Demand (MW)</th>
+                      <th className="text-end">So Far Highest Demand Met (MW)</th>
+                      <th>Highest Demand Date &amp; Time</th>
+                      <th className="text-end">Diff vs Highest (MW / %)</th>
+                      <th className="text-end">Operational Energy (MU)</th>
+                      <th className="text-end">So Far Highest Energy Met (MU)</th>
+                      <th>Highest Energy Date</th>
+                      <th className="text-end">Diff vs Highest (MU / %)</th>
+                    </tr>
+                  ) : isDemandTable ? (
                     <>
                       <tr>
                         <th style={{ width: "150px", background: "#F8FAFC" }}>Constituent</th>
@@ -865,7 +997,48 @@ export default function PSPReportChecking() {
                   )}
                 </thead>
                 <tbody>
-                  {table.rows.map((row) => {
+                  {isHighestRecordsTable ? (
+                    highestRecords.length === 0 ? (
+                      <tr>
+                        <td colSpan={9} className="text-center text-muted py-4">No highest record data available for this date.</td>
+                      </tr>
+                    ) : (
+                      highestRecords.map((row) => (
+                        <tr key={row.constituent}>
+                          <td className="fw-bold text-dark">{row.constituent}</td>
+                          <td className="text-end fw-semibold">
+                            {formatValue(row.daily_demand, "MW")}
+                            {row.daily_demand_time ? <div className="small text-muted" style={{ fontSize: "0.68rem" }}>{row.daily_demand_time}</div> : null}
+                          </td>
+                          <td className="text-end fw-bold text-primary">{formatValue(row.all_time_demand, "MW")}</td>
+                          <td className="small text-secondary">
+                            {formatDate(row.all_time_demand_date)}{row.all_time_demand_time ? ` • ${row.all_time_demand_time}` : ""}
+                          </td>
+                          <td className="text-end">
+                            <span
+                              className={`fw-bold rounded-pill px-2 py-1 ${row.demand_break ? "bg-success-subtle text-success" : "bg-light text-secondary"}`}
+                              style={{ fontSize: "0.72rem" }}
+                            >
+                              {row.demand_break ? "NEW HIGH • " : ""}
+                              {row.demand_diff_mw > 0 ? "+" : ""}{formatValue(row.demand_diff_mw, "MW")} ({row.demand_diff_pct > 0 ? "+" : ""}{Number(row.demand_diff_pct || 0).toFixed(2)}%)
+                            </span>
+                          </td>
+                          <td className="text-end fw-semibold">{formatValue(row.daily_energy, "MU")}</td>
+                          <td className="text-end fw-bold text-success">{formatValue(row.all_time_energy, "MU")}</td>
+                          <td className="small text-secondary">{formatDate(row.all_time_energy_date)}</td>
+                          <td className="text-end">
+                            <span
+                              className={`fw-bold rounded-pill px-2 py-1 ${row.energy_break ? "bg-success-subtle text-success" : "bg-light text-secondary"}`}
+                              style={{ fontSize: "0.72rem" }}
+                            >
+                              {row.energy_break ? "NEW HIGH • " : ""}
+                              {row.energy_diff_mu > 0 ? "+" : ""}{formatValue(row.energy_diff_mu, "MU")} ({row.energy_diff_pct > 0 ? "+" : ""}{Number(row.energy_diff_pct || 0).toFixed(2)}%)
+                            </span>
+                          </td>
+                        </tr>
+                      ))
+                    )
+                  ) : table.rows.map((row) => {
                     const tone = diffTone(row.difference_operational_vs_curve);
                     if (isDemandTable) {
                       return (
@@ -874,13 +1047,13 @@ export default function PSPReportChecking() {
                           {demandGroups.flatMap((group) =>
                             group.columns.map(([suffix]) => {
                               if (suffix === "hourly_status") {
-                                const status = row.max_demand_hourly_status;
-                                const reason = row.max_demand_hourly_reason || "";
-                                const hourlyValue = row.max_demand_hourly_api;
+                                const status = row[`${group.key}_hourly_status`];
+                                const reason = row[`${group.key}_hourly_reason`] || "";
+                                const hourlyValue = row[`${group.key}_15m_file`] ?? row[`${group.key}_hourly_api`];
                                 const cls = status === true
                                   ? "text-success"
                                   : status === false
-                                    ? "text-danger"
+                                    ? "text-danger psp-mismatch-blink"
                                     : "text-secondary";
                                 return (
                                   <td key={`${group.key}-${suffix}`} className="text-end">
@@ -904,7 +1077,7 @@ export default function PSPReportChecking() {
                               }
                               if (suffix === "hourly_diff") {
                                 const tone = diffTone(value);
-                                const isMismatch = row[`${group.key}_hourly_status`] === false || (value !== null && value !== undefined && Math.abs(Number(value)) >= 0.001);
+                                const isMismatch = row[`${group.key}_hourly_status`] === false || (value !== null && value !== undefined && Number(value) >= 0.001);
                                 return (
                                   <td key={`${group.key}-${suffix}`} className="text-end">
                                     <span
@@ -918,7 +1091,7 @@ export default function PSPReportChecking() {
                               }
                               if (suffix === "diff") {
                                 const tone = diffTone(value);
-                                const isMismatch = value !== null && value !== undefined && Math.abs(Number(value)) >= 0.001;
+                                const isMismatch = value !== null && value !== undefined && Number(value) >= 0.001;
                                 return (
                                   <td key={`${group.key}-${suffix}`} className="text-end">
                                     <span
@@ -952,7 +1125,7 @@ export default function PSPReportChecking() {
                                   >
                                     <div className={canOpenSevenDay ? "d-inline-flex align-items-center gap-1 justify-content-end" : undefined}>
                                       {canOpenSevenDay && <TrendingUp size={12} style={{ color: group.border || "#0284C7", flexShrink: 0 }} />}
-                                      {renderValueWithDiff(value, operationalValue, "MW")}
+                                      {renderValueWithDiff(value, operationalValue, "MW", diffDisplayMode)}
                                     </div>
                                   </td>
                                 );
@@ -1090,7 +1263,7 @@ export default function PSPReportChecking() {
                       <tr key={row.state}>
                         <td className="fw-bold text-dark">{row.state}</td>
                         <td className="text-end fw-bold">{formatValue(row.operational_day, table.unit)}</td>
-                        <td className="text-end">{renderValueWithDiff(row.yesterday, row.operational_day, table.unit)}</td>
+                        <td className="text-end">{renderValueWithDiff(row.yesterday, row.operational_day, table.unit, diffDisplayMode)}</td>
                         <td
                           className="text-end"
                           style={Array.isArray(row.last_7_days_series) && row.last_7_days_series.length ? { cursor: "pointer" } : undefined}
@@ -1109,11 +1282,11 @@ export default function PSPReportChecking() {
                             {Array.isArray(row.last_7_days_series) && row.last_7_days_series.length > 0 && (
                               <TrendingUp size={12} style={{ color: "#03624C", flexShrink: 0 }} />
                             )}
-                            {renderValueWithDiff(row.average_last_7_days, row.operational_day, table.unit)}
+                            {renderValueWithDiff(row.average_last_7_days, row.operational_day, table.unit, diffDisplayMode)}
                           </div>
                         </td>
-                        <td className="text-end">{renderValueWithDiff(row.same_day_last_week, row.operational_day, table.unit)}</td>
-                        <td className="text-end">{renderValueWithDiff(row.same_day_last_year, row.operational_day, table.unit)}</td>
+                        <td className="text-end">{renderValueWithDiff(row.same_day_last_week, row.operational_day, table.unit, diffDisplayMode)}</td>
+                        <td className="text-end">{renderValueWithDiff(row.same_day_last_year, row.operational_day, table.unit, diffDisplayMode)}</td>
                         {showCurveColumns && (
                           <td className="text-end fw-bold" style={{ color: "#03624C" }}>
                             {formatValue(row.curve_file, table.unit)}
@@ -1122,7 +1295,7 @@ export default function PSPReportChecking() {
                         {showCurveColumns && (
                           <td className="text-end">
                             <span
-                              className={`fw-bold rounded-pill px-2 py-1${row.difference_operational_vs_curve !== null && row.difference_operational_vs_curve !== undefined && Math.abs(Number(row.difference_operational_vs_curve)) >= 0.001 ? " psp-mismatch-blink" : ""}`}
+                              className={`fw-bold rounded-pill px-2 py-1${row.difference_operational_vs_curve !== null && row.difference_operational_vs_curve !== undefined && Number(row.difference_operational_vs_curve) >= 0.001 ? " psp-mismatch-blink" : ""}`}
                               style={{ color: tone.color, backgroundColor: tone.background, fontSize: "0.74rem" }}
                             >
                               {formatValue(row.difference_operational_vs_curve, table.unit)}
@@ -1259,8 +1432,8 @@ export default function PSPReportChecking() {
                             <th className="text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)" }}>State</th>
                             <th className="text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)" }}>Station</th>
                             <th className="text-end text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)" }}>Inst. Cap</th>
-                            <th className="text-end text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)" }}>Outage (MW)</th>
-                            <th className="text-end text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)" }}>Cap on Bar</th>
+                            <th className="text-end text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)", whiteSpace: "nowrap" }}>Outage (DP / 19h / 03h)</th>
+                            <th className="text-end text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)", whiteSpace: "nowrap" }}>Cap on Bar (DP / 19h / 03h)</th>
                             <th className="text-end text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)" }}>19:00 Peak</th>
                             <th className="text-end text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)" }}>03:00 Off-Peak</th>
                             <th className="text-end text-white fw-bold" style={{ backgroundColor: "#1D3C96", borderColor: "rgba(255,255,255,0.22)" }}>Avg MW</th>
@@ -1282,8 +1455,20 @@ export default function PSPReportChecking() {
                                   <td className="fw-bold text-secondary">{r.state}</td>
                                   <td className="fw-bold text-dark" title={r.raw_name}>{r.station}</td>
                                   <td className="text-end">{formatValue(r.inst_cap, "MW")}</td>
-                                  <td className="text-end" title={r.outage_units || "No CRMS outage"}>{formatValue(r.outage_mw, "MW")}</td>
-                                  <td className="text-end fw-semibold">{formatValue(r.cap_on_bar, "MW")}</td>
+                                  <td className="text-end text-nowrap" style={{ fontSize: "0.74rem" }} title={r.outage_units || "No CRMS outage"}>
+                                    {formatValue(r.outage_mw_day_peak ?? r.outage_mw, "MW")} / {formatValue(r.outage_mw_peak ?? r.outage_mw, "MW")} / {formatValue(r.outage_mw_off_peak ?? r.outage_mw, "MW")}
+                                  </td>
+                                  <td
+                                    className="text-end fw-semibold text-nowrap"
+                                    style={{ fontSize: "0.74rem" }}
+                                    title={`Cap on Bar — Day Peak${r.day_peak_time ? ` (${r.day_peak_time})` : ""}: ${formatValue(r.cap_on_bar_day_peak ?? r.cap_on_bar, "MW")} MW | 19:00 Peak: ${formatValue(r.cap_on_bar_peak ?? r.cap_on_bar, "MW")} MW | 03:00 Off-Peak: ${formatValue(r.cap_on_bar_off_peak ?? r.cap_on_bar, "MW")} MW`}
+                                  >
+                                    <span className={r.chk_cap_dp === false ? "text-danger fw-bold" : ""}>{formatValue(r.cap_on_bar_day_peak ?? r.cap_on_bar, "MW")}</span>
+                                    {" / "}
+                                    <span className={r.chk_cap_19 === false ? "text-danger fw-bold" : ""}>{formatValue(r.cap_on_bar_peak ?? r.cap_on_bar, "MW")}</span>
+                                    {" / "}
+                                    <span className={r.chk_cap_03 === false ? "text-danger fw-bold" : ""}>{formatValue(r.cap_on_bar_off_peak ?? r.cap_on_bar, "MW")}</span>
+                                  </td>
                                   <td className="text-end">{formatValue(r.peak_mw, "MW")}</td>
                                   <td className="text-end">{formatValue(r.off_peak_mw, "MW")}</td>
                                   <td className="text-end">{formatValue(r.avg_mw, "MW")}</td>
@@ -1301,9 +1486,14 @@ export default function PSPReportChecking() {
                                       series: r.day_peak_7d_series,
                                     }) : undefined}
                                   >
-                                    <span className="d-inline-flex align-items-center gap-1">
-                                      {hasPeak7d && <TrendingUp size={12} />}
-                                      {formatValue(r.day_peak_mw, "MW")}
+                                    <span className="d-inline-flex flex-column align-items-end">
+                                      <span className="d-inline-flex align-items-center gap-1">
+                                        {hasPeak7d && <TrendingUp size={12} />}
+                                        {formatValue(r.day_peak_mw, "MW")}
+                                      </span>
+                                      {r.day_peak_time && (
+                                        <span className="text-muted fw-normal" style={{ fontSize: "0.66rem" }}>{r.day_peak_time}</span>
+                                      )}
                                     </span>
                                   </td>
                                   <td className="text-end">{r.min_gen_mw !== null && r.min_gen_mw !== undefined ? formatValue(r.min_gen_mw, "MW") : "-"}</td>
@@ -1464,10 +1654,10 @@ export default function PSPReportChecking() {
                           <tr>
                             <th className="text-center fw-bold" style={{ backgroundColor: "#F8FAFC", color: "#1E293B" }}>2A Net SCH</th>
                             <th className="text-center fw-bold" style={{ backgroundColor: "#F8FAFC", color: "#1E293B" }}>Curve SCH</th>
-                            <th className="text-center fw-bold" style={{ backgroundColor: "#F8FAFC", color: "#1E293B" }}>Diff</th>
+                            <th className="text-center fw-bold" style={{ backgroundColor: "#F8FAFC", color: "#1E293B" }}>Diff (±0.5%)</th>
                             <th className="text-center fw-bold" style={{ backgroundColor: "#F8FAFC", color: "#1E293B" }}>2A Drawal</th>
                             <th className="text-center fw-bold" style={{ backgroundColor: "#F8FAFC", color: "#1E293B" }}>Curve Drawal</th>
-                            <th className="text-center fw-bold" style={{ backgroundColor: "#F8FAFC", color: "#1E293B" }}>Diff</th>
+                            <th className="text-center fw-bold" style={{ backgroundColor: "#F8FAFC", color: "#1E293B" }}>Diff (±2.0%)</th>
                             <th className="text-center fw-bold" style={{ backgroundColor: "#F8FAFC", color: "#1E293B" }}>2A Shortage</th>
                             <th className="text-center fw-bold" style={{ backgroundColor: "#F8FAFC", color: "#1E293B" }}>Excel MU</th>
                             <th className="text-center fw-bold" style={{ backgroundColor: "#F8FAFC", color: "#1E293B" }}>Non-Zero Blocks</th>
@@ -1482,16 +1672,32 @@ export default function PSPReportChecking() {
                                 <td className="fw-bold text-dark">{r.state}</td>
                                 <td className="text-end fw-semibold">{formatValue(r.sch_2a, "MU")}</td>
                                 <td className="text-end fw-semibold">{formatValue(r.sch_curve, "MU")}</td>
-                                <td className="text-center">
-                                  <span className={`fw-bold rounded px-1 ${r.sch_ok ? "text-success" : "text-danger bg-danger-subtle psp-mismatch-blink"}`}>
-                                    {formatValue(r.sch_diff, "MU")} {r.sch_ok ? "(Match)" : "(Mismatch)"}
+                                <td
+                                  className="text-center"
+                                  style={{ cursor: "pointer" }}
+                                  title={`Click to view Schedule Curve vs PSP difference trend (MU & %) for ${r.state}`}
+                                  onClick={() => openCurveDiffModal(r.state, "schedule")}
+                                >
+                                  <span className={`fw-bold rounded px-1 d-inline-flex align-items-center gap-1 ${r.sch_ok ? "text-success" : "text-danger bg-danger-subtle psp-mismatch-blink"}`}>
+                                    <TrendingUp size={11} />
+                                    {formatValue(r.sch_diff, "MU")}
+                                    {r.sch_err_pct != null ? ` (${r.sch_err_pct}%)` : ""}
+                                    {r.sch_ok ? " ✓" : " ✗"}
                                   </span>
                                 </td>
                                 <td className="text-end fw-semibold">{formatValue(r.drw_2a, "MU")}</td>
                                 <td className="text-end fw-semibold">{formatValue(r.drw_curve, "MU")}</td>
-                                <td className="text-center">
-                                  <span className={`fw-bold rounded px-1 ${r.drw_ok ? "text-success" : "text-danger bg-danger-subtle psp-mismatch-blink"}`}>
-                                    {formatValue(r.drw_diff, "MU")} {r.drw_ok ? "(Match)" : "(Mismatch)"}
+                                <td
+                                  className="text-center"
+                                  style={{ cursor: "pointer" }}
+                                  title={`Click to view Drawal Curve vs PSP difference trend (MU & %) for ${r.state}`}
+                                  onClick={() => openCurveDiffModal(r.state, "drawal")}
+                                >
+                                  <span className={`fw-bold rounded px-1 d-inline-flex align-items-center gap-1 ${r.drw_ok ? "text-success" : "text-danger bg-danger-subtle psp-mismatch-blink"}`}>
+                                    <TrendingUp size={11} />
+                                    {formatValue(r.drw_diff, "MU")}
+                                    {r.drw_err_pct != null ? ` (${r.drw_err_pct}%)` : ""}
+                                    {r.drw_ok ? " ✓" : " ✗"}
                                   </span>
                                 </td>
                                 <td className="text-end fw-semibold">{formatValue(r.shortage_2a, "MU")}</td>
@@ -2186,6 +2392,145 @@ export default function PSPReportChecking() {
                         </LineChart>
                       </ResponsiveContainer>
                     </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {curveDiffModal && (
+          <div
+            className="modal d-block"
+            tabIndex="-1"
+            style={{ backgroundColor: "rgba(15, 23, 42, 0.55)", zIndex: 1060 }}
+            onClick={() => setCurveDiffModal(null)}
+          >
+            <div
+              className="modal-dialog modal-xl modal-dialog-centered modal-dialog-scrollable"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="modal-content border-0 shadow-lg" style={{ borderRadius: 14 }}>
+                <div
+                  className="modal-header text-white py-2 px-3"
+                  style={{ background: "linear-gradient(135deg, #0f172a 0%, #1D3C96 100%)" }}
+                >
+                  <div>
+                    <h5 className="modal-title h6 fw-bold mb-0">
+                      Curve vs 2A PSP Difference Trend — {curveDiffModal.state} ({curveDiffModal.metric === "schedule" ? "Schedule ±0.5%" : "Drawal ±2.0%"})
+                    </h5>
+                    <div className="small opacity-75" style={{ fontSize: "0.7rem" }}>
+                      Dual-axis plot of daily difference in MU and % with cushion threshold lines.
+                    </div>
+                  </div>
+                  <button type="button" className="btn-close btn-close-white" onClick={() => setCurveDiffModal(null)} />
+                </div>
+                <div className="modal-body p-3">
+                  <div className="d-flex flex-wrap align-items-end gap-2 mb-3 p-2 rounded bg-light border">
+                    <div>
+                      <div className="small fw-bold text-secondary mb-1">Metric</div>
+                      <div className="btn-group btn-group-sm">
+                        <button
+                          type="button"
+                          className={`btn btn-sm ${curveDiffModal.metric === "schedule" ? "btn-primary fw-bold" : "btn-outline-secondary"}`}
+                          onClick={() => loadCurveDiffTrend(curveDiffModal.state, "schedule", curveDiffModal.startDate, curveDiffModal.endDate)}
+                        >
+                          Schedule (±0.5%)
+                        </button>
+                        <button
+                          type="button"
+                          className={`btn btn-sm ${curveDiffModal.metric === "drawal" ? "btn-primary fw-bold" : "btn-outline-secondary"}`}
+                          onClick={() => loadCurveDiffTrend(curveDiffModal.state, "drawal", curveDiffModal.startDate, curveDiffModal.endDate)}
+                        >
+                          Drawal (±2.0%)
+                        </button>
+                      </div>
+                    </div>
+                    <div>
+                      <div className="small fw-bold text-secondary mb-1">From Date</div>
+                      <CalendarInput
+                        value={curveDiffModal.startDate}
+                        onChange={(v) => setCurveDiffModal((prev) => ({ ...prev, startDate: v }))}
+                      />
+                    </div>
+                    <div>
+                      <div className="small fw-bold text-secondary mb-1">To Date</div>
+                      <CalendarInput
+                        value={curveDiffModal.endDate}
+                        onChange={(v) => setCurveDiffModal((prev) => ({ ...prev, endDate: v }))}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm theme-btn-primary d-flex align-items-center gap-1"
+                      disabled={curveDiffModal.loading}
+                      onClick={() => loadCurveDiffTrend(curveDiffModal.state, curveDiffModal.metric, curveDiffModal.startDate, curveDiffModal.endDate)}
+                    >
+                      <RefreshCw size={13} />
+                      <span>{curveDiffModal.loading ? "Loading..." : "Load Trend"}</span>
+                    </button>
+                  </div>
+
+                  {curveDiffModal.error && <div className="alert alert-danger py-2 small">{curveDiffModal.error}</div>}
+                  {curveDiffModal.loading ? (
+                    <div className="text-center py-5 text-secondary small fw-bold">
+                      <span className="spinner-border spinner-border-sm me-2 text-primary" />
+                      Reading PSP Excel &amp; Curve files across date range...
+                    </div>
+                  ) : (
+                    <>
+                      <div className="border rounded p-2 mb-3 bg-white" style={{ height: 300 }}>
+                        <ResponsiveContainer width="100%" height="100%">
+                          <ComposedChart data={curveDiffModal.rows}>
+                            <CartesianGrid {...CHART_GRID_PROPS} />
+                            <XAxis dataKey="date" tick={{ fontSize: 11 }} />
+                            <YAxis yAxisId="mu" tick={{ fontSize: 11 }} unit=" MU" />
+                            <YAxis yAxisId="pct" orientation="right" tick={{ fontSize: 11 }} unit="%" />
+                            <Tooltip {...CHART_TOOLTIP_PROPS} />
+                            <Legend wrapperStyle={{ fontSize: "0.75rem" }} />
+                            <ReferenceLine yAxisId="pct" y={curveDiffModal.tolerancePct} stroke="#DC2626" strokeDasharray="4 4" label={`+${curveDiffModal.tolerancePct}%`} />
+                            <ReferenceLine yAxisId="pct" y={-curveDiffModal.tolerancePct} stroke="#DC2626" strokeDasharray="4 4" label={`-${curveDiffModal.tolerancePct}%`} />
+                            <ReferenceLine yAxisId="mu" y={0} stroke="#64748B" />
+                            <Bar yAxisId="mu" dataKey="diff_mu" name="Diff (MU)" fill="#0284C7" radius={[3, 3, 0, 0]} />
+                            <Line yAxisId="pct" type="monotone" dataKey="diff_pct" name="Diff (%)" stroke="#D97706" strokeWidth={2.5} dot={{ r: 3 }} connectNulls />
+                          </ComposedChart>
+                        </ResponsiveContainer>
+                      </div>
+                      <div className="table-responsive" style={{ maxHeight: 240, overflow: "auto" }}>
+                        <table className="table table-sm table-bordered table-hover align-middle mb-0 small">
+                          <thead className="table-light" style={{ position: "sticky", top: 0 }}>
+                            <tr>
+                              <th>Date</th>
+                              <th className="text-end">2A PSP (MU)</th>
+                              <th className="text-end">Curve (MU)</th>
+                              <th className="text-end">Diff (MU)</th>
+                              <th className="text-end">Diff (%)</th>
+                              <th className="text-center">Status (±{curveDiffModal.tolerancePct}%)</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {(curveDiffModal.rows || []).map((row) => (
+                              <tr key={row.date}>
+                                <td className="fw-semibold">{row.date}</td>
+                                <td className="text-end">{formatValue(row.psp_mu, "MU")}</td>
+                                <td className="text-end">{formatValue(row.curve_mu, "MU")}</td>
+                                <td className="text-end fw-semibold">{formatValue(row.diff_mu, "MU")}</td>
+                                <td className="text-end fw-semibold">{row.diff_pct != null ? `${row.diff_pct}%` : "-"}</td>
+                                <td className="text-center">
+                                  {row.diff_mu == null ? (
+                                    <span className="badge bg-light text-secondary">No Data</span>
+                                  ) : (
+                                    <span className={`badge ${row.ok ? "bg-success-subtle text-success" : "bg-danger-subtle text-danger"}`}>
+                                      {row.ok ? "Match" : "Mismatch"}
+                                    </span>
+                                  )}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </>
                   )}
                 </div>
               </div>

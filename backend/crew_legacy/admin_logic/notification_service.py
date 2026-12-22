@@ -756,20 +756,31 @@ def send_replacement_swapped_email(to_list, values):
     )
 
 
-def send_workflow_email(template_key, to_list, values):
+def _split_csv_emails(raw):
+    if not raw:
+        return []
+    if isinstance(raw, (list, tuple, set)):
+        return [str(x or "").strip() for x in raw if str(x or "").strip()]
+    return [part.strip() for part in str(raw).replace(";", ",").split(",") if part.strip()]
+
+
+def send_workflow_email(template_key, to_list, values, *, force_email=False):
     settings = replacement_mail_settings()
     template = workflow_mail_templates().get(template_key)
     if not template:
         return {"status": "skipped", "recipientCount": 0, "error": "Unknown workflow mail template"}
+    merged_to = _clean_recipients(list(to_list or []) + _split_csv_emails(template.get("recipients")))
+    cc_list = _clean_recipients(_split_csv_emails(template.get("ccRecipients")))
     rendered = _TemplateValues({key: str(value or "") for key, value in (values or {}).items()})
     try:
         subject = str(template["subjectTemplate"]).format_map(rendered)
         body = str(template["bodyTemplate"]).format_map(rendered)
     except (KeyError, ValueError):
-        return {"status": "failed", "recipientCount": len(_clean_recipients(to_list)), "error": "Mail template is invalid"}
+        return {"status": "failed", "recipientCount": len(merged_to), "error": "Mail template is invalid"}
+    is_enabled = True if force_email else (bool(settings.get("enabled")) and bool(template.get("enabled")))
     return send_email(
-        to_list, subject, body, sender=settings.get("sender"),
-        enabled=bool(settings.get("enabled")) and bool(template.get("enabled")),
+        merged_to, subject, body, sender=settings.get("sender"),
+        enabled=is_enabled, cc_list=cc_list or None,
     )
 
 
@@ -813,17 +824,26 @@ def notify_all(
     type="GENERAL",
     template_key=None,
     template_values=None,
+    force_email=False,
 ):
     mail_result = {"status": "skipped", "recipientCount": 0, "error": "No email recipients supplied"}
-    if email_list:
+    if email_list or (template_key and _split_csv_emails((workflow_mail_templates().get(template_key) or {}).get("recipients"))):
         try:
             if template_key:
-                mail_result = send_workflow_email(template_key, email_list, template_values or {})
+                mail_result = send_workflow_email(
+                    template_key, email_list or [], template_values or {}, force_email=force_email
+                )
             else:
                 settings = replacement_mail_settings()
                 mail_result = send_email(
                     email_list, subject, message, sender=settings.get("sender"),
-                    enabled=bool(settings.get("enabled")),
+                    enabled=True if force_email else bool(settings.get("enabled")),
+                )
+            if mail_result.get("status") != "sent":
+                logger.warning(
+                    "Workflow mail not sent (key=%s, type=%s, status=%s, recipients=%s, error=%s)",
+                    template_key, type, mail_result.get("status"),
+                    mail_result.get("recipientCount"), mail_result.get("error"),
                 )
         except Exception as exc:
             # Notifications run after the business record is committed. A

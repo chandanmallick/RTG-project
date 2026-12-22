@@ -46,7 +46,9 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  Copy,
   Download,
+  MessageCircle,
   ExternalLink,
   GripVertical,
   HelpCircle,
@@ -444,7 +446,7 @@ export default function SpecialRosterMatrix({
         const repId = String(l.replacement.employeeId);
         if (!list.some((c) => String(c.employeeId) === repId)) {
           const rawMatch = (matrixData.grid?.[dateStr]?.[shiftKey] || []).find((p) => String(p.employeeId) === repId);
-          list.unshift({
+          list.push({
             employeeId: repId,
             name: l.replacement.name || rawMatch?.name || repId,
             designation: rawMatch?.designation || l.replacement.designation || "Replacement Staff",
@@ -456,9 +458,10 @@ export default function SpecialRosterMatrix({
     });
 
     const primaryGroup = list.find((c) => c.groupName)?.groupName || "";
+    const existingActing = list.find((c) => c.isActingSIC);
     setShiftSicTarget({ date: dateStr, shift: shiftKey, groupName: primaryGroup, movedSIC });
     setShiftSicCandidates(list);
-    setShiftSicSelectedEmpId(list[0]?.employeeId || "");
+    setShiftSicSelectedEmpId(existingActing?.employeeId || "");
     setShiftSicReason(
       movedSIC
         ? `Acting SIC assigned because ${movedSIC.name || "regular SIC"} was moved to ${movedSIC.targetShift || "another shift"}`
@@ -637,6 +640,136 @@ export default function SpecialRosterMatrix({
     }
   };
 
+  const [upcomingWaDialog, setUpcomingWaDialog] = useState({
+    open: false,
+    days: 14,
+    loading: false,
+    items: [],
+    copied: false,
+  });
+
+  const loadUpcomingReplacements = async (daysVal = 14) => {
+    setUpcomingWaDialog((prev) => ({ ...prev, open: true, days: daysVal, loading: true, copied: false }));
+    try {
+      const { data } = await api.get("/special-events/upcoming-replacements", { params: { days: daysVal } });
+      setUpcomingWaDialog((prev) => ({ ...prev, loading: false, items: data?.items || [] }));
+    } catch {
+      setUpcomingWaDialog((prev) => ({ ...prev, loading: false, items: [] }));
+    }
+  };
+
+  const upcomingWhatsAppText = useMemo(() => {
+    const items = upcomingWaDialog.items || [];
+    if (!items.length) return "No upcoming replacement duties found.";
+    const lines = ["*COMPASS - Upcoming Replacement Duties*", ""];
+    let lastDate = "";
+    items.forEach((it) => {
+      if (it.date !== lastDate) {
+        if (lastDate) lines.push("");
+        lines.push(`*${it.dayLabel}*`);
+        lastDate = it.date;
+      }
+      const grp = it.groupName ? ` [${it.groupName}]` : "";
+      const role = it.isActingSIC ? " (Acting SIC)" : "";
+      const inPlace = it.inPlaceOf ? ` -> In place of *${it.inPlaceOf}*` : "";
+      lines.push(`• *${it.shift}*: *${it.employeeName}*${role}${grp}${inPlace}`);
+    });
+    return lines.join("\n");
+  }, [upcomingWaDialog.items]);
+
+  const [changeDateDialog, setChangeDateDialog] = useState({
+    open: false,
+    leaveId: "",
+    employeeId: "",
+    employeeName: "",
+    oldDate: "",
+    newDate: "",
+    newShift: "",
+    targetKey: "",
+    reason: "",
+    submitting: false,
+  });
+
+  const [changeDateTargetOptions, setChangeDateTargetOptions] = useState([]);
+  useEffect(() => {
+    if (!changeDateDialog.open || !changeDateDialog.newDate) {
+      setChangeDateTargetOptions([]);
+      return;
+    }
+    let cancelled = false;
+    api
+      .get("/special-events/daily-assignment/target-slots", {
+        params: { date: changeDateDialog.newDate },
+      })
+      .then((res) => {
+        if (!cancelled) {
+          setChangeDateTargetOptions(res.data?.slots || []);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setChangeDateTargetOptions([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [changeDateDialog.open, changeDateDialog.newDate]);
+
+  const handleOpenChangeDateDialog = (dateStr, employeeId, employeeName, shiftKey, leaveId = "") => {
+    setChangeDateDialog({
+      open: true,
+      leaveId: leaveId ? String(leaveId) : "",
+      employeeId: employeeId || "",
+      employeeName: employeeName || "",
+      oldDate: dateStr || "",
+      newDate: dateStr || "",
+      newShift: shiftKey || "",
+      targetKey: "",
+      reason: "",
+      submitting: false,
+    });
+  };
+
+  const handleConfirmChangeDate = async () => {
+    if (!changeDateDialog.newDate) return;
+    setChangeDateDialog((prev) => ({ ...prev, submitting: true }));
+    const pickedTarget = changeDateTargetOptions.find((o) => o.key === changeDateDialog.targetKey) || null;
+    try {
+      const { data } = await api.post("/special-events/daily-assignment/change-date", {
+        leaveId: changeDateDialog.leaveId || undefined,
+        employeeId: changeDateDialog.employeeId,
+        oldDate: changeDateDialog.oldDate,
+        newDate: changeDateDialog.newDate,
+        newShift: changeDateDialog.newShift,
+        targetLeaveId: pickedTarget?.leaveId || undefined,
+        targetEmployeeId: pickedTarget?.employeeId || undefined,
+        targetEmployeeName: pickedTarget?.employeeName || undefined,
+        targetGroupName: pickedTarget?.groupName || undefined,
+        reason: changeDateDialog.reason,
+      });
+      setNotice({
+        severity: "success",
+        text: data?.message || `Duty date updated to ${changeDateDialog.newDate} (no rejection logged).`,
+      });
+      setChangeDateDialog({
+        open: false,
+        employeeId: "",
+        employeeName: "",
+        oldDate: "",
+        newDate: "",
+        newShift: "",
+        reason: "",
+        submitting: false,
+      });
+      await loadMatrix();
+    } catch (err) {
+      setNotice({
+        severity: "error",
+        text: err.response?.data?.detail || "Failed to change duty date.",
+      });
+      setChangeDateDialog((prev) => ({ ...prev, submitting: false }));
+    }
+  };
+
   const [deleteDutyDialog, setDeleteDutyDialog] = useState({
     open: false,
     leaveId: "",
@@ -761,8 +894,8 @@ export default function SpecialRosterMatrix({
       });
       if (deleteResp?.threeRejectionAlert) {
         setThreeRejectionAlertModal({
-          employeeName: deleteDutyDialog.employeeName || deleteDutyDialog.employeeId,
-          employeeId: deleteDutyDialog.employeeId,
+          employeeName: deleteResp.violatorName || deleteResp.releasedEmployeeName || deleteDutyDialog.employeeName || deleteDutyDialog.employeeId,
+          employeeId: deleteResp.violatorId || deleteResp.releasedEmployeeId || deleteDutyDialog.employeeId,
           count: deleteResp.cycleRejectionCount || 3,
           items: deleteResp.cycleRejections || [],
           message: deleteResp.alertMessage,
@@ -1411,9 +1544,6 @@ export default function SpecialRosterMatrix({
       const res = await api.get(`/replacement/sic-candidates/${leaveId}`, { params: { scope } });
       const list = Array.isArray(res.data) ? res.data : [];
       setSicCandidates(list);
-      if (!leaveItem?.actingSIC?.employeeId && list.length > 0) {
-        setSelectedSIC(list[0].employeeId);
-      }
     } catch (err) {
       setNotice({ severity: "error", text: err.response?.data?.detail || "Failed to load SIC candidates." });
       setSicCandidates([]);
@@ -1942,6 +2072,25 @@ export default function SpecialRosterMatrix({
                     <Mail size={10} />
                   </IconButton>
                 </Tooltip>
+                <Tooltip title={`Change duty date for ${person.name} (No rejection logged)`}>
+                  <IconButton
+                    size="small"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleOpenChangeDateDialog(dateStr, person.employeeId, person.name, shiftKey);
+                    }}
+                    sx={{
+                      p: 0.15,
+                      color: "#0F766E",
+                      bgcolor: "#F0FDFA",
+                      border: "1px solid #99F6E4",
+                      borderRadius: 1,
+                      "&:hover": { bgcolor: "#CCFBF1", color: "#115E59" },
+                    }}
+                  >
+                    <Calendar size={10} />
+                  </IconButton>
+                </Tooltip>
                 <Tooltip title={`Admin Cancel / Deny duty with remarks for ${person.name}`}>
                   <IconButton
                     size="small"
@@ -2001,6 +2150,27 @@ export default function SpecialRosterMatrix({
                       <Typography fontSize={10} color="#166534" fontWeight={950} noWrap>
                         🔄 Replacement: {person.replacement?.name || "Assigned"}
                       </Typography>
+                      <Stack direction="row" spacing={0.2} alignItems="center">
+                        {person.replacement?.employeeId && (
+                          <Tooltip title={`Change duty date for ${person.replacement?.name} (No rejection logged)`}>
+                            <IconButton
+                              size="small"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleOpenChangeDateDialog(
+                                  dateStr,
+                                  person.replacement.employeeId,
+                                  person.replacement.name,
+                                  shiftKey,
+                                  person.leaveId,
+                                );
+                              }}
+                              sx={{ p: 0.2, color: "#0F766E", "&:hover": { bgcolor: "#CCFBF1" } }}
+                            >
+                              <Calendar size={10} />
+                            </IconButton>
+                          </Tooltip>
+                        )}
                       <Tooltip title="Release replacement">
                         <IconButton
                           size="small"
@@ -2013,6 +2183,7 @@ export default function SpecialRosterMatrix({
                           <Trash2 size={10} />
                         </IconButton>
                       </Tooltip>
+                      </Stack>
                     </Stack>
                   </Box>
                 ) : (
@@ -2299,6 +2470,32 @@ export default function SpecialRosterMatrix({
                     />
                   </Stack>
                   <Tooltip title="Swap this replacement duty with another">
+                    {l.replacement?.employeeId && (
+                      <Tooltip title={`Change duty date for ${l.replacement?.name} (No rejection logged)`}>
+                        <IconButton
+                          size="small"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleOpenChangeDateDialog(
+                              dateStr,
+                              l.replacement.employeeId,
+                              l.replacement.name,
+                              shiftKey,
+                              l.leaveId,
+                            );
+                          }}
+                          sx={{
+                            p: 0.15,
+                            mr: 0.3,
+                            color: "#0F766E",
+                            bgcolor: "#F0FDFA",
+                            "&:hover": { bgcolor: "#CCFBF1" },
+                          }}
+                        >
+                          <Calendar size={10} />
+                        </IconButton>
+                      </Tooltip>
+                    )}
                     <IconButton
                       size="small"
                       onClick={(e) => {
@@ -2521,6 +2718,23 @@ export default function SpecialRosterMatrix({
               }}
             >
               Swap Replacements
+            </Button>
+
+            <Button
+              variant="contained"
+              startIcon={<MessageCircle size={15} />}
+              onClick={() => loadUpcomingReplacements(upcomingWaDialog.days || 14)}
+              sx={{
+                bgcolor: "#16A34A",
+                color: "#FFF",
+                fontWeight: 900,
+                borderRadius: 2.5,
+                textTransform: "none",
+                boxShadow: "0 4px 14px rgba(22, 163, 74, 0.25)",
+                "&:hover": { bgcolor: "#15803D" },
+              }}
+            >
+              Upcoming Replacements (WhatsApp)
             </Button>
 
             {selectedEventId && matrixData.event && (
@@ -5548,6 +5762,217 @@ export default function SpecialRosterMatrix({
         <DialogActions>
           <Button variant="contained" color="error" onClick={() => setThreeRejectionAlertModal(null)}>
             Acknowledge
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      {/* Change Duty Date (No Rejection) Dialog */}
+      <Dialog
+        open={changeDateDialog.open}
+        onClose={() => !changeDateDialog.submitting && setChangeDateDialog((prev) => ({ ...prev, open: false }))}
+        maxWidth="xs"
+        fullWidth
+      >
+        <DialogTitle sx={{ fontWeight: 900, bgcolor: "#F0FDFA", color: "#115E59" }}>
+          Change Assigned Duty Date
+        </DialogTitle>
+        <DialogContent dividers>
+          <Stack spacing={2} sx={{ pt: 0.5 }}>
+            <Alert severity="info" sx={{ py: 0.5, fontSize: 12 }}>
+              Moves <b>{changeDateDialog.employeeName}</b> ({changeDateDialog.employeeId}) from{" "}
+              <b>{changeDateDialog.oldDate}</b> to a new date <b>without recording any rejection</b>.
+            </Alert>
+            <TextField
+              label="New Duty Date"
+              type="date"
+              size="small"
+              fullWidth
+              InputLabelProps={{ shrink: true }}
+              value={changeDateDialog.newDate}
+              onChange={(e) => setChangeDateDialog((prev) => ({ ...prev, newDate: e.target.value, targetKey: "" }))}
+            />
+            <FormControl size="small" fullWidth>
+              <InputLabel>Shift</InputLabel>
+              <Select
+                label="Shift"
+                value={changeDateDialog.newShift}
+                onChange={(e) => setChangeDateDialog((prev) => ({ ...prev, newShift: e.target.value }))}
+              >
+                <MenuItem value="Morning">Morning</MenuItem>
+                <MenuItem value="Evening">Evening</MenuItem>
+                <MenuItem value="Night">Night</MenuItem>
+              </Select>
+            </FormControl>
+            <FormControl size="small" fullWidth>
+              <InputLabel>In Place Of Person (Tag to Leave / Slot)</InputLabel>
+              <Select
+                label="In Place Of Person (Tag to Leave / Slot)"
+                value={changeDateDialog.targetKey}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  const picked = changeDateTargetOptions.find((o) => o.key === val);
+                  setChangeDateDialog((prev) => ({
+                    ...prev,
+                    targetKey: val,
+                    newShift: picked?.shift || prev.newShift,
+                  }));
+                }}
+              >
+                <MenuItem value="">
+                  <em>Unlinked / Standalone Replacement on New Date</em>
+                </MenuItem>
+                {changeDateTargetOptions.map((opt) => (
+                  <MenuItem key={opt.key} value={opt.key}>
+                    {opt.employeeName} ({opt.employeeId}) · {opt.shift} · {opt.leaveType}{opt.covered ? " [Covered]" : " [Open]"}
+                  </MenuItem>
+                ))}
+              </Select>
+            </FormControl>
+            <TextField
+              label="Remarks (Optional)"
+              size="small"
+              fullWidth
+              multiline
+              rows={2}
+              value={changeDateDialog.reason}
+              onChange={(e) => setChangeDateDialog((prev) => ({ ...prev, reason: e.target.value }))}
+              placeholder="e.g., Shifted to another day per mutual/operational requirement"
+            />
+          </Stack>
+        </DialogContent>
+        <DialogActions>
+          <Button
+            disabled={changeDateDialog.submitting}
+            onClick={() => setChangeDateDialog((prev) => ({ ...prev, open: false }))}
+          >
+            Cancel
+          </Button>
+          <Button
+            variant="contained"
+            disabled={changeDateDialog.submitting || !changeDateDialog.newDate}
+            onClick={handleConfirmChangeDate}
+            sx={{ bgcolor: "#0F766E", "&:hover": { bgcolor: "#115E59" } }}
+          >
+            {changeDateDialog.submitting ? "Updating..." : "Move Date (No Rejection)"}
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      {/* Upcoming Replacement Duties WhatsApp Modal */}
+      <Dialog
+        open={upcomingWaDialog.open}
+        onClose={() => setUpcomingWaDialog((prev) => ({ ...prev, open: false }))}
+        maxWidth="md"
+        fullWidth
+      >
+        <DialogTitle sx={{ fontWeight: 900, bgcolor: "#F0FDF4", color: "#166534", display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 1 }}>
+          <Stack direction="row" spacing={1} alignItems="center">
+            <MessageCircle size={18} />
+            <span>Upcoming Replacement Duties (WhatsApp)</span>
+          </Stack>
+          <Stack direction="row" spacing={0.7}>
+            {[
+              { label: "Next 7 Days", val: 7 },
+              { label: "Next 14 Days", val: 14 },
+              { label: "All Upcoming", val: 0 },
+            ].map((opt) => (
+              <Chip
+                key={opt.val}
+                size="small"
+                clickable
+                label={opt.label}
+                onClick={() => loadUpcomingReplacements(opt.val)}
+                sx={{
+                  fontWeight: 800,
+                  bgcolor: upcomingWaDialog.days === opt.val ? "#16A34A" : "#FFFFFF",
+                  color: upcomingWaDialog.days === opt.val ? "#FFFFFF" : "#166534",
+                  border: "1px solid #86EFAC",
+                }}
+              />
+            ))}
+          </Stack>
+        </DialogTitle>
+        <DialogContent dividers>
+          {upcomingWaDialog.loading ? (
+            <Box sx={{ py: 4, textAlign: "center" }}>
+              <CircularProgress size={26} />
+            </Box>
+          ) : (upcomingWaDialog.items || []).length === 0 ? (
+            <Alert severity="info">No upcoming replacement duties found for the selected range.</Alert>
+          ) : (
+            <Grid container spacing={2}>
+              <Grid item xs={12} md={7}>
+                <TableContainer sx={{ maxHeight: 360, border: "1px solid #E2E8F0", borderRadius: 2 }}>
+                  <Table size="small" stickyHeader>
+                    <TableHead>
+                      <TableRow>
+                        <TableCell sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Date</TableCell>
+                        <TableCell sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Shift</TableCell>
+                        <TableCell sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Replacement Person</TableCell>
+                        <TableCell sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>In Place Of</TableCell>
+                      </TableRow>
+                    </TableHead>
+                    <TableBody>
+                      {upcomingWaDialog.items.map((it, idx) => (
+                        <TableRow key={idx} hover>
+                          <TableCell sx={{ fontWeight: 700, fontSize: 12 }}>{it.dayLabel}</TableCell>
+                          <TableCell>
+                            <Chip size="small" label={it.shift} sx={{ fontWeight: 800, fontSize: 11 }} />
+                          </TableCell>
+                          <TableCell sx={{ fontWeight: 800, color: "#166534", fontSize: 12 }}>
+                            {it.employeeName} ({it.employeeId})
+                            {it.isActingSIC && (
+                              <Chip size="small" label="Acting SIC" sx={{ ml: 0.5, height: 16, fontSize: 9.5, fontWeight: 800, bgcolor: "#FEF3C7", color: "#92400E" }} />
+                            )}
+                          </TableCell>
+                          <TableCell sx={{ fontSize: 12 }}>{it.inPlaceOf || "-"}</TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </TableContainer>
+              </Grid>
+              <Grid item xs={12} md={5}>
+                <Typography variant="caption" fontWeight={800} color="#475569" display="block" sx={{ mb: 0.5 }}>
+                  WhatsApp Message Preview ({upcomingWaDialog.items.length} duties):
+                </Typography>
+                <TextField
+                  multiline
+                  rows={14}
+                  fullWidth
+                  size="small"
+                  value={upcomingWhatsAppText}
+                  InputProps={{ readOnly: true, sx: { fontSize: 12, fontFamily: "monospace", bgcolor: "#F8FAFC" } }}
+                />
+              </Grid>
+            </Grid>
+          )}
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setUpcomingWaDialog((prev) => ({ ...prev, open: false }))}>
+            Close
+          </Button>
+          <Button
+            variant="outlined"
+            startIcon={<Copy size={15} />}
+            disabled={!upcomingWaDialog.items.length}
+            onClick={() => {
+              navigator.clipboard.writeText(upcomingWhatsAppText);
+              setUpcomingWaDialog((prev) => ({ ...prev, copied: true }));
+            }}
+          >
+            {upcomingWaDialog.copied ? "Copied!" : "Copy Text"}
+          </Button>
+          <Button
+            variant="contained"
+            startIcon={<MessageCircle size={15} />}
+            disabled={!upcomingWaDialog.items.length}
+            onClick={() => {
+              window.open(`https://wa.me/?text=${encodeURIComponent(upcomingWhatsAppText)}`, "_blank", "noopener,noreferrer");
+            }}
+            sx={{ bgcolor: "#16A34A", "&:hover": { bgcolor: "#15803D" } }}
+          >
+            Send on WhatsApp
           </Button>
         </DialogActions>
       </Dialog>

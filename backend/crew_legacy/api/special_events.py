@@ -919,7 +919,7 @@ def get_special_roster_matrix(
             "departmentNames": event_item.get("departmentNames") or [],
         }
 
-    from crew_legacy.services.replacement_roster_service import get_replacement_roster_config
+    from crew_legacy.services.replacement_roster_service import get_replacement_roster_config, SEQUENCE_START_DATE
     cfg = get_replacement_roster_config()
     sic_pool = [x for x in (cfg.get("sicPool") or []) if x.get("isActive", True)]
     se_pool = [x for x in (cfg.get("shiftEngineerPool") or []) if x.get("isActive", True)]
@@ -2080,7 +2080,7 @@ def sequential_allocate_department_manpower(
     last_duty_date = {}
     try:
         for _agg in employee_daily_collection.aggregate([
-            {"$match": {"replacementDuty": True}},
+            {"$match": {"replacementDuty": True, "date": {"$gte": SEQUENCE_START_DATE}}},
             {"$group": {"_id": "$employeeId", "count": {"$sum": 1}, "lastDate": {"$max": "$date"}}},
         ]):
             _eid = str(_agg.get("_id") or "").strip()
@@ -2113,7 +2113,11 @@ def sequential_allocate_department_manpower(
         except Exception:
             r_info = {"count": 0, "items": [], "isDeferred": False}
         cycle_rej_map[cid] = r_info
-        denial_counts[cid] = int(r_info.get("count") or 0)
+        rej_c = int(r_info.get("count") or 0)
+        denial_counts[cid] = rej_c
+        if rej_c >= 3:
+            # Up to 3 rejections pool into 1 completed roster line; avoid person till completion of that line
+            duty_counts[cid] = duty_counts.get(cid, 0) + (rej_c // 3)
 
     # USER REQUIREMENT: Exclude candidates who were canceled or deleted for a specific day
     excluded_emp_dates = set()
@@ -3292,3 +3296,399 @@ def get_duty_denial_proof(denial_id: str, user=Depends(get_authenticated_user)):
         filename=safe_name,
         content_disposition_type="inline",
     )
+
+
+@router.post("/daily-assignment/change-date")
+def change_daily_assignment_date(
+    payload: dict,
+    user=Depends(get_authenticated_user),
+):
+    """
+    Move an already-assigned replacement/daily duty from oldDate to newDate
+    WITHOUT logging any rejection or denial in duty_denial_collection.
+    """
+    from crew_legacy.api.replacement import (
+        ACTIVE_LEAVE_STATUSES,
+        employee_id_filter,
+    )
+    from crew_legacy.database.database_mongo import (
+        compensatory_off_collection,
+        duty_notification_collection,
+        duty_switch_collection,
+    )
+
+    if not is_admin(user):
+        raise HTTPException(403, "Only Administrator or Roster Manager can change an assigned duty date")
+
+    emp_id = str(payload.get("employeeId") or "").strip()
+    old_date = str(payload.get("oldDate") or "").strip()
+    new_date = str(payload.get("newDate") or "").strip()
+    new_shift = str(payload.get("newShift") or "").strip()
+    reason = str(payload.get("reason") or "Assignment date changed by Admin (no rejection)").strip()
+    actor = str(user.get("employeeId") or user.get("userId") or "admin").strip()
+
+    if not emp_id or not old_date or not new_date:
+        raise HTTPException(400, "employeeId, oldDate, and newDate are required")
+    try:
+        datetime.strptime(old_date, "%Y-%m-%d")
+        datetime.strptime(new_date, "%Y-%m-%d")
+    except ValueError as exc:
+        raise HTTPException(400, "Dates must use YYYY-MM-DD format") from exc
+
+    old_daily = employee_daily_collection.find_one({"employeeId": emp_id, "date": old_date})
+    if not old_daily:
+        raise HTTPException(404, f"No duty record found for {emp_id} on {old_date}")
+
+    target_shift = new_shift or str(old_daily.get("assignedDuty") or "").strip()
+    if old_date == new_date and target_shift == str(old_daily.get("assignedDuty") or "").strip():
+        raise HTTPException(400, "New date or shift must differ from current assignment")
+
+    if old_date != new_date:
+        existing_leave = leave_request_collection.find_one({
+            "employeeId": employee_id_filter(emp_id),
+            "date": new_date,
+            "finalStatus": {"$in": list(ACTIVE_LEAVE_STATUSES)},
+        })
+        if existing_leave:
+            raise HTTPException(409, f"Employee {emp_id} is on leave on {new_date}")
+
+        existing_new = employee_daily_collection.find_one({"employeeId": emp_id, "date": new_date})
+        if existing_new and (existing_new.get("replacementDuty") or existing_new.get("additionalManpower")):
+            raise HTTPException(409, f"Employee {emp_id} already has a replacement/surge duty on {new_date}")
+    else:
+        existing_new = old_daily
+
+    now = datetime.utcnow()
+    emp_meta = employee_collection.find_one({"$or": [{"userId": emp_id}, {"employeeId": emp_id}]}) or {}
+    emp_name = old_daily.get("name") or emp_meta.get("name") or emp_id
+    emp_desig = old_daily.get("designation") or emp_meta.get("designation") or "Staff"
+    target_leave_id = str(payload.get("targetLeaveId") or "").strip()
+    target_emp_id = str(payload.get("targetEmployeeId") or "").strip()
+    target_emp_name = str(payload.get("targetEmployeeName") or "").strip()
+    target_group_name = str(payload.get("targetGroupName") or "").strip()
+    if target_emp_id and not target_emp_name:
+        t_meta = employee_collection.find_one({"$or": [{"userId": target_emp_id}, {"employeeId": target_emp_id}]}) or {}
+        target_emp_name = t_meta.get("name") or target_emp_id
+    new_replacement_for = (
+        {"employeeId": target_emp_id, "name": target_emp_name}
+        if target_emp_id
+        else (old_daily.get("replacementFor") if old_date == new_date else None)
+    )
+    new_group_name = target_group_name or old_daily.get("groupName") or ""
+    new_leave_id = target_leave_id or (old_daily.get("leaveId") if old_date == new_date else None)
+
+    if old_date == new_date:
+        same_day_set = {
+            "assignedDuty": target_shift,
+            "actualStatus": target_shift,
+            "groupName": new_group_name,
+            "dateChangeReason": reason,
+            "updatedOn": now,
+        }
+        if new_replacement_for is not None:
+            same_day_set["replacementFor"] = new_replacement_for
+        if new_leave_id:
+            same_day_set["leaveId"] = new_leave_id
+        employee_daily_collection.update_one({"_id": old_daily["_id"]}, {"$set": same_day_set})
+    else:
+        # 1. Copy assignment fields onto new_date (without touching duty_denial_collection)
+        copy_fields = {
+            "assignedDuty": target_shift,
+            "actualStatus": target_shift,
+            "groupName": new_group_name,
+            "replacementDuty": bool(old_daily.get("replacementDuty")) or bool(target_emp_id or target_leave_id),
+            "replacementMode": old_daily.get("replacementMode") or "double",
+            "replacementFor": new_replacement_for,
+            "additionalManpower": bool(old_daily.get("additionalManpower")),
+            "isActingSIC": bool(old_daily.get("isActingSIC")),
+            "actingSICGroup": old_daily.get("actingSICGroup"),
+            "actingSICFor": old_daily.get("actingSICFor"),
+            "sic": old_daily.get("sic"),
+            "leaveId": new_leave_id,
+            "nominationId": old_daily.get("nominationId"),
+            "applicationId": old_daily.get("applicationId"),
+            "dateChangedFrom": old_date,
+            "dateChangeReason": reason,
+            "updatedOn": now,
+        }
+        if existing_new and existing_new.get("assignedDuty") and not existing_new.get("previousAssignment"):
+            copy_fields["previousAssignment"] = {
+                "assignedDuty": existing_new.get("assignedDuty"),
+                "actualStatus": existing_new.get("actualStatus"),
+                "groupName": existing_new.get("groupName"),
+            }
+        employee_daily_collection.update_one(
+            {"employeeId": emp_id, "date": new_date},
+            {
+                "$set": copy_fields,
+                "$setOnInsert": {
+                    "employeeId": emp_id,
+                    "name": emp_name,
+                    "designation": emp_desig,
+                    "date": new_date,
+                    "year": int(new_date[:4]),
+                    "month": int(new_date[5:7]),
+                    "flag": old_daily.get("flag") or "Replacement",
+                    "replacementCreatedDaily": True,
+                    "createdOn": now,
+                },
+            },
+            upsert=True,
+        )
+
+        # 2. Cleanly restore or remove old_daily on old_date
+        prev = old_daily.get("previousAssignment") or old_daily.get("trainingReplacementPreviousAssignment") or old_daily.get("sportsReplacementPreviousAssignment") or {}
+        if old_daily.get("replacementCreatedDaily") and not prev.get("assignedDuty"):
+            employee_daily_collection.delete_one({"_id": old_daily["_id"]})
+        else:
+            restore_duty = prev.get("assignedDuty") or "General"
+            restore_status = prev.get("actualStatus") or restore_duty
+            restore_grp = prev.get("groupName") if prev.get("groupName") is not None else (old_daily.get("groupName") or "")
+            employee_daily_collection.update_one(
+                {"_id": old_daily["_id"]},
+                {
+                    "$set": {
+                        "assignedDuty": restore_duty,
+                        "actualStatus": restore_status,
+                        "groupName": restore_grp,
+                        "replacementDuty": False,
+                        "additionalManpower": False,
+                        "isActingSIC": False,
+                        "updatedOn": now,
+                    },
+                    "$unset": {
+                        "replacementMode": "",
+                        "replacementFor": "",
+                        "actingSICGroup": "",
+                        "actingSICFor": "",
+                        "sic": "",
+                    },
+                },
+            )
+
+    # 2b. If moving away from old_date and linked to a leave request, release leave's replacement cleanly (NO denial logged)
+    leave_id_val = str(payload.get("leaveId") or old_daily.get("leaveId") or "").strip()
+    if old_date != new_date and leave_id_val and ObjectId.is_valid(leave_id_val):
+        lv_doc = leave_request_collection.find_one({"_id": ObjectId(leave_id_val)})
+        if lv_doc and str((lv_doc.get("replacement") or {}).get("employeeId") or "").strip() == emp_id:
+            leave_request_collection.update_one(
+                {"_id": lv_doc["_id"]},
+                {"$set": {"replacement": None, "replacementAssigned": False, "updatedOn": now}},
+            )
+            lv_emp = str(lv_doc.get("employeeId") or "").strip()
+            if lv_emp:
+                employee_daily_collection.update_one(
+                    {"employeeId": lv_emp, "date": old_date},
+                    {"$set": {"replacementAssigned": False, "replacementEmployee": None, "updatedOn": now}},
+                )
+
+    # 2c. If tagged to a target person/leave on new_date, link replacement on leave & absentee daily record
+    if target_leave_id and ObjectId.is_valid(target_leave_id):
+        t_lv = leave_request_collection.find_one({"_id": ObjectId(target_leave_id)})
+        if t_lv:
+            leave_request_collection.update_one(
+                {"_id": t_lv["_id"]},
+                {"$set": {
+                    "replacement": {
+                        "employeeId": emp_id,
+                        "name": emp_name,
+                        "designation": emp_desig,
+                        "status": "Accepted",
+                        "assignedDuty": target_shift,
+                        "mode": old_daily.get("replacementMode") or "double",
+                        "dateChangedFrom": old_date,
+                        "updatedAt": now,
+                    },
+                    "replacementAssigned": True,
+                    "updatedOn": now,
+                }},
+            )
+            if not target_emp_id:
+                target_emp_id = str(t_lv.get("employeeId") or "").strip()
+    if target_emp_id:
+        employee_daily_collection.update_one(
+            {"employeeId": target_emp_id, "date": new_date},
+            {"$set": {
+                "replacementAssigned": True,
+                "replacementEmployee": {"employeeId": emp_id, "name": emp_name, "designation": emp_desig},
+                "updatedOn": now,
+            }},
+        )
+
+    # 3. Update any active duty notification & unused C-OFF credit to new_date (without setting Denied)
+    duty_notification_collection.update_many(
+        {"employeeId": emp_id, "date": old_date, "status": {"$in": ["Pending", "Accepted"]}},
+        {"$set": {"date": new_date, "assignedDuty": target_shift, "updatedAt": now}},
+    )
+    if old_date != new_date:
+        compensatory_off_collection.update_many(
+            {"employeeId": employee_id_filter(emp_id), "earnedDate": old_date, "status": {"$nin": ["Reserved", "Used"]}},
+            {"$set": {"earnedDate": new_date, "updatedOn": now}},
+        )
+
+    # 4. Audit entry in duty_switch_collection
+    duty_switch_collection.insert_one({
+        "switchId": str(uuid.uuid4()),
+        "date": new_date,
+        "oldDate": old_date,
+        "newDate": new_date,
+        "employeeId": emp_id,
+        "employeeName": emp_name,
+        "assignedDuty": target_shift,
+        "direction": "change_assignment_date",
+        "reason": reason,
+        "changedBy": actor,
+        "changedOn": now,
+        "source": "Matrix Change Duty Date (No Rejection)",
+    })
+
+    try:
+        from crew_legacy.services.replacement_roster_service import recalculate_sequential_pointers
+        recalculate_sequential_pointers(new_date[:7])
+    except Exception:
+        pass
+
+    return {
+        "success": True,
+        "message": f"Moved {emp_name}'s duty from {old_date} to {new_date} ({target_shift}) without recording any rejection.",
+        "employeeId": emp_id,
+        "oldDate": old_date,
+        "newDate": new_date,
+        "assignedDuty": target_shift,
+    }
+
+
+@router.get("/daily-assignment/target-slots")
+def get_change_date_target_slots(
+    date: str = Query(..., description="Target date YYYY-MM-DD"),
+    user=Depends(get_authenticated_user),
+):
+    """Return leave/absentee slots on the requested date for Change Duty Date tagging."""
+    from crew_legacy.api.replacement import ACTIVE_LEAVE_STATUSES, SHIFT_DUTIES, normalized_duty
+
+    target_date = str(date or "").strip()
+    if not target_date:
+        return {"slots": []}
+
+    daily_rows = list(employee_daily_collection.find({"date": target_date}))
+    daily_by_emp = {str(r.get("employeeId") or "").strip(): r for r in daily_rows if r.get("employeeId")}
+
+    slots = []
+    seen = set()
+    for lv in leave_request_collection.find({
+        "date": target_date,
+        "finalStatus": {"$in": list(ACTIVE_LEAVE_STATUSES)},
+    }):
+        eid = str(lv.get("employeeId") or "").strip()
+        if not eid:
+            continue
+        d_rec = daily_by_emp.get(eid) or {}
+        raw_duty = str(d_rec.get("assignedDuty") or lv.get("assignedDuty") or "").strip()
+        norm = normalized_duty(raw_duty)
+        if norm in ("MORNING", "M1", "M2"):
+            shift = "Morning"
+        elif norm in ("EVENING", "E1", "E2"):
+            shift = "Evening"
+        elif norm in ("NIGHT", "N1", "N2"):
+            shift = "Night"
+        else:
+            shift = raw_duty if raw_duty in ("Morning", "Evening", "Night") else "Morning"
+
+        key = f"{lv['_id']}|{eid}|{shift}"
+        if key in seen:
+            continue
+        seen.add(key)
+        rep = lv.get("replacement") or {}
+        slots.append({
+            "key": key,
+            "leaveId": str(lv["_id"]),
+            "employeeId": eid,
+            "employeeName": lv.get("name") or d_rec.get("name") or eid,
+            "groupName": lv.get("groupName") or d_rec.get("groupName") or "",
+            "shift": shift,
+            "leaveType": lv.get("leaveType") or "Leave",
+            "covered": bool(lv.get("replacementAssigned") or rep.get("name")),
+            "replacementName": rep.get("name") or "",
+        })
+
+    slots.sort(key=lambda x: (1 if x["covered"] else 0, x["employeeName"].lower()))
+    return {"slots": slots}
+
+
+@router.get("/upcoming-replacements")
+def get_upcoming_replacements_summary(
+    days: int = Query(14, ge=0, le=90, description="Number of upcoming days (0 = all upcoming)"),
+    user=Depends(get_authenticated_user),
+):
+    """Return upcoming replacement, surge, and Acting SIC duties for WhatsApp sharing."""
+    from zoneinfo import ZoneInfo
+
+    today_ist = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    start_str = today_ist.strftime("%Y-%m-%d")
+    date_filter: dict = {"$gte": start_str}
+    if days and days > 0:
+        end_str = (today_ist + timedelta(days=days)).strftime("%Y-%m-%d")
+        date_filter["$lte"] = end_str
+
+    records = list(
+        employee_daily_collection.find({
+            "date": date_filter,
+            "$or": [
+                {"replacementDuty": True},
+                {"additionalManpower": True},
+            ],
+        })
+    )
+
+    emp_docs = {}
+    for e in employee_collection.find({}, {"userId": 1, "employeeId": 1, "name": 1, "designation": 1, "mobile": 1, "phone": 1}):
+        for k in (e.get("userId"), e.get("employeeId")):
+            ks = str(k or "").strip()
+            if ks:
+                emp_docs[ks] = e
+
+    shift_order = {"Morning": 1, "Evening": 2, "Night": 3}
+    items = []
+    for r in records:
+        d_str = str(r.get("date") or "").strip()
+        eid = str(r.get("employeeId") or "").strip()
+        if not d_str or not eid:
+            continue
+        emp = emp_docs.get(eid) or {}
+        rep_for = r.get("replacementFor")
+        if isinstance(rep_for, dict):
+            in_place_of = str(rep_for.get("name") or rep_for.get("employeeId") or "").strip()
+        else:
+            in_place_of = str(rep_for or "").strip()
+        if not in_place_of and r.get("isActingSIC"):
+            asic_for = r.get("actingSICFor")
+            if isinstance(asic_for, dict):
+                in_place_of = str(asic_for.get("name") or asic_for.get("employeeId") or "").strip()
+            else:
+                in_place_of = str(asic_for or "").strip()
+
+        shift_val = str(r.get("assignedDuty") or r.get("actualStatus") or "").strip()
+        try:
+            day_name = datetime.strptime(d_str, "%Y-%m-%d").strftime("%a, %d-%b-%Y")
+        except Exception:
+            day_name = d_str
+
+        role_label = "Acting SIC" if r.get("isActingSIC") else (
+            "Surge Staff" if (r.get("additionalManpower") and not r.get("replacementDuty")) else "Replacement"
+        )
+        items.append({
+            "date": d_str,
+            "dayLabel": day_name,
+            "shift": shift_val,
+            "employeeId": eid,
+            "employeeName": str(r.get("name") or emp.get("name") or eid),
+            "designation": str(r.get("designation") or emp.get("designation") or ""),
+            "groupName": str(r.get("groupName") or r.get("actingSICGroup") or "").strip(),
+            "inPlaceOf": in_place_of,
+            "roleLabel": role_label,
+            "isActingSIC": bool(r.get("isActingSIC")),
+            "phone": str(emp.get("mobile") or emp.get("phone") or "").strip(),
+        })
+
+    items.sort(key=lambda x: (x["date"], shift_order.get(x["shift"], 9), x["employeeName"].lower()))
+    return {"today": start_str, "days": days, "items": items}

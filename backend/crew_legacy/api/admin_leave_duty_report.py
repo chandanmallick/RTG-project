@@ -969,16 +969,7 @@ def get_admin_replacement_support_stats(
         if dn.get("deniedByRole"):
             row["roles"].add(_clean(dn.get("deniedByRole")))
 
-    for lv_rej in leave_request_collection.find({
-        "finalStatus": "Rejected",
-        "date": {"$gte": start, "$lte": end},
-    }, {"rejectedBy": 1}):
-        by_id = _clean(lv_rej.get("rejectedBy"))
-        if not by_id:
-            continue
-        row = _ensure_ro(by_id)
-        row["leaveRejections"] += 1
-        row["totalRejections"] += 1
+    # Leave rejections are excluded; track only replacement duty denials/revocations by Reporting/HOD/Interim officers
 
     max_ro_rej = max((r["totalRejections"] for r in ro_map.values()), default=0)
     reporting_officer_rejections = []

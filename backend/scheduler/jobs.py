@@ -714,3 +714,85 @@ scheduler.add_job(
 
     replace_existing=True
 )
+
+
+def run_weather_d2_daily_sync():
+    """Daily 10:00 AM IST job: fetch D-2 real NASA POWER daily weather for all dropdown cities and save to weather_saved_data."""
+    from datetime import date, datetime, timedelta, timezone
+    from pymongo import ASCENDING, UpdateOne
+    from services.weather_service import WeatherService
+    from services.db_handler import MongoService
+
+    target = date.today() - timedelta(days=2)
+    target_compact = target.strftime("%Y%m%d")
+    target_iso = target.isoformat()
+    ws = WeatherService()
+    col = MongoService().db["weather_saved_data"]
+    col.create_index([("city_key", ASCENDING), ("date", ASCENDING)], unique=True)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    saved_cities = 0
+    for city in ws.get_cities():
+        if city.get("state") == "Reference Coordinates":
+            continue
+        name = city["name"]
+        lat = round(float(city["latitude"]), 4)
+        lon = round(float(city["longitude"]), 4)
+        ck = f"{name.strip().upper()}:{lat}:{lon}"
+        try:
+            res = ws.fetch_nasa_power_data(
+                latitude=lat,
+                longitude=lon,
+                start=target_compact,
+                end=target_compact,
+                city_name=name,
+                force_refresh=True,
+            )
+            if res.get("source") != "nasa_power_live":
+                print(f"[weather_d2_sync] skipped {name} for {target_iso} (source={res.get('source')})", flush=True)
+                continue
+            ops = []
+            for rec in (res.get("daily_records") or []):
+                d_str = str(rec.get("date") or "").strip()
+                if not d_str or rec.get("t2m") in (None, -999):
+                    continue
+                ops.append(UpdateOne(
+                    {"city_key": ck, "date": d_str},
+                    {"$set": {
+                        "city_key": ck,
+                        "city_name": name,
+                        "latitude": lat,
+                        "longitude": lon,
+                        "date": d_str,
+                        "date_raw": rec.get("date_raw") or d_str.replace("-", ""),
+                        "t2m": rec.get("t2m"),
+                        "t2m_max": rec.get("t2m_max"),
+                        "t2m_min": rec.get("t2m_min"),
+                        "t2m_range": rec.get("t2m_range"),
+                        "t2mdew": rec.get("t2mdew"),
+                        "t2mwet": rec.get("t2mwet"),
+                        "ts": rec.get("ts"),
+                        "source": "nasa_power_live",
+                        "saved_at": now_iso,
+                    }},
+                    upsert=True,
+                ))
+            if ops:
+                col.bulk_write(ops, ordered=False)
+                saved_cities += 1
+        except Exception as exc:
+            print(f"[weather_d2_sync] failed {name} for {target_iso}: {exc}", flush=True)
+    print(f"[weather_d2_sync] completed D-2 ({target_iso}): saved={saved_cities} cities", flush=True)
+
+
+scheduler.add_job(
+    run_weather_d2_daily_sync,
+    trigger="cron",
+    hour=10,
+    minute=0,
+    timezone="Asia/Kolkata",
+    id="weather_nasa_daily_10am_d2",
+    max_instances=1,
+    coalesce=True,
+    misfire_grace_time=3600,
+    replace_existing=True,
+)

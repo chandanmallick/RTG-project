@@ -2443,7 +2443,10 @@ def sic_forward_bulk(data: dict, user=Depends(get_authenticated_user)):
                 {"$set": {"leaveStatus": "Forwarded by Reporting Officer"}},
             )
             next_step = chain[next_index] if next_index < len(chain) else None
-            recipient_ids = step_approver_ids(next_step) if next_step else []
+            recipient_ids = [clean_id(leave.get("employeeId"))]
+            if next_step:
+                recipient_ids.extend(step_approver_ids(next_step))
+            recipient_ids = [v for v in dict.fromkeys(recipient_ids) if v]
             if recipient_ids:
                 add_grouped_leave_notification(notification_groups, leave, recipient_ids)
             updated_count += 1

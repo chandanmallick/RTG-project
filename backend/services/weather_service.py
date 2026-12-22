@@ -150,7 +150,7 @@ class WeatherService:
                     "Accept": "application/json",
                 },
             )
-            with urllib.request.urlopen(req, timeout=18) as resp:
+            with urllib.request.urlopen(req, timeout=8) as resp:
                 content = resp.read().decode("utf-8")
                 raw_data = json.loads(content)
                 logger.info(f"Successfully fetched live data from NASA POWER for ({latitude}, {longitude})")

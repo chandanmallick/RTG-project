@@ -1942,6 +1942,54 @@ def switch_employee_duty(
         raise HTTPException(409, "Duty was not changed")
     if removes_shift_duty:
         clear_available_duty_switch_comp_off(employee_id, duty_date)
+        # Eradicate ghost Acting SIC badges when an Acting SIC is set OFF / removed from the shift
+        if current.get("isActingSIC"):
+            employee_daily_collection.update_one(
+                {"_id": current["_id"]},
+                {
+                    "$set": {"isActingSIC": False},
+                    "$unset": {
+                        "actingSICFor": "",
+                        "actingSICGroup": "",
+                        "actingSICAssignedBy": "",
+                        "actingSICAssignedOn": "",
+                    },
+                },
+            )
+        leave_request_collection.update_many(
+            {
+                "date": duty_date,
+                "$or": [
+                    {"actingSIC.employeeId": employee_id_filter(employee_id)},
+                    {"actingSICEmployee.employeeId": employee_id_filter(employee_id)},
+                ],
+            },
+            {"$set": {"actingSIC": None, "actingSICEmployee": None, "updatedOn": datetime.utcnow()}},
+        )
+        try:
+            from crew_legacy.database.database_mongo import sports_application_collection, training_nomination_history_collection
+            sports_application_collection.update_many(
+                {
+                    "actingSICEmployee.employeeId": employee_id_filter(employee_id),
+                    "$or": [
+                        {"startDate": {"$lte": duty_date}, "endDate": {"$gte": duty_date}},
+                        {"selectedDates": duty_date},
+                    ],
+                },
+                {"$set": {"actingSICEmployee": None, "updatedOn": datetime.utcnow()}},
+            )
+            training_nomination_history_collection.update_many(
+                {
+                    "actingSICEmployee.employeeId": employee_id_filter(employee_id),
+                    "$or": [
+                        {"startDate": {"$lte": duty_date}, "endDate": {"$gte": duty_date}},
+                        {"selectedDates": duty_date},
+                    ],
+                },
+                {"$set": {"actingSICEmployee": None, "updatedOn": datetime.utcnow()}},
+            )
+        except Exception:
+            pass
 
     employee = employee_by_id(employee_id)
     audit = {
@@ -4768,18 +4816,56 @@ async def delete_replacement_assignment_with_proof(
     reason_clean = str(reason or "").strip()
     effective_reason = reason_clean or f"Replacement assignment denied / deleted by {actor_role} ({actor_id})"
 
+    d_date = str(date or "").strip()
+    incoming_emp_id = str(employeeId or "").strip()
+    actual_rep_id = ""
+    actual_rep_name = ""
+    leave_holder_id = ""
+
+    # Resolve the ACTUAL replacement person being released (never log denial against the absent/leave employee!)
+    try:
+        obj_id = ObjectId(leave_id) if ObjectId.is_valid(leave_id) else None
+        if obj_id:
+            lv = leave_request_collection.find_one({"_id": obj_id})
+            if lv:
+                leave_holder_id = str(lv.get("employeeId") or "").strip()
+                rep_obj = lv.get("replacement") or lv.get("replacementEmployee") or {}
+                actual_rep_id = str(rep_obj.get("employeeId") or "").strip()
+                actual_rep_name = str(rep_obj.get("name") or "").strip()
+            else:
+                from crew_legacy.database.database_mongo import sports_application_collection, training_nomination_history_collection
+                sp_doc = sports_application_collection.find_one({"_id": obj_id})
+                if sp_doc:
+                    leave_holder_id = str(sp_doc.get("employeeId") or "").strip()
+                    rep_obj = sp_doc.get("replacementEmployee") or sp_doc.get("actingSICEmployee") or {}
+                    actual_rep_id = str(rep_obj.get("employeeId") or "").strip()
+                    actual_rep_name = str(rep_obj.get("name") or "").strip()
+                else:
+                    tr_doc = training_nomination_history_collection.find_one({"_id": obj_id})
+                    if tr_doc:
+                        leave_holder_id = str(tr_doc.get("employeeId") or "").strip()
+                        rep_obj = (tr_doc.get("replacementByDate") or {}).get(d_date) or tr_doc.get("replacementEmployee") or tr_doc.get("actingSICEmployee") or {}
+                        actual_rep_id = str(rep_obj.get("employeeId") or "").strip()
+                        actual_rep_name = str(rep_obj.get("name") or "").strip()
+    except Exception:
+        pass
+
     res = delete_replacement_assignment(
         leave_id=leave_id,
         payload={"reason": effective_reason},
-        date=str(date or "").strip() or None,
-        employeeId=str(employeeId or "").strip() or None,
+        date=d_date or None,
+        employeeId=incoming_emp_id or None,
         user=user,
     )
 
-    emp_id = str(employeeId or "").strip()
-    d_date = str(date or "").strip()
-    if emp_id and d_date:
-        emp_doc = employee_collection.find_one({"$or": [{"userId": emp_id}, {"employeeId": emp_id}]}) or {}
+    # Target the actual replacement person; skip if only the leave holder ID was passed and no replacement existed
+    target_rep_id = actual_rep_id or (
+        incoming_emp_id if (incoming_emp_id and incoming_emp_id != leave_holder_id) else ""
+    )
+
+    if target_rep_id and d_date:
+        emp_doc = employee_collection.find_one({"$or": [{"userId": target_rep_id}, {"employeeId": target_rep_id}]}) or {}
+        actual_rep_name = actual_rep_name or emp_doc.get("name") or target_rep_id
         ob_id = str(onBehalfOfEmployeeId or "").strip()
         ob_meta = None
         if ob_id:
@@ -4791,10 +4877,10 @@ async def delete_replacement_assignment_with_proof(
                 "role": "Reporting/HOD Officer",
             }
         denial_set = {
-            "employeeId": emp_id,
-            "employeeName": emp_doc.get("name") or emp_id,
+            "employeeId": target_rep_id,
+            "employeeName": actual_rep_name,
             "date": d_date,
-            "shift": str(shift or "").strip() or "Shift",
+            "shift": str(shift or "").strip() or "Replacement",
             "reason": effective_reason,
             "deniedBy": ob_id if ob_id else actor_id,
             "deniedByName": ob_meta["name"] if ob_meta else (user.get("name") or actor_id),
@@ -4810,13 +4896,34 @@ async def delete_replacement_assignment_with_proof(
         if proof_meta:
             denial_set["proofFile"] = proof_meta
         duty_denial_collection.update_one(
-            {"employeeId": emp_id, "date": d_date},
+            {"employeeId": target_rep_id, "date": d_date},
             {"$set": denial_set},
             upsert=True,
         )
 
+        # Evaluate 3-rejection cycle alert ONLY for the actual replacement person
+        if isinstance(res, dict):
+            try:
+                from crew_legacy.services.replacement_roster_service import get_candidate_cycle_rejections
+                r_chk = get_candidate_cycle_rejections(target_rep_id)
+                if int(r_chk.get("count") or 0) >= 3:
+                    res["threeRejectionAlert"] = True
+                    res["violatorId"] = target_rep_id
+                    res["violatorName"] = actual_rep_name
+                    res["cycleRejectionCount"] = int(r_chk.get("count") or 0)
+                    res["cycleRejections"] = r_chk.get("items") or []
+                    res["alertMessage"] = (
+                        f"Alert: {actual_rep_name} ({target_rep_id}) has reached {r_chk.get('count')} rejections "
+                        f"in the current cycle and is deferred for 4 iterations."
+                    )
+            except Exception:
+                pass
+
     if isinstance(res, dict):
         res["proofAttached"] = bool(proof_meta)
+        if target_rep_id:
+            res["releasedEmployeeId"] = target_rep_id
+            res["releasedEmployeeName"] = actual_rep_name
     return res
 
 
