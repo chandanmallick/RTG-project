@@ -4777,6 +4777,7 @@ async def delete_replacement_assignment_with_proof(
     shift: str = Form(""),
     reason: str = Form(""),
     onBehalfOfEmployeeId: str = Form(""),
+    isAdminRoutineDelete: str = Form(""),
     file: UploadFile = File(None),
     user=Depends(get_authenticated_user),
 ):
@@ -4887,7 +4888,7 @@ async def delete_replacement_assignment_with_proof(
             "deniedByRole": "Reporting/HOD Officer" if ob_meta else actor_role,
             "actedByAdmin": actor_id if actor_role == "Administrator" else None,
             "onBehalfOf": ob_meta,
-            "isAdminRoutineDelete": bool(actor_role == "Administrator" and not ob_id),
+            "isAdminRoutineDelete": bool((str(isAdminRoutineDelete or "").strip().lower() in {"true", "1", "yes"}) or (actor_role == "Administrator" and not ob_id)),
             "createdAt": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
             "isInPeriod": True,
             "status": "Denied by Admin" if actor_role == "Administrator" else "Canceled / Excluded",
@@ -4901,8 +4902,8 @@ async def delete_replacement_assignment_with_proof(
             upsert=True,
         )
 
-        # Evaluate 3-rejection cycle alert ONLY for the actual replacement person
-        if isinstance(res, dict):
+        # Evaluate 3-rejection cycle alert ONLY for the actual replacement person (skip routine admin deletes/corrections)
+        if isinstance(res, dict) and not denial_set.get("isAdminRoutineDelete"):
             try:
                 from crew_legacy.services.replacement_roster_service import get_candidate_cycle_rejections
                 r_chk = get_candidate_cycle_rejections(target_rep_id)
@@ -7409,27 +7410,57 @@ def execute_replacement_swap(
 
     now = datetime.utcnow()
 
+    # Helper: update leave_request_collection.replacement (+ actingSIC) by ObjectId OR absentee+date fallback
+    def _update_leave_on_swap(abs_id, absentee_id, dt_str, shift_str, old_emp_id, new_emp_id, new_name, new_desig, is_acting_sic):
+        leave_doc = None
+        if abs_id and ObjectId.is_valid(str(abs_id)):
+            leave_doc = leave_request_collection.find_one({"_id": ObjectId(str(abs_id))})
+        if not leave_doc and absentee_id and dt_str:
+            leave_doc = leave_request_collection.find_one({
+                "employeeId": absentee_id,
+                "date": dt_str,
+                "finalStatus": {"$ne": "Cancelled"},
+            })
+        if not leave_doc:
+            return
+        set_fields = {
+            "replacement": {
+                "employeeId": new_emp_id,
+                "name": new_name,
+                "designation": new_desig,
+                "assignedDuty": shift_str,
+                "assignedOn": now,
+                "mode": "double",
+                "swappedFrom": old_emp_id,
+            },
+            "replacementAssigned": True,
+            "updatedOn": now,
+        }
+        cur_acting = leave_doc.get("actingSIC")
+        if isinstance(cur_acting, dict) and (
+            str(cur_acting.get("employeeId") or "") == str(old_emp_id) or is_acting_sic
+        ):
+            set_fields["actingSIC"] = {
+                **cur_acting,
+                "employeeId": new_emp_id,
+                "name": new_name,
+                "designation": new_desig,
+                "date": dt_str or cur_acting.get("date"),
+                "shift": shift_str or cur_acting.get("shift"),
+                "assignedOn": now,
+                "swappedFrom": old_emp_id,
+            }
+        leave_request_collection.update_one({"_id": leave_doc["_id"]}, {"$set": set_fields})
+
     # --- 1. Update Absence A (Leave / Sports / Training) to point to Employee B ---
     abs_id_a = assignment_a.get("absenceId")
+    _update_leave_on_swap(
+        abs_id_a, absentee_a_id, date_a, shift_a,
+        emp_a_id, emp_b_id, name_b, desig_b,
+        bool(assignment_a.get("isActingSIC")),
+    )
     if abs_id_a and ObjectId.is_valid(str(abs_id_a)):
         obj_a = ObjectId(str(abs_id_a))
-        # Try leave
-        leave_request_collection.update_one(
-            {"_id": obj_a},
-            {"$set": {
-                "replacement": {
-                    "employeeId": emp_b_id,
-                    "name": name_b,
-                    "designation": desig_b,
-                    "assignedDuty": shift_a,
-                    "assignedOn": now,
-                    "mode": "double",
-                    "swappedFrom": emp_a_id,
-                },
-                "replacementAssigned": True,
-                "updatedOn": now,
-            }}
-        )
         # Try sports
         sports_application_collection.update_one(
             {"_id": obj_a},
@@ -7449,25 +7480,13 @@ def execute_replacement_swap(
 
     # --- 2. Update Absence B (Leave / Sports / Training) to point to Employee A ---
     abs_id_b = assignment_b.get("absenceId")
+    _update_leave_on_swap(
+        abs_id_b, absentee_b_id, date_b, shift_b,
+        emp_b_id, emp_a_id, name_a, desig_a,
+        bool(assignment_b.get("isActingSIC")),
+    )
     if abs_id_b and ObjectId.is_valid(str(abs_id_b)):
         obj_b = ObjectId(str(abs_id_b))
-        # Try leave
-        leave_request_collection.update_one(
-            {"_id": obj_b},
-            {"$set": {
-                "replacement": {
-                    "employeeId": emp_a_id,
-                    "name": name_a,
-                    "designation": desig_a,
-                    "assignedDuty": shift_b,
-                    "assignedOn": now,
-                    "mode": "double",
-                    "swappedFrom": emp_b_id,
-                },
-                "replacementAssigned": True,
-                "updatedOn": now,
-            }}
-        )
         # Try sports
         sports_application_collection.update_one(
             {"_id": obj_b},

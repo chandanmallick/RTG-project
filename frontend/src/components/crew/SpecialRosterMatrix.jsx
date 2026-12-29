@@ -8,6 +8,7 @@ import {
   Card,
   CardContent,
   Checkbox,
+  FormControlLabel,
   Chip,
   CircularProgress,
   Dialog,
@@ -778,6 +779,7 @@ export default function SpecialRosterMatrix({
     employeeName: "",
     shiftKey: "",
     onBehalfOf: null,
+    isAdminRoutineDelete: false,
     reason: "",
     file: null,
     previewUrl: "",
@@ -793,6 +795,7 @@ export default function SpecialRosterMatrix({
       employeeName: employeeName || "",
       shiftKey: shiftKey || "",
       onBehalfOf: null,
+      isAdminRoutineDelete: false,
       reason: "",
       file: null,
       previewUrl: "",
@@ -842,6 +845,8 @@ export default function SpecialRosterMatrix({
       employeeId: "",
       employeeName: "",
       shiftKey: "",
+      onBehalfOf: null,
+      isAdminRoutineDelete: false,
       reason: "",
       file: null,
       previewUrl: "",
@@ -857,7 +862,8 @@ export default function SpecialRosterMatrix({
       fd.append("employeeId", deleteDutyDialog.employeeId);
       fd.append("shift", deleteDutyDialog.shiftKey || "");
       fd.append("reason", String(deleteDutyDialog.reason || "").trim());
-      fd.append("onBehalfOfEmployeeId", deleteDutyDialog.onBehalfOf?.employeeId || "");
+      fd.append("onBehalfOfEmployeeId", deleteDutyDialog.isAdminRoutineDelete ? "" : (deleteDutyDialog.onBehalfOf?.employeeId || ""));
+      fd.append("isAdminRoutineDelete", deleteDutyDialog.isAdminRoutineDelete ? "true" : "false");
       if (deleteDutyDialog.file) {
         fd.append("file", deleteDutyDialog.file);
       }
@@ -890,7 +896,9 @@ export default function SpecialRosterMatrix({
       }
       setNotice({
         severity: "success",
-        text: `Duty assignment for ${deleteDutyDialog.employeeName || deleteDutyDialog.employeeId} on ${deleteDutyDialog.dateStr} deleted (Denied by Admin).`,
+        text: deleteDutyDialog.isAdminRoutineDelete
+          ? `Duty assignment for ${deleteDutyDialog.employeeName || deleteDutyDialog.employeeId} on ${deleteDutyDialog.dateStr} removed (not counted as rejection).`
+          : `Duty assignment for ${deleteDutyDialog.employeeName || deleteDutyDialog.employeeId} on ${deleteDutyDialog.dateStr} deleted (Denied by Admin).`,
       });
       if (deleteResp?.threeRejectionAlert) {
         setThreeRejectionAlertModal({
@@ -5570,8 +5578,30 @@ export default function SpecialRosterMatrix({
             <strong>{deleteDutyDialog.employeeName || deleteDutyDialog.employeeId}</strong>.
             This will mark the duty as <strong>Denied by Admin</strong> and exclude them from this date.
           </Typography>
+          <FormControlLabel
+            control={
+              <Checkbox
+                size="small"
+                checked={Boolean(deleteDutyDialog.isAdminRoutineDelete)}
+                onChange={(e) =>
+                  setDeleteDutyDialog((prev) => ({
+                    ...prev,
+                    isAdminRoutineDelete: e.target.checked,
+                    onBehalfOf: e.target.checked ? null : prev.onBehalfOf,
+                  }))
+                }
+              />
+            }
+            label={
+              <Typography variant="body2" sx={{ fontWeight: 700, color: "#0F766E" }}>
+                Not a rejection (shifting / dragging / mistake correction)
+              </Typography>
+            }
+            sx={{ mb: 1, display: "flex" }}
+          />
           <Autocomplete
             size="small"
+            disabled={Boolean(deleteDutyDialog.isAdminRoutineDelete)}
             options={onBehalfOptions}
             value={deleteDutyDialog.onBehalfOf}
             onChange={(_, val) => setDeleteDutyDialog((prev) => ({ ...prev, onBehalfOf: val }))}

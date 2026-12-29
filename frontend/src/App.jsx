@@ -26,6 +26,7 @@ const DSOMorningReport = lazy(() => import("./pages/DSOMorningReport"));
 const PlantDeviationMOP = lazy(() => import("./pages/PlantDeviationMOP"));
 const OutageAnalysis = lazy(() => import("./pages/OutageAnalysis"));
 const WeatherData = lazy(() => import("./pages/WeatherData"));
+const Presentations = lazy(() => import("./pages/Presentations"));
 const OutageMLTraining = lazy(() => import("./pages/OutageMLTraining"));
 const WestBengalPowerMap = lazy(() => import("./pages/WestBengalPowerMap"));
 const OldLogbook = lazy(() => import("./pages/OldLogbook"));
@@ -199,6 +200,10 @@ export default function App() {
         <Route
           path="/analytics/weather-data"
           element={protectedPage("outage_analysis", <WeatherData />)}
+        />
+        <Route
+          path="/analytics/presentations"
+          element={protectedPage("outage_analysis", <Presentations />)}
         />
 
         <Route

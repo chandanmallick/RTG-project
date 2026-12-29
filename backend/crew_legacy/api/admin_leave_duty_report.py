@@ -85,6 +85,8 @@ def _employee_lookup() -> tuple[dict[str, dict], dict[str, str]]:
             "manualFunctionIds": 1,
             "dutyType": 1,
             "groupName": 1,
+            "reportingOfficerId": 1,
+            "reportingOfficer": 1,
         },
     ):
         eid = _clean(emp.get("employeeId") or emp.get("userId"))
@@ -97,6 +99,8 @@ def _employee_lookup() -> tuple[dict[str, dict], dict[str, str]]:
         ]
         dept_names = [org_names[fid] for fid in func_ids if fid in org_names and org_names[fid]]
         dept_label = _clean(emp.get("department")) or (dept_names[0] if dept_names else "")
+        ro_obj = emp.get("reportingOfficer") if isinstance(emp.get("reportingOfficer"), dict) else {}
+        ro_id = _clean(emp.get("reportingOfficerId") or ro_obj.get("employeeId") or ro_obj.get("userId"))
         employees[eid] = {
             "employeeId": eid,
             "name": _clean(emp.get("name")) or eid,
@@ -105,6 +109,7 @@ def _employee_lookup() -> tuple[dict[str, dict], dict[str, str]]:
             "functionIds": set(func_ids),
             "dutyType": _clean(emp.get("dutyType")),
             "groupName": _clean(emp.get("groupName")),
+            "reportingOfficerId": ro_id,
         }
     return employees, org_names
 
@@ -686,14 +691,43 @@ def get_admin_replacement_support_stats(
         return "Other"
 
     daily_rep_shift_map: dict[tuple[str, str], str] = {}
+    daily_assigned_shift_map: dict[tuple[str, str], str] = {}
     for ddoc in employee_daily_collection.find(
-        {"date": {"$gte": start, "$lte": end}, "replacementDuty": True},
-        {"employeeId": 1, "date": 1, "assignedDuty": 1},
+        {"date": {"$gte": start, "$lte": end}},
+        {"employeeId": 1, "date": 1, "assignedDuty": 1, "replacementDuty": 1},
     ):
         deid = _clean(ddoc.get("employeeId"))
         ddt = _clean(ddoc.get("date"))[:10]
-        if deid and ddt and ddoc.get("assignedDuty"):
-            daily_rep_shift_map[(deid, ddt)] = _clean(ddoc.get("assignedDuty"))
+        aduty = _clean(ddoc.get("assignedDuty"))
+        if deid and ddt and aduty:
+            if ddoc.get("replacementDuty"):
+                daily_rep_shift_map[(deid, ddt)] = aduty
+            else:
+                daily_assigned_shift_map[(deid, ddt)] = aduty
+
+    shift_leave_map: dict[str, int] = {"Morning": 0, "Evening": 0, "Night": 0}
+    group_training_map: dict[str, int] = {}
+    leaderboard_map: dict[str, dict] = {}
+
+    def _record_leaderboard(rid: str, r_name: str, kind: str, source_lbl: str):
+        rmeta = _emp_meta(rid, r_name)
+        lb = leaderboard_map.setdefault(rid, {
+            "employeeId": rid,
+            "name": rmeta["name"],
+            "department": rmeta["department"],
+            "designation": rmeta["designation"],
+            "source": source_lbl,
+            "leaveCount": 0,
+            "trainingCount": 0,
+            "totalCount": 0,
+        })
+        if lb["source"] != source_lbl and source_lbl == "Shift":
+            lb["source"] = "Shift"
+        if kind == "Leave":
+            lb["leaveCount"] += 1
+        else:
+            lb["trainingCount"] += 1
+        lb["totalCount"] += 1
 
     def _record_other_shift_breakup(rid: str, kind: str, raw_shift: str):
         sb = _norm_shift_bucket(raw_shift)
@@ -714,6 +748,7 @@ def get_admin_replacement_support_stats(
 
     gen_rep_map: dict[str, dict] = {}
     dept_sup_map: dict[str, dict] = {}
+    ro_sup_map: dict[str, dict] = {}
 
     def _record_general_support(rid: str, r_name: str, d_str: str, kind: str, for_name: str, shift_lbl: str):
         rmeta = _emp_meta(rid, r_name)
@@ -754,12 +789,46 @@ def get_admin_replacement_support_stats(
         d_entry["supportCount"] += 1
         d_entry["_members"].add(rid)
 
+        ro_id = _clean((emp_dir.get(rid) or {}).get("reportingOfficerId"))
+        ro_key = ro_id or "UNASSIGNED"
+        ro_meta = _emp_meta(ro_id) if ro_id else {
+            "employeeId": "-",
+            "name": "Unassigned RO",
+            "department": dept,
+            "designation": "-",
+        }
+        ro_s_entry = ro_sup_map.setdefault(ro_key, {
+            "officerId": ro_meta["employeeId"],
+            "name": ro_meta["name"],
+            "department": ro_meta["department"],
+            "designation": ro_meta["designation"],
+            "leaveCount": 0,
+            "trainingCount": 0,
+            "supportCount": 0,
+            "_members": set(),
+            "items": [],
+        })
+        if kind == "Leave":
+            ro_s_entry["leaveCount"] += 1
+        else:
+            ro_s_entry["trainingCount"] += 1
+        ro_s_entry["supportCount"] += 1
+        ro_s_entry["_members"].add(rid)
+        ro_s_entry["items"].append({
+            "date": d_str,
+            "type": kind,
+            "forEmployee": for_name,
+            "shift": f"{shift_lbl or '-'} ({rmeta['name']})",
+        })
+
     for lv in leaves:
         eid = _clean(lv.get("employeeId"))
         d_str = _clean(lv.get("date"))[:10]
         is_shift_applicant = _is_in_shift_group_on(eid, d_str, shift_periods)
         if is_shift_applicant:
             leave_approved_shift += 1
+            lv_sb = _norm_shift_bucket(_clean(lv.get("assignedDuty") or lv.get("shift") or daily_assigned_shift_map.get((eid, d_str)) or ""))
+            shift_leave_map[lv_sb] = shift_leave_map.get(lv_sb, 0) + 1
 
         rep = lv.get("replacement") or lv.get("replacementEmployee") or {}
         rid = _clean(rep.get("employeeId"))
@@ -767,6 +836,7 @@ def get_admin_replacement_support_stats(
             if _is_in_shift_group_on(rid, d_str, shift_periods):
                 leave_rep_other_shift += 1
                 _record_other_shift_breakup(rid, "Leave", _clean(lv.get("assignedDuty") or lv.get("shift") or daily_rep_shift_map.get((rid, d_str)) or ""))
+                _record_leaderboard(rid, _clean(rep.get("name")), "Leave", "Shift")
             else:
                 leave_rep_general += 1
                 _record_general_support(
@@ -777,6 +847,7 @@ def get_admin_replacement_support_stats(
                     _clean(lv.get("name") or eid),
                     _clean(lv.get("assignedDuty") or lv.get("shift") or ""),
                 )
+                _record_leaderboard(rid, _clean(rep.get("name")), "Leave", "General")
 
     # --- 2. Approved Training Days ---
     trainings = list(training_nomination_history_collection.find({"status": "Approved"}))
@@ -807,6 +878,8 @@ def get_admin_replacement_support_stats(
             training_approved_total += 1
             if _is_in_shift_group_on(eid, d_str, shift_periods):
                 training_approved_shift += 1
+                tr_grp = emp_group_map.get(eid) or _clean((emp_dir.get(eid) or {}).get("groupName")) or "Other Shift Group"
+                group_training_map[tr_grp] = group_training_map.get(tr_grp, 0) + 1
 
             rep = rep_by_date.get(d_str) or tr.get("replacementEmployee") or {}
             rid = _clean(rep.get("employeeId"))
@@ -815,6 +888,7 @@ def get_admin_replacement_support_stats(
                 if _is_in_shift_group_on(rid, d_str, shift_periods):
                     tr_rep_other_shift += 1
                     _record_other_shift_breakup(rid, "Training", _clean(duty_by_date.get(d_str) or tr.get("workflowKind") or ""))
+                    _record_leaderboard(rid, _clean(rep.get("name")), "Training", "Shift")
                 else:
                     tr_rep_general += 1
                     _record_general_support(
@@ -825,6 +899,7 @@ def get_admin_replacement_support_stats(
                         _clean(tr.get("employeeName") or eid),
                         _clean(duty_by_date.get(d_str) or tr.get("workflowKind") or "Training"),
                     )
+                    _record_leaderboard(rid, _clean(rep.get("name")), "Training", "General")
 
     leave_rep_total = leave_rep_other_shift + leave_rep_general
     training_rep_total = tr_rep_other_shift + tr_rep_general
@@ -834,8 +909,10 @@ def get_admin_replacement_support_stats(
     rep_other_shift_total = leave_rep_other_shift + tr_rep_other_shift
     rep_general_total = leave_rep_general + tr_rep_general
 
-    # --- 3. Department-Wise Rejections / Denials ---
-    denials = list(duty_denial_collection.find({"date": {"$gte": start, "$lte": end}}).sort("date", -1))
+    # --- 3. Department-Wise Rejections / Denials (exclude routine Admin deletes/corrections/shift drags) ---
+    all_denials = list(duty_denial_collection.find({"date": {"$gte": start, "$lte": end}}).sort("date", -1))
+    routine_admin_deletes = sum(1 for dn in all_denials if dn.get("isAdminRoutineDelete"))
+    denials = [dn for dn in all_denials if not dn.get("isAdminRoutineDelete")]
     dept_rej_map: dict[str, dict] = {}
     for dn in denials:
         eid = _clean(dn.get("employeeId"))
@@ -886,18 +963,48 @@ def get_admin_replacement_support_stats(
     for g in general_shift_replacements:
         g["items"].sort(key=lambda x: x["date"], reverse=True)
 
+    dept_general_staff: dict[str, int] = {}
+    for _eid, _meta in emp_dir.items():
+        _dept = _meta.get("department") or "Other / Unassigned"
+        if _dept.strip().lower() == "system operation":
+            if _is_in_shift_group_on(_eid, end, shift_periods):
+                continue
+        dept_general_staff[_dept] = dept_general_staff.get(_dept, 0) + 1
+
     department_support = []
     for d_entry in dept_sup_map.values():
         cnt = d_entry["supportCount"]
+        g_staff = dept_general_staff.get(d_entry["department"], 0)
+        norm_factor = round(cnt / g_staff, 2) if g_staff > 0 else 0.0
         department_support.append({
             "department": d_entry["department"],
             "leaveCount": d_entry["leaveCount"],
             "trainingCount": d_entry["trainingCount"],
             "supportCount": cnt,
             "uniqueMembers": len(d_entry["_members"]),
+            "totalGeneralStaff": g_staff,
+            "normalizedFactor": norm_factor,
             "sharePct": round((cnt / rep_general_total) * 100.0, 1) if rep_general_total > 0 else 0.0,
         })
     department_support.sort(key=lambda x: (-x["supportCount"], x["department"]))
+
+    reporting_officer_support = []
+    for r_entry in ro_sup_map.values():
+        cnt = r_entry["supportCount"]
+        r_entry["items"].sort(key=lambda x: x["date"], reverse=True)
+        reporting_officer_support.append({
+            "officerId": r_entry["officerId"],
+            "name": r_entry["name"],
+            "department": r_entry["department"],
+            "designation": r_entry["designation"],
+            "leaveCount": r_entry["leaveCount"],
+            "trainingCount": r_entry["trainingCount"],
+            "supportCount": cnt,
+            "uniqueMembers": len(r_entry["_members"]),
+            "sharePct": round((cnt / rep_general_total) * 100.0, 1) if rep_general_total > 0 else 0.0,
+            "items": r_entry["items"],
+        })
+    reporting_officer_support.sort(key=lambda x: (-x["supportCount"], x["name"]))
 
     department_rejections = sorted(
         dept_rej_map.values(),
@@ -945,6 +1052,7 @@ def get_admin_replacement_support_stats(
             "leaveRejections": 0,
             "totalRejections": 0,
             "roles": set(),
+            "items": [],
         })
 
     # Seed known reporting officers from employees & leave requests
@@ -968,6 +1076,26 @@ def get_admin_replacement_support_stats(
         row["totalRejections"] += 1
         if dn.get("deniedByRole"):
             row["roles"].add(_clean(dn.get("deniedByRole")))
+        eid_d = _clean(dn.get("employeeId"))
+        emeta_d = _emp_meta(eid_d, _clean(dn.get("employeeName")))
+        proof_d = dn.get("proofFile")
+        status_d = _clean(dn.get("status") or ("Denied by Admin" if "admin" in role_d else "Denied"))
+        row["items"].append({
+            "id": str(dn.get("_id") or ""),
+            "employeeId": eid_d,
+            "employeeName": emeta_d["name"],
+            "date": _clean(dn.get("date"))[:10],
+            "shift": _clean(dn.get("shift") or "-"),
+            "reason": _clean(dn.get("reason") or "-"),
+            "deniedBy": by_id,
+            "deniedByName": row["name"],
+            "deniedByRole": _clean(dn.get("deniedByRole") or "-"),
+            "actedByAdmin": _clean(dn.get("actedByAdmin") or ""),
+            "isAdminRoutineDelete": bool(dn.get("isAdminRoutineDelete")),
+            "status": status_d,
+            "proofUrl": f"/api/crew/special-events/daily-assignment/proof/{dn['_id']}" if proof_d else None,
+            "proofName": _clean((proof_d or {}).get("name")),
+        })
 
     # Leave rejections are excluded; track only replacement duty denials/revocations by Reporting/HOD/Interim officers
 
@@ -988,6 +1116,7 @@ def get_admin_replacement_support_stats(
             "rejectionIntensityPct": rej_pct_of_max,
             "disciplineScore": discipline_score,
             "roles": sorted(r["roles"]),
+            "items": r["items"],
         })
     reporting_officer_rejections.sort(key=lambda x: (-x["totalRejections"], x["name"]))
 
@@ -1019,6 +1148,7 @@ def get_admin_replacement_support_stats(
             "withoutReplacementShift": max(0, total_approved_shift - rep_given_total),
             "coveragePctShift": deployment_ratio_pct,
             "totalRejections": len(denials),
+            "routineAdminDeletes": routine_admin_deletes,
         },
         "otherShiftByShift": other_shift_shift_list,
         "otherShiftByGroup": other_shift_group_list,
@@ -1026,7 +1156,26 @@ def get_admin_replacement_support_stats(
         "reportingOfficerRejections": reporting_officer_rejections,
         "generalShiftReplacements": general_shift_replacements,
         "departmentSupport": department_support,
+        "reportingOfficerSupport": reporting_officer_support,
         "departmentRejections": department_rejections,
+        "shiftWiseLeave": [
+            {"shift": k, "count": v}
+            for k, v in shift_leave_map.items()
+            if v > 0 or k in {"Morning", "Evening", "Night"}
+        ],
+        "shiftWiseTraining": [
+            {"shift": k, "count": v, "groupName": k}
+            for k, v in sorted(group_training_map.items(), key=lambda item: item[0])
+            if v > 0
+        ],
+        "topReplacementLeaderboard": sorted(
+            [v for v in leaderboard_map.values() if v["source"] == "General"],
+            key=lambda x: (-x["totalCount"], x["name"]),
+        )[:25],
+        "changedDutyLeaderboard": sorted(
+            [v for v in leaderboard_map.values() if v["source"] == "Shift"],
+            key=lambda x: (-x["totalCount"], x["name"]),
+        )[:25],
     }
 
 

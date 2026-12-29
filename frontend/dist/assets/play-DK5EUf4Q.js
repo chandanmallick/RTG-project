@@ -1,1 +1,0 @@
-import{I as e}from"./index-COZt1-XA.js";var t=e(`Play`,[[`polygon`,{points:`5 3 19 12 5 21 5 3`,key:`191637`}]]);export{t};

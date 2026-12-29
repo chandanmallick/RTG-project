@@ -2095,6 +2095,185 @@ def get_all_shift_history():
     return cleaned
 
 
+@router.get("/shift-history/export-excel")
+def export_shift_history_excel(search: str = Query(default="")):
+    import io
+    from datetime import datetime as _dt
+    from fastapi.responses import StreamingResponse
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill, Alignment
+
+    def _fmt_dur(days: int) -> str:
+        if not days or days <= 0:
+            return "0 Days"
+        y, rem = divmod(days, 365)
+        m, d = divmod(rem, 30)
+        parts = []
+        if y > 0:
+            parts.append(f"{y} Yr")
+        if m > 0:
+            parts.append(f"{m} Mo")
+        if d > 0:
+            parts.append(f"{d} Days")
+        return " ".join(parts)
+
+    def _span_days(s_str: str, e_str: str | None) -> int:
+        if not s_str:
+            return 0
+        try:
+            s_d = _dt.strptime(str(s_str)[:10], "%Y-%m-%d").date()
+            e_d = _dt.strptime(str(e_str)[:10], "%Y-%m-%d").date() if e_str else _dt.today().date()
+            diff = (e_d - s_d).days + 1
+            return max(0, diff)
+        except Exception:
+            return 0
+
+    norm_q = str(search or "").strip().lower()
+    raw_spans = list(employee_shift_history.find({}, {"_id": 0}))
+    all_emps = list(employee_collection.find({}, {"_id": 0, "userId": 1, "employeeId": 1, "name": 1, "department": 1, "groupName": 1}))
+
+    emp_meta = {}
+    for e in all_emps:
+        eid = str(e.get("employeeId") or e.get("userId") or "").strip()
+        if eid:
+            emp_meta[eid] = {
+                "employeeId": eid,
+                "name": str(e.get("name") or eid).strip(),
+                "department": str(e.get("department") or "").strip(),
+                "groupName": str(e.get("groupName") or "").strip(),
+            }
+
+    grouped = {}
+    for eid, m in emp_meta.items():
+        grouped[eid] = {
+            "employeeId": eid,
+            "name": m["name"],
+            "department": m["department"],
+            "latestGroup": m["groupName"],
+            "latestStart": "",
+            "isActive": False,
+            "spans": [],
+        }
+
+    for sp in raw_spans:
+        eid = str(sp.get("employeeId") or "").strip()
+        if not eid:
+            continue
+        if eid not in grouped:
+            grouped[eid] = {
+                "employeeId": eid,
+                "name": str(sp.get("name") or eid).strip(),
+                "department": "",
+                "latestGroup": str(sp.get("groupName") or "").strip(),
+                "latestStart": "",
+                "isActive": False,
+                "spans": [],
+            }
+        entry = grouped[eid]
+        entry["spans"].append(sp)
+        if sp.get("isActive") or not sp.get("endDate"):
+            entry["isActive"] = True
+        st = str(sp.get("startDate") or "")
+        if st >= entry["latestStart"]:
+            entry["latestStart"] = st
+            if sp.get("groupName"):
+                entry["latestGroup"] = str(sp.get("groupName")).strip()
+
+    combined_rows = []
+    for entry in grouped.values():
+        spans = sorted(entry["spans"], key=lambda x: str(x.get("startDate") or ""))
+        total_days = sum(_span_days(sp.get("startDate"), sp.get("endDate")) for sp in spans)
+        spans_text = "; ".join(
+            f"{sp.get('startDate')} -> {sp.get('endDate') or 'Present'}"
+            for sp in spans
+        ) if spans else "-"
+        row = {
+            "employeeId": entry["employeeId"],
+            "name": entry["name"],
+            "department": entry["department"] or "-",
+            "groupName": entry["latestGroup"] or "-",
+            "spansText": spans_text,
+            "totalDays": total_days,
+            "totalDuration": _fmt_dur(total_days),
+            "inShift": "Yes" if entry["isActive"] else "No",
+        }
+        if norm_q:
+            hay = f"{row['employeeId']} {row['name']} {row['department']} {row['groupName']} {row['spansText']}".lower()
+            if norm_q not in hay:
+                continue
+        combined_rows.append(row)
+
+    combined_rows.sort(key=lambda r: (-r["totalDays"], r["name"].lower()))
+
+    span_rows = []
+    for sp in sorted(raw_spans, key=lambda x: (str(x.get("employeeId") or ""), str(x.get("startDate") or ""))):
+        eid = str(sp.get("employeeId") or "").strip()
+        nm = str(sp.get("name") or (emp_meta.get(eid) or {}).get("name") or eid).strip()
+        grp = str(sp.get("groupName") or "-").strip()
+        s_dt = str(sp.get("startDate") or "")
+        e_dt = str(sp.get("endDate") or "")
+        if norm_q:
+            hay = f"{eid} {nm} {grp} {s_dt} {e_dt}".lower()
+            if norm_q not in hay:
+                continue
+        span_rows.append([
+            eid,
+            nm,
+            grp,
+            s_dt,
+            e_dt or "Present",
+            _span_days(s_dt, e_dt or None),
+            "Yes" if (sp.get("isActive") or not e_dt) else "No",
+        ])
+
+    wb = openpyxl.Workbook()
+    header_fill = PatternFill("solid", fgColor="1E3A8A")
+    header_font = Font(color="FFFFFF", bold=True)
+
+    ws1 = wb.active
+    ws1.title = "Combined Total"
+    h1 = ["Emp ID", "Name", "Department", "Current Group", "Shift Spans", "Total Days", "Total Duration", "In Shift"]
+    ws1.append(h1)
+    for col_idx in range(1, len(h1) + 1):
+        c = ws1.cell(1, col_idx)
+        c.fill = header_fill
+        c.font = header_font
+        c.alignment = Alignment(horizontal="center")
+    for r in combined_rows:
+        ws1.append([
+            r["employeeId"], r["name"], r["department"], r["groupName"],
+            r["spansText"], r["totalDays"], r["totalDuration"], r["inShift"],
+        ])
+    widths1 = [12, 26, 20, 15, 48, 12, 20, 10]
+    for i, w in enumerate(widths1, 1):
+        ws1.column_dimensions[openpyxl.utils.get_column_letter(i)].width = w
+    ws1.freeze_panes = "A2"
+
+    ws2 = wb.create_sheet("All Spans")
+    h2 = ["Emp ID", "Name", "Group", "Start Date", "End Date", "Days", "Active"]
+    ws2.append(h2)
+    for col_idx in range(1, len(h2) + 1):
+        c = ws2.cell(1, col_idx)
+        c.fill = header_fill
+        c.font = header_font
+        c.alignment = Alignment(horizontal="center")
+    for r in span_rows:
+        ws2.append(r)
+    widths2 = [12, 26, 14, 14, 14, 10, 10]
+    for i, w in enumerate(widths2, 1):
+        ws2.column_dimensions[openpyxl.utils.get_column_letter(i)].width = w
+    ws2.freeze_panes = "A2"
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="Shift_History_Combined_and_Spans.xlsx"'},
+    )
+
+
 @router.get("/shift-history/{employee_id}")
 def get_employee_shift_history(employee_id: str):
 

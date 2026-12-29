@@ -37,6 +37,7 @@ from routes.sri_routes import router as sri_router
 from routes.mobile_briefing_routes import router as mobile_briefing_router
 from routes.power_map_routes import router as power_map_router
 from routes.weather_routes import router as weather_router
+from routes.ppt_routes import router as ppt_router
 from crew_legacy.admin_logic.audit_service import record_audit_event
 
 import urllib3
@@ -225,6 +226,10 @@ app.include_router(
 
 app.include_router(
     weather_router
+)
+
+app.include_router(
+    ppt_router
 )
 
 @app.on_event("startup")

@@ -1050,19 +1050,40 @@ export default function PSPReportChecking() {
                                 const status = row[`${group.key}_hourly_status`];
                                 const reason = row[`${group.key}_hourly_reason`] || "";
                                 const hourlyValue = row[`${group.key}_15m_file`] ?? row[`${group.key}_hourly_api`];
-                                const cls = status === true
-                                  ? "text-success"
-                                  : status === false
-                                    ? "text-danger psp-mismatch-blink"
-                                    : "text-secondary";
+                                if (status === true) {
+                                  return (
+                                    <td key={`${group.key}-${suffix}`} className="text-center">
+                                      <span
+                                        className="fw-bold text-success"
+                                        style={{ fontSize: "0.88rem", cursor: "help" }}
+                                        title={reason}
+                                      >
+                                        ✓
+                                      </span>
+                                    </td>
+                                  );
+                                }
+                                if (status === false) {
+                                  return (
+                                    <td key={`${group.key}-${suffix}`} className="text-end">
+                                      <span
+                                        className="fw-bold text-danger psp-mismatch-blink"
+                                        style={{ fontSize: "0.72rem", cursor: "help" }}
+                                        title={reason}
+                                      >
+                                        {formatValue(hourlyValue, "MW")}
+                                      </span>
+                                    </td>
+                                  );
+                                }
                                 return (
-                                  <td key={`${group.key}-${suffix}`} className="text-end">
+                                  <td key={`${group.key}-${suffix}`} className="text-center">
                                     <span
-                                      className={`fw-bold ${cls}`}
-                                      style={{ fontSize: "0.72rem", cursor: "help" }}
+                                      className="fw-semibold text-secondary"
+                                      style={{ fontSize: "0.72rem", cursor: reason ? "help" : "default" }}
                                       title={reason}
                                     >
-                                      {formatValue(hourlyValue, "MW")}
+                                      -
                                     </span>
                                   </td>
                                 );

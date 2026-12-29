@@ -464,8 +464,6 @@ def calendar_view(start_date: str = Query(...), end_date: str = Query(...)):
         "startDate": {"$lte": end_date},
         "endDate": {"$gte": start_date},
     }).sort([("pushedOn", 1), ("createdOn", 1)]))
-    if not active_rosters:
-        return []
     members_by_group = {}
     roster_employee_ids = set()
     for active in active_rosters:
@@ -482,6 +480,47 @@ def calendar_view(start_date: str = Query(...), end_date: str = Query(...)):
                 if emp_id:
                     roster_employee_ids.add(emp_id)
                     group_members[emp_id] = person
+
+    # Fallback: if no pushed roster covers this date range (e.g. historical Jan–May 2026),
+    # build group membership from roster_group_history and/or employee_daily_collection.
+    if not active_rosters or len(members_by_group) < 4:
+        from crew_legacy.database.database_mongo import operational_collection
+        rgh_col = operational_collection("roster_group_history")
+        hist_groups = list(rgh_col.find({
+            "startDate": {"$lte": end_date},
+            "$or": [{"endDate": {"$gte": start_date}}, {"endDate": {"$in": [None, ""]}}],
+        }).sort([("startDate", 1), ("groupName", 1)]))
+        for group in hist_groups:
+            group_name = group.get("groupName")
+            if not group_name:
+                continue
+            people = [{**item, "IsSIC": False} for item in (group.get("members") or [])]
+            if employee_id(group.get("shiftInCharge")):
+                people.append({**group["shiftInCharge"], "IsSIC": True})
+            group_members = members_by_group.setdefault(group_name, {})
+            for person in people:
+                emp_id = employee_id(person)
+                if emp_id:
+                    roster_employee_ids.add(emp_id)
+                    group_members.setdefault(emp_id, person)
+        if not roster_employee_ids or len(members_by_group) < 4:
+            daily_fallback = list(employee_daily.find(
+                {"date": {"$gte": start_date, "$lte": end_date}, "groupName": {"$regex": r"^Group-", "$options": "i"}},
+                {"_id": 0, "employeeId": 1, "name": 1, "designation": 1, "groupName": 1},
+            ))
+            for rec in daily_fallback:
+                gname = rec.get("groupName")
+                emp_id = employee_id(rec)
+                if gname and emp_id:
+                    roster_employee_ids.add(emp_id)
+                    members_by_group.setdefault(gname, {}).setdefault(emp_id, {
+                        "employeeId": emp_id,
+                        "name": rec.get("name") or emp_id,
+                        "designation": rec.get("designation") or "Staff",
+                        "IsSIC": False,
+                    })
+    if not roster_employee_ids and not active_rosters:
+        return []
     if not roster_employee_ids:
         return [{"groupName": group_name, "employees": []} for group_name in sorted(members_by_group)]
 

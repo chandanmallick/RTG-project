@@ -2860,6 +2860,7 @@ def _perform_delete_daily_assignment(
     reason_override: Optional[str] = None,
     proof_meta: Optional[dict] = None,
     on_behalf_of_id: Optional[str] = None,
+    is_admin_routine_delete: bool = False,
 ):
     """
     Remove or revert a misfired, replacement, Acting SIC, or additional manpower duty assignment for an employee on a given date.
@@ -3148,7 +3149,7 @@ def _perform_delete_daily_assignment(
         "deniedByRole": "Reporting/HOD Officer" if ob_meta else actor_role,
         "actedByAdmin": actor if actor_role == "Administrator" else None,
         "onBehalfOf": ob_meta,
-        "isAdminRoutineDelete": bool(actor_role == "Administrator" and not ob_id),
+        "isAdminRoutineDelete": bool(is_admin_routine_delete or (actor_role == "Administrator" and not ob_id)),
         "createdAt": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
         "isInPeriod": True,
         "status": "Denied by Admin" if actor_role == "Administrator" else "Canceled / Excluded",
@@ -3237,6 +3238,7 @@ async def delete_daily_assignment_with_proof(
     shift: str = Form(""),
     reason: str = Form(""),
     onBehalfOfEmployeeId: str = Form(""),
+    isAdminRoutineDelete: str = Form(""),
     file: UploadFile = File(None),
     user=Depends(get_authenticated_user),
 ):
@@ -3273,6 +3275,7 @@ async def delete_daily_assignment_with_proof(
         reason_override=reason,
         proof_meta=proof_meta,
         on_behalf_of_id=str(onBehalfOfEmployeeId or "").strip() or None,
+        is_admin_routine_delete=(str(isAdminRoutineDelete or "").strip().lower() in {"true", "1", "yes"}),
     )
 
 

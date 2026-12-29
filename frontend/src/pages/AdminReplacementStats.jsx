@@ -20,21 +20,18 @@ import {
   TableHead,
   TableRow,
   TextField,
+  ToggleButton,
+  ToggleButtonGroup,
   Typography,
 } from "@mui/material";
-import { RefreshCw, ExternalLink, Award } from "lucide-react";
+import { RefreshCw, ExternalLink, Award, Download, Trophy } from "lucide-react";
 import {
-  Bar,
-  BarChart,
-  CartesianGrid,
   Cell,
   Legend,
   Pie,
   PieChart,
   ResponsiveContainer,
   Tooltip,
-  XAxis,
-  YAxis,
 } from "recharts";
 import api from "../crewLegacy/api";
 
@@ -49,6 +46,29 @@ const daysAgoStr = (days) => {
 
 const SOURCE_COLORS = ["#0F766E", "#D97706", "#94A3B8"];
 const SHIFT_COLORS = ["#0284C7", "#F59E0B", "#6D28D9", "#64748B"];
+const DEPT_COLORS = ["#0F766E", "#0284C7", "#7C3AED", "#D97706", "#059669", "#DB2777", "#6366F1", "#64748B"];
+const REJ_COLORS = ["#E11D48", "#F97316", "#D97706", "#9333EA", "#475569", "#0EA5E9"];
+
+const downloadDepartmentExcel = (departmentSupport = [], startDate = "", endDate = "") => {
+  const esc = (v) => String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const header = ["Department", "Leave Support", "Training Support", "Total Support", "General Staff", "Norm. Factor (Duties/Emp.)", "Unique Members", "Share (%)"];
+  const rowsHtml = departmentSupport.map((d) =>
+    `<tr><td>${esc(d.department)}</td><td>${esc(d.leaveCount)}</td><td>${esc(d.trainingCount)}</td><td>${esc(d.supportCount)}</td><td>${esc(d.totalGeneralStaff ?? 0)}</td><td>${esc(d.normalizedFactor ?? 0)}</td><td>${esc(d.uniqueMembers)}</td><td>${esc(d.sharePct)}%</td></tr>`
+  ).join("");
+  const html = `<html><head><meta charset="utf-8" /></head><body>` +
+    `<h3>Department-Wise Replacement Support (${esc(startDate)} to ${esc(endDate)})</h3>` +
+    `<table border="1" cellspacing="0" cellpadding="4"><thead><tr>${header.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rowsHtml}</tbody></table>` +
+    `</body></html>`;
+  const blob = new Blob([html], { type: "application/vnd.ms-excel;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `department_wise_support_${startDate || "start"}_to_${endDate || "end"}.xls`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+};
 
 export default function AdminReplacementStats({ embedded = false, refreshTrigger = 0 }) {
   const [startDate, setStartDate] = useState(yearStartStr());
@@ -63,8 +83,16 @@ export default function AdminReplacementStats({ embedded = false, refreshTrigger
     reportingOfficerRejections: [],
     generalShiftReplacements: [],
     departmentSupport: [],
+    reportingOfficerSupport: [],
     departmentRejections: [],
+    shiftWiseLeave: [],
+    shiftWiseTraining: [],
+    topReplacementLeaderboard: [],
+    changedDutyLeaderboard: [],
   });
+  const [leaderboardView, setLeaderboardView] = useState("general");
+  const [supportView, setSupportView] = useState("department");
+  const [rejectionView, setRejectionView] = useState("department");
   const [detailModal, setDetailModal] = useState({ open: false, title: "", kind: "", items: [] });
   const [officerOptions, setOfficerOptions] = useState([]);
   const [reassignSavingId, setReassignSavingId] = useState("");
@@ -179,7 +207,7 @@ export default function AdminReplacementStats({ embedded = false, refreshTrigger
     {
       label: "Total Duty Rejections",
       value: s.totalRejections ?? 0,
-      sub: `${(data.departmentRejections || []).length} Departments`,
+      sub: s.routineAdminDeletes > 0 ? `${(data.departmentRejections || []).length} Depts · ${s.routineAdminDeletes} routine excl.` : `${(data.departmentRejections || []).length} Departments`,
       color: "#BE123C",
       bg: "#FFE4E6",
     },
@@ -191,29 +219,25 @@ export default function AdminReplacementStats({ embedded = false, refreshTrigger
     { name: "Without Replacement", value: s.withoutReplacementShift || 0 },
   ].filter((x) => x.value > 0);
 
-  const otherShiftPieData = (data.otherShiftByShift || [])
+  const deptSupportPieData = (data.departmentSupport || [])
+    .filter((x) => x.supportCount > 0)
+    .map((x) => ({ name: x.department, value: x.supportCount }));
+
+  const deptRejPieData = (data.departmentRejections || [])
     .filter((x) => x.totalCount > 0)
-    .map((x) => ({ name: x.shift, value: x.totalCount }));
+    .map((x) => ({ name: x.department, value: x.totalCount }));
 
-  const deptCombinedChartData = (() => {
-    const map = new Map();
-    (data.departmentSupport || []).forEach((d) => {
-      map.set(d.department, { department: d.department, support: d.supportCount, rejections: 0 });
-    });
-    (data.departmentRejections || []).forEach((d) => {
-      const cur = map.get(d.department) || { department: d.department, support: 0, rejections: 0 };
-      cur.rejections = d.totalCount;
-      map.set(d.department, cur);
-    });
-    return Array.from(map.values()).sort((a, b) => (b.support + b.rejections) - (a.support + a.rejections));
-  })();
+  const shiftLeavePieData = (data.shiftWiseLeave || [])
+    .filter((x) => x.count > 0)
+    .map((x) => ({ name: x.shift, value: x.count }));
 
-  const roChartData = (data.reportingOfficerRejections || []).slice(0, 12).map((r) => ({
-    name: r.name.length > 16 ? `${r.name.slice(0, 15)}…` : r.name,
-    fullName: r.name,
-    rejections: r.totalRejections,
-    disciplineScore: r.disciplineScore,
-  }));
+  const shiftTrainingPieData = (data.shiftWiseTraining || [])
+    .filter((x) => x.count > 0)
+    .map((x) => ({ name: x.shift, value: x.count }));
+
+  const leaderboardRows = leaderboardView === "changed"
+    ? (data.changedDutyLeaderboard || [])
+    : (data.topReplacementLeaderboard || []);
 
   return (
     <Box sx={{ p: embedded ? 0 : 2 }}>
@@ -323,204 +347,503 @@ export default function AdminReplacementStats({ embedded = false, refreshTrigger
             ))}
           </Grid>
 
-          {/* Crew Manager Scorecard */}
-          <Paper elevation={0} sx={{ p: 2, borderRadius: 3, border: "1px solid #BFDBFE", bgcolor: "#F8FAFC" }}>
-            <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 1.5 }}>
-              <Award size={18} color="#1D4ED8" />
-              <Typography variant="subtitle1" sx={{ fontWeight: 900, color: "#1E3A8A" }}>
-                Crew Manager Performance Scorecard
+          {/* Visual Pie Charts — Single Row (5 Pies) */}
+          <Box
+            sx={{
+              display: "grid",
+              gridTemplateColumns: { xs: "1fr", sm: "repeat(2, 1fr)", md: "repeat(3, 1fr)", lg: "repeat(5, 1fr)" },
+              gap: 1.5,
+            }}
+          >
+            <Paper elevation={0} sx={{ p: 1.75, borderRadius: 3, border: "1px solid #E2E8F0", height: 365, minWidth: 0, display: "flex", flexDirection: "column" }}>
+              <Typography variant="caption" sx={{ fontWeight: 900, color: "#0F172A", display: "block", mb: 0.5, fontSize: 13.5, lineHeight: 1.25 }}>
+                Absence Coverage &amp; Source Mix
               </Typography>
-            </Stack>
-            <Grid container spacing={2}>
-              <Grid item xs={12} md={4}>
-                <Paper elevation={0} sx={{ p: 1.75, borderRadius: 2.5, border: "1px solid #DBEAFE", bgcolor: "#EFF6FF" }}>
-                  <Typography variant="caption" sx={{ fontWeight: 800, color: "#1D4ED8" }}>
-                    Overall Crew Manager Score (0–100)
-                  </Typography>
-                  <Typography variant="h4" sx={{ fontWeight: 900, color: "#1E3A8A", my: 0.5 }}>
-                    {mgr.overallScore ?? 0} <Typography component="span" variant="body2" color="text.secondary">/ 100</Typography>
-                  </Typography>
-                  <LinearProgress variant="determinate" value={Math.min(100, mgr.overallScore || 0)} sx={{ height: 8, borderRadius: 4, mb: 0.75 }} />
-                  <Typography variant="caption" color="text.secondary">
-                    60% Less Deployment Score + 40% Other-Dept Deployment Score
-                  </Typography>
-                </Paper>
-              </Grid>
-              <Grid item xs={12} md={4}>
-                <Paper elevation={0} sx={{ p: 1.75, borderRadius: 2.5, border: "1px solid #A7F3D0", bgcolor: "#ECFDF5" }}>
-                  <Typography variant="caption" sx={{ fontWeight: 800, color: "#047857" }}>
-                    Less Deployment Against Leaves Score
-                  </Typography>
-                  <Typography variant="h4" sx={{ fontWeight: 900, color: "#065F46", my: 0.5 }}>
-                    {mgr.lessDeploymentScore ?? 0} <Typography component="span" variant="body2" color="text.secondary">/ 100</Typography>
-                  </Typography>
-                  <LinearProgress color="success" variant="determinate" value={Math.min(100, mgr.lessDeploymentScore || 0)} sx={{ height: 8, borderRadius: 4, mb: 0.75 }} />
-                  <Typography variant="caption" color="text.secondary">
-                    {mgr.replacementGivenTotal ?? 0} deployed across {mgr.totalShiftAbsences ?? 0} shift absences ({mgr.deploymentRatioPct ?? 0}% ratio)
-                  </Typography>
-                </Paper>
-              </Grid>
-              <Grid item xs={12} md={4}>
-                <Paper elevation={0} sx={{ p: 1.75, borderRadius: 2.5, border: "1px solid #FDE68A", bgcolor: "#FFFBEB" }}>
-                  <Typography variant="caption" sx={{ fontWeight: 800, color: "#B45309" }}>
-                    Other-Department Deployment Score
-                  </Typography>
-                  <Typography variant="h4" sx={{ fontWeight: 900, color: "#92400E", my: 0.5 }}>
-                    {mgr.otherDeptScore ?? 0} <Typography component="span" variant="body2" color="text.secondary">/ 100</Typography>
-                  </Typography>
-                  <LinearProgress color="warning" variant="determinate" value={Math.min(100, mgr.otherDeptScore || 0)} sx={{ height: 8, borderRadius: 4, mb: 0.75 }} />
-                  <Typography variant="caption" color="text.secondary">
-                    Other Depts: {mgr.otherDeptDeployments ?? 0} ({mgr.otherDeptSharePct ?? 0}%) · SO General: {mgr.soGeneralDeployments ?? 0}
-                  </Typography>
-                </Paper>
-              </Grid>
-            </Grid>
-          </Paper>
+              {sourcePieData.length === 0 ? (
+                <Box sx={{ height: 290, display: "grid", placeItems: "center", color: "#64748B", fontSize: 13 }}>No data</Box>
+              ) : (
+                <ResponsiveContainer width="100%" height={305}>
+                  <PieChart>
+                    <Pie data={sourcePieData} dataKey="value" nameKey="name" cx="50%" cy="42%" innerRadius={36} outerRadius={66} paddingAngle={2} label={{ fontSize: 12, fontWeight: 700 }}>
+                      {sourcePieData.map((_, i) => (
+                        <Cell key={i} fill={SOURCE_COLORS[i % SOURCE_COLORS.length]} />
+                      ))}
+                    </Pie>
+                    <Tooltip />
+                    <Legend iconSize={11} wrapperStyle={{ fontSize: 12, fontWeight: 600, lineHeight: "18px", paddingTop: "8px" }} />
+                  </PieChart>
+                </ResponsiveContainer>
+              )}
+            </Paper>
 
-          {/* Visual Pie Charts & Plots */}
-          <Grid container spacing={2}>
-            <Grid item xs={12} md={4}>
-              <Paper elevation={0} sx={{ p: 2, borderRadius: 3, border: "1px solid #E2E8F0", height: 320 }}>
-                <Typography variant="subtitle2" sx={{ fontWeight: 900, color: "#0F172A", mb: 1 }}>
-                  Absence Coverage &amp; Source Mix
+            <Paper elevation={0} sx={{ p: 1.75, borderRadius: 3, border: "1px solid #E2E8F0", height: 365, minWidth: 0, display: "flex", flexDirection: "column" }}>
+              <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 0.5 }} spacing={0.5}>
+                <Typography variant="caption" sx={{ fontWeight: 900, color: "#0F172A", fontSize: 13.5, lineHeight: 1.25, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                  Dept-Wise Support
                 </Typography>
-                {sourcePieData.length === 0 ? (
-                  <Box sx={{ height: 250, display: "grid", placeItems: "center", color: "#64748B" }}>No data</Box>
-                ) : (
-                  <ResponsiveContainer width="100%" height={260}>
-                    <PieChart>
-                      <Pie data={sourcePieData} dataKey="value" nameKey="name" cx="50%" cy="50%" innerRadius={48} outerRadius={82} paddingAngle={3} label>
-                        {sourcePieData.map((_, i) => (
-                          <Cell key={i} fill={SOURCE_COLORS[i % SOURCE_COLORS.length]} />
-                        ))}
-                      </Pie>
-                      <Tooltip />
-                      <Legend wrapperStyle={{ fontSize: 12 }} />
-                    </PieChart>
-                  </ResponsiveContainer>
-                )}
-              </Paper>
-            </Grid>
+                <Button
+                  size="small"
+                  variant="outlined"
+                  startIcon={<Download size={11} />}
+                  sx={{ py: 0.1, px: 0.75, minWidth: "auto", fontSize: 11, fontWeight: 700, textTransform: "none" }}
+                  disabled={!(data.departmentSupport || []).length}
+                  onClick={() => downloadDepartmentExcel(data.departmentSupport || [], startDate, endDate)}
+                >
+                  Excel
+                </Button>
+              </Stack>
+              {deptSupportPieData.length === 0 ? (
+                <Box sx={{ height: 290, display: "grid", placeItems: "center", color: "#64748B", fontSize: 13 }}>No data</Box>
+              ) : (
+                <ResponsiveContainer width="100%" height={305}>
+                  <PieChart>
+                    <Pie data={deptSupportPieData} dataKey="value" nameKey="name" cx="50%" cy="42%" innerRadius={36} outerRadius={66} paddingAngle={2} label={{ fontSize: 12, fontWeight: 700 }}>
+                      {deptSupportPieData.map((_, i) => (
+                        <Cell key={i} fill={DEPT_COLORS[i % DEPT_COLORS.length]} />
+                      ))}
+                    </Pie>
+                    <Tooltip />
+                    <Legend iconSize={11} wrapperStyle={{ fontSize: 12, fontWeight: 600, lineHeight: "18px", paddingTop: "8px" }} />
+                  </PieChart>
+                </ResponsiveContainer>
+              )}
+            </Paper>
 
-            <Grid item xs={12} md={4}>
-              <Paper elevation={0} sx={{ p: 2, borderRadius: 3, border: "1px solid #E2E8F0", height: 320 }}>
-                <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 1 }}>
-                  <Typography variant="subtitle2" sx={{ fontWeight: 900, color: "#0F172A" }}>
-                    Other Shift Members: Shift-Wise Breakup
-                  </Typography>
-                  <Stack direction="row" spacing={0.5}>
-                    {(data.otherShiftByGroup || []).map((g) => (
-                      <Chip key={g.groupName} size="small" label={`${g.groupName}: ${g.totalCount}`} sx={{ height: 20, fontSize: 10, fontWeight: 700 }} />
-                    ))}
+            <Paper elevation={0} sx={{ p: 1.75, borderRadius: 3, border: "1px solid #E2E8F0", height: 365, minWidth: 0, display: "flex", flexDirection: "column" }}>
+              <Typography variant="caption" sx={{ fontWeight: 900, color: "#9F1239", display: "block", mb: 0.5, fontSize: 13.5, lineHeight: 1.25 }}>
+                Department-Wise Rejections
+              </Typography>
+              {deptRejPieData.length === 0 ? (
+                <Box sx={{ height: 290, display: "grid", placeItems: "center", color: "#64748B", fontSize: 13 }}>No data</Box>
+              ) : (
+                <ResponsiveContainer width="100%" height={305}>
+                  <PieChart>
+                    <Pie data={deptRejPieData} dataKey="value" nameKey="name" cx="50%" cy="42%" innerRadius={36} outerRadius={66} paddingAngle={2} label={{ fontSize: 12, fontWeight: 700 }}>
+                      {deptRejPieData.map((_, i) => (
+                        <Cell key={i} fill={REJ_COLORS[i % REJ_COLORS.length]} />
+                      ))}
+                    </Pie>
+                    <Tooltip />
+                    <Legend iconSize={11} wrapperStyle={{ fontSize: 12, fontWeight: 600, lineHeight: "18px", paddingTop: "8px" }} />
+                  </PieChart>
+                </ResponsiveContainer>
+              )}
+            </Paper>
+
+            <Paper elevation={0} sx={{ p: 1.75, borderRadius: 3, border: "1px solid #E2E8F0", height: 365, minWidth: 0, display: "flex", flexDirection: "column" }}>
+              <Typography variant="caption" sx={{ fontWeight: 900, color: "#0369A1", display: "block", mb: 0.5, fontSize: 13.5, lineHeight: 1.25 }}>
+                Shift-Wise Leave Distribution
+              </Typography>
+              {shiftLeavePieData.length === 0 ? (
+                <Box sx={{ height: 290, display: "grid", placeItems: "center", color: "#64748B", fontSize: 13 }}>No data</Box>
+              ) : (
+                <ResponsiveContainer width="100%" height={305}>
+                  <PieChart>
+                    <Pie data={shiftLeavePieData} dataKey="value" nameKey="name" cx="50%" cy="42%" innerRadius={36} outerRadius={66} paddingAngle={2} label={{ fontSize: 12, fontWeight: 700 }}>
+                      {shiftLeavePieData.map((_, i) => (
+                        <Cell key={i} fill={SHIFT_COLORS[i % SHIFT_COLORS.length]} />
+                      ))}
+                    </Pie>
+                    <Tooltip />
+                    <Legend iconSize={11} wrapperStyle={{ fontSize: 12, fontWeight: 600, lineHeight: "18px", paddingTop: "8px" }} />
+                  </PieChart>
+                </ResponsiveContainer>
+              )}
+            </Paper>
+
+            <Paper elevation={0} sx={{ p: 1.75, borderRadius: 3, border: "1px solid #E2E8F0", height: 365, minWidth: 0, display: "flex", flexDirection: "column" }}>
+              <Typography variant="caption" sx={{ fontWeight: 900, color: "#6D28D9", display: "block", mb: 0.5, fontSize: 13.5, lineHeight: 1.25 }}>
+                Group-Wise Training Distribution
+              </Typography>
+              {shiftTrainingPieData.length === 0 ? (
+                <Box sx={{ height: 290, display: "grid", placeItems: "center", color: "#64748B", fontSize: 13 }}>No data</Box>
+              ) : (
+                <ResponsiveContainer width="100%" height={305}>
+                  <PieChart>
+                    <Pie data={shiftTrainingPieData} dataKey="value" nameKey="name" cx="50%" cy="42%" innerRadius={36} outerRadius={66} paddingAngle={2} label={{ fontSize: 12, fontWeight: 700 }}>
+                      {shiftTrainingPieData.map((_, i) => (
+                        <Cell key={i} fill={SHIFT_COLORS[i % SHIFT_COLORS.length]} />
+                      ))}
+                    </Pie>
+                    <Tooltip />
+                    <Legend iconSize={11} wrapperStyle={{ fontSize: 12, fontWeight: 600, lineHeight: "18px", paddingTop: "8px" }} />
+                  </PieChart>
+                </ResponsiveContainer>
+              )}
+            </Paper>
+          </Box>
+
+          {/* 3 Tables in Same Row: Leaderboard | Support | Rejections */}
+          <Box
+            sx={{
+              display: "grid",
+              gridTemplateColumns: { xs: "1fr", lg: "repeat(3, 1fr)" },
+              gap: 1.5,
+              alignItems: "stretch",
+            }}
+          >
+            <Paper elevation={0} sx={{ borderRadius: 3, border: "1px solid #FDE68A", overflow: "hidden", height: 440, display: "flex", flexDirection: "column", minWidth: 0 }}>
+                <Box sx={{ px: 2, py: 1.25, bgcolor: "#FFFBEB", borderBottom: "1px solid #FDE68A" }}>
+                  <Stack direction={{ xs: "column", sm: "row" }} justifyContent="space-between" alignItems={{ sm: "center" }} spacing={1}>
+                    <Stack direction="row" spacing={1} alignItems="center">
+                      <Trophy size={16} color="#B45309" />
+                      <Typography variant="subtitle2" sx={{ fontWeight: 900, color: "#92400E" }}>
+                        {leaderboardView === "changed"
+                          ? "Changed Duty Leaderboard (Shift Group)"
+                          : "Top Replacement Duty Leaderboard (General Shift)"}
+                      </Typography>
+                    </Stack>
+                    <ToggleButtonGroup
+                      size="small"
+                      exclusive
+                      value={leaderboardView}
+                      onChange={(_, val) => val && setLeaderboardView(val)}
+                      sx={{ "& .MuiToggleButton-root": { py: 0.2, px: 1, fontSize: 11, fontWeight: 700, textTransform: "none" } }}
+                    >
+                      <ToggleButton value="general">General Shift</ToggleButton>
+                      <ToggleButton value="changed">Changed Duty</ToggleButton>
+                    </ToggleButtonGroup>
                   </Stack>
-                </Stack>
-                {otherShiftPieData.length === 0 ? (
-                  <Box sx={{ height: 250, display: "grid", placeItems: "center", color: "#64748B" }}>No other-shift replacements</Box>
-                ) : (
-                  <ResponsiveContainer width="100%" height={260}>
-                    <PieChart>
-                      <Pie data={otherShiftPieData} dataKey="value" nameKey="name" cx="50%" cy="50%" outerRadius={84} paddingAngle={3} label>
-                        {otherShiftPieData.map((_, i) => (
-                          <Cell key={i} fill={SHIFT_COLORS[i % SHIFT_COLORS.length]} />
-                        ))}
-                      </Pie>
-                      <Tooltip />
-                      <Legend wrapperStyle={{ fontSize: 12 }} />
-                    </PieChart>
-                  </ResponsiveContainer>
-                )}
-              </Paper>
-            </Grid>
-
-            <Grid item xs={12} md={4}>
-              <Paper elevation={0} sx={{ p: 2, borderRadius: 3, border: "1px solid #E2E8F0", height: 320 }}>
-                <Typography variant="subtitle2" sx={{ fontWeight: 900, color: "#0F172A", mb: 1 }}>
-                  Department Support vs Rejections
-                </Typography>
-                {deptCombinedChartData.length === 0 ? (
-                  <Box sx={{ height: 250, display: "grid", placeItems: "center", color: "#64748B" }}>No department data</Box>
-                ) : (
-                  <ResponsiveContainer width="100%" height={260}>
-                    <BarChart data={deptCombinedChartData} margin={{ top: 8, right: 12, left: -12, bottom: 20 }}>
-                      <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
-                      <XAxis dataKey="department" tick={{ fontSize: 10 }} interval={0} angle={-15} textAnchor="end" height={45} />
-                      <YAxis tick={{ fontSize: 11 }} />
-                      <Tooltip />
-                      <Legend wrapperStyle={{ fontSize: 12 }} />
-                      <Bar dataKey="support" name="Support" fill="#059669" radius={[4, 4, 0, 0]} />
-                      <Bar dataKey="rejections" name="Rejections" fill="#E11D48" radius={[4, 4, 0, 0]} />
-                    </BarChart>
-                  </ResponsiveContainer>
-                )}
-              </Paper>
-            </Grid>
-          </Grid>
-
-          {/* Reporting Officer Rejection-Wise Score (Plot + Table) */}
-          <Paper elevation={0} sx={{ borderRadius: 3, border: "1px solid #E2E8F0", overflow: "hidden" }}>
-            <Box sx={{ px: 2, py: 1.25, bgcolor: "#FFF1F2", borderBottom: "1px solid #FECDD3" }}>
-              <Typography variant="subtitle1" sx={{ fontWeight: 900, color: "#9F1239" }}>
-                Reporting Officer Maximum Rejection-Wise Score (All Reporting Officers)
-              </Typography>
-            </Box>
-            <Grid container>
-              <Grid item xs={12} lg={5} sx={{ p: 2, borderRight: { lg: "1px solid #E2E8F0" } }}>
-                {roChartData.length === 0 ? (
-                  <Box sx={{ height: 260, display: "grid", placeItems: "center", color: "#64748B" }}>No reporting officer data</Box>
-                ) : (
-                  <ResponsiveContainer width="100%" height={280}>
-                    <BarChart data={roChartData} layout="vertical" margin={{ top: 5, right: 20, left: 20, bottom: 5 }}>
-                      <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
-                      <XAxis type="number" tick={{ fontSize: 11 }} />
-                      <YAxis type="category" dataKey="name" width={115} tick={{ fontSize: 11 }} />
-                      <Tooltip formatter={(val, nm) => [val, nm]} labelFormatter={(_, p) => p?.[0]?.payload?.fullName || ""} />
-                      <Legend wrapperStyle={{ fontSize: 12 }} />
-                      <Bar dataKey="rejections" name="Total Rejections" fill="#BE123C" radius={[0, 4, 4, 0]} />
-                    </BarChart>
-                  </ResponsiveContainer>
-                )}
-              </Grid>
-              <Grid item xs={12} lg={7}>
-                <TableContainer sx={{ maxHeight: 320 }}>
+                </Box>
+                <TableContainer sx={{ flex: 1 }}>
                   <Table size="small" stickyHeader>
                     <TableHead>
                       <TableRow>
-                        <TableCell sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Reporting Officer</TableCell>
+                        <TableCell sx={{ fontWeight: 800, bgcolor: "#F8FAFC", width: 52 }}>Rank</TableCell>
+                        <TableCell sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Employee</TableCell>
                         <TableCell sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Department</TableCell>
-                        <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Duty Denials</TableCell>
-                        <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Total Rej.</TableCell>
-                        <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Max Rej. Index %</TableCell>
-                        <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Discipline Score</TableCell>
+                        <TableCell sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Source</TableCell>
+                        <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Leave</TableCell>
+                        <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Training</TableCell>
+                        <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Total</TableCell>
                       </TableRow>
                     </TableHead>
                     <TableBody>
-                      {(data.reportingOfficerRejections || []).map((r) => (
-                        <TableRow key={r.officerId} hover>
-                          <TableCell sx={{ fontWeight: 700 }}>
-                            {r.name} <Typography component="span" variant="caption" color="text.secondary">({r.officerId})</Typography>
+                      {leaderboardRows.length === 0 ? (
+                        <TableRow>
+                          <TableCell colSpan={7} align="center" sx={{ py: 4, color: "#64748B" }}>
+                            No replacement duties recorded in this period.
                           </TableCell>
-                          <TableCell>{r.department}</TableCell>
-                          <TableCell align="right">{r.dutyDenials}</TableCell>
-                          <TableCell align="right" sx={{ fontWeight: 900, color: r.totalRejections > 0 ? "#BE123C" : "#047857" }}>
-                            {r.totalRejections}
-                          </TableCell>
-                          <TableCell align="right">
-                            <Chip
-                              size="small"
-                              label={`${r.rejectionIntensityPct}%`}
-                              color={r.rejectionIntensityPct >= 50 ? "error" : r.rejectionIntensityPct > 0 ? "warning" : "default"}
-                              variant="outlined"
-                            />
-                          </TableCell>
-                          <TableCell align="right" sx={{ fontWeight: 800 }}>{r.disciplineScore}</TableCell>
                         </TableRow>
-                      ))}
+                      ) : (
+                        leaderboardRows.map((row, idx) => (
+                          <TableRow key={row.employeeId} hover>
+                            <TableCell sx={{ fontWeight: 900, color: idx === 0 ? "#B45309" : idx === 1 ? "#475569" : idx === 2 ? "#92400E" : "#64748B" }}>
+                              {idx === 0 ? "🥇 1" : idx === 1 ? "🥈 2" : idx === 2 ? "🥉 3" : idx + 1}
+                            </TableCell>
+                            <TableCell sx={{ fontWeight: 700 }}>
+                              {row.name} <Typography component="span" variant="caption" color="text.secondary">({row.employeeId})</Typography>
+                            </TableCell>
+                            <TableCell>{row.department}</TableCell>
+                            <TableCell>
+                              <Chip
+                                size="small"
+                                label={row.source}
+                                color={row.source === "Shift" ? "info" : "success"}
+                                variant="outlined"
+                                sx={{ height: 20, fontSize: 10, fontWeight: 700 }}
+                              />
+                            </TableCell>
+                            <TableCell align="right">{row.leaveCount}</TableCell>
+                            <TableCell align="right">{row.trainingCount}</TableCell>
+                            <TableCell align="right" sx={{ fontWeight: 900, color: "#047857" }}>{row.totalCount}</TableCell>
+                          </TableRow>
+                        ))
+                      )}
                     </TableBody>
                   </Table>
                 </TableContainer>
-              </Grid>
-            </Grid>
-          </Paper>
+              </Paper>
+            <Paper elevation={0} sx={{ borderRadius: 3, border: "1px solid #E2E8F0", overflow: "hidden", height: 440, display: "flex", flexDirection: "column", minWidth: 0 }}>
+                <Box sx={{ px: 2, py: 1.25, bgcolor: "#ECFDF5", borderBottom: "1px solid #A7F3D0" }}>
+                  <Stack direction={{ xs: "column", sm: "row" }} justifyContent="space-between" alignItems={{ sm: "center" }} spacing={1}>
+                    <Typography variant="subtitle2" sx={{ fontWeight: 900, color: "#065F46" }}>
+                      {supportView === "department"
+                        ? "Department-Wise Support (General Shift)"
+                        : supportView === "ro"
+                        ? "Reporting Officer-Wise Support (Click row)"
+                        : "Person-Wise Support (Click row for dates)"}
+                    </Typography>
+                    <ToggleButtonGroup
+                      size="small"
+                      exclusive
+                      value={supportView}
+                      onChange={(_, val) => val && setSupportView(val)}
+                      sx={{ "& .MuiToggleButton-root": { py: 0.25, px: 1, fontSize: 11, fontWeight: 700, textTransform: "none" } }}
+                    >
+                      <ToggleButton value="department">Department</ToggleButton>
+                      <ToggleButton value="ro">Reporting Officer</ToggleButton>
+                      <ToggleButton value="person">Person</ToggleButton>
+                    </ToggleButtonGroup>
+                  </Stack>
+                </Box>
+                <TableContainer sx={{ maxHeight: 420, flex: 1 }}>
+                  {supportView === "department" && (
+                    <Table size="small" stickyHeader>
+                      <TableHead>
+                        <TableRow>
+                          <TableCell sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Department</TableCell>
+                          <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Leave</TableCell>
+                          <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Training</TableCell>
+                          <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Total</TableCell>
+                          <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Gen. Staff</TableCell>
+                          <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Norm. (Duty/Emp)</TableCell>
+                          <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Share %</TableCell>
+                        </TableRow>
+                      </TableHead>
+                      <TableBody>
+                        {(data.departmentSupport || []).length === 0 ? (
+                          <TableRow>
+                            <TableCell colSpan={7} align="center" sx={{ py: 3, color: "#64748B" }}>
+                              No general shift support recorded in this period.
+                            </TableCell>
+                          </TableRow>
+                        ) : (
+                          (data.departmentSupport || []).map((row) => (
+                            <TableRow key={row.department} hover>
+                              <TableCell sx={{ fontWeight: 700 }}>{row.department}</TableCell>
+                              <TableCell align="right">{row.leaveCount}</TableCell>
+                              <TableCell align="right">{row.trainingCount}</TableCell>
+                              <TableCell align="right" sx={{ fontWeight: 900, color: "#047857" }}>{row.supportCount}</TableCell>
+                              <TableCell align="right">{row.totalGeneralStaff ?? 0}</TableCell>
+                              <TableCell align="right">
+                                <Chip
+                                  size="small"
+                                  label={`${row.normalizedFactor ?? 0}x`}
+                                  color="success"
+                                  variant="outlined"
+                                  sx={{ height: 20, fontSize: 10, fontWeight: 800 }}
+                                />
+                              </TableCell>
+                              <TableCell align="right">{row.sharePct}%</TableCell>
+                            </TableRow>
+                          ))
+                        )}
+                      </TableBody>
+                    </Table>
+                  )}
+
+                  {supportView === "ro" && (
+                    <Table size="small" stickyHeader>
+                      <TableHead>
+                        <TableRow>
+                          <TableCell sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Reporting Officer</TableCell>
+                          <TableCell sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Department</TableCell>
+                          <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Leave</TableCell>
+                          <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Training</TableCell>
+                          <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Total</TableCell>
+                          <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Members</TableCell>
+                          <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Share %</TableCell>
+                        </TableRow>
+                      </TableHead>
+                      <TableBody>
+                        {(data.reportingOfficerSupport || []).length === 0 ? (
+                          <TableRow>
+                            <TableCell colSpan={7} align="center" sx={{ py: 3, color: "#64748B" }}>
+                              No reporting officer support recorded in this period.
+                            </TableCell>
+                          </TableRow>
+                        ) : (
+                          (data.reportingOfficerSupport || []).map((row) => (
+                            <TableRow
+                              key={`${row.officerId}-${row.name}`}
+                              hover
+                              sx={{ cursor: "pointer" }}
+                              onClick={() => setDetailModal({
+                                open: true,
+                                title: `${row.name} (${row.officerId}) — Team General Shift Support (${row.supportCount})`,
+                                kind: "support",
+                                items: row.items || [],
+                              })}
+                            >
+                              <TableCell sx={{ fontWeight: 700, color: "#065F46" }}>
+                                {row.name} <Typography component="span" variant="caption" color="text.secondary">({row.officerId})</Typography>
+                              </TableCell>
+                              <TableCell>{row.department}</TableCell>
+                              <TableCell align="right">{row.leaveCount}</TableCell>
+                              <TableCell align="right">{row.trainingCount}</TableCell>
+                              <TableCell align="right" sx={{ fontWeight: 900, color: "#047857" }}>{row.supportCount}</TableCell>
+                              <TableCell align="right">{row.uniqueMembers}</TableCell>
+                              <TableCell align="right">{row.sharePct}%</TableCell>
+                            </TableRow>
+                          ))
+                        )}
+                      </TableBody>
+                    </Table>
+                  )}
+
+                  {supportView === "person" && (
+                    <Table size="small" stickyHeader>
+                      <TableHead>
+                        <TableRow>
+                          <TableCell sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>#</TableCell>
+                          <TableCell sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Employee</TableCell>
+                          <TableCell sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Department</TableCell>
+                          <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Leave</TableCell>
+                          <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Training</TableCell>
+                          <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Total</TableCell>
+                        </TableRow>
+                      </TableHead>
+                      <TableBody>
+                        {(data.generalShiftReplacements || []).length === 0 ? (
+                          <TableRow>
+                            <TableCell colSpan={6} align="center" sx={{ py: 3, color: "#64748B" }}>
+                              No general shift replacements in this period.
+                            </TableCell>
+                          </TableRow>
+                        ) : (
+                          (data.generalShiftReplacements || []).map((row, idx) => (
+                            <TableRow
+                              key={row.employeeId}
+                              hover
+                              sx={{ cursor: "pointer" }}
+                              onClick={() => setDetailModal({
+                                open: true,
+                                title: `${row.name} (${row.employeeId}) — General Shift Replacements (${row.totalCount})`,
+                                kind: "support",
+                                items: row.items || [],
+                              })}
+                            >
+                              <TableCell>{idx + 1}</TableCell>
+                              <TableCell sx={{ fontWeight: 700, color: "#065F46" }}>
+                                {row.name} <Typography component="span" variant="caption" color="text.secondary">({row.employeeId})</Typography>
+                              </TableCell>
+                              <TableCell>{row.department}</TableCell>
+                              <TableCell align="right">{row.leaveCount}</TableCell>
+                              <TableCell align="right">{row.trainingCount}</TableCell>
+                              <TableCell align="right" sx={{ fontWeight: 900, color: "#B45309" }}>{row.totalCount}</TableCell>
+                            </TableRow>
+                          ))
+                        )}
+                      </TableBody>
+                    </Table>
+                  )}
+                </TableContainer>
+              </Paper>
+            <Paper elevation={0} sx={{ borderRadius: 3, border: "1px solid #E2E8F0", overflow: "hidden", height: 440, display: "flex", flexDirection: "column", minWidth: 0 }}>
+                <Box sx={{ px: 2, py: 1.25, bgcolor: "#FFF1F2", borderBottom: "1px solid #FECDD3" }}>
+                  <Stack direction={{ xs: "column", sm: "row" }} justifyContent="space-between" alignItems={{ sm: "center" }} spacing={1}>
+                    <Typography variant="subtitle2" sx={{ fontWeight: 900, color: "#9F1239" }}>
+                      {rejectionView === "ro"
+                        ? "Reporting Officer Rejection-Wise Score (All ROs)"
+                        : "Department-Wise Rejection / Denial (Click row for details)"}
+                    </Typography>
+                    <ToggleButtonGroup
+                      size="small"
+                      exclusive
+                      value={rejectionView}
+                      onChange={(_, val) => val && setRejectionView(val)}
+                      sx={{ "& .MuiToggleButton-root": { py: 0.25, px: 1, fontSize: 11, fontWeight: 700, textTransform: "none" } }}
+                    >
+                      <ToggleButton value="ro">Reporting Officer</ToggleButton>
+                      <ToggleButton value="department">Department Wise</ToggleButton>
+                    </ToggleButtonGroup>
+                  </Stack>
+                </Box>
+                <TableContainer sx={{ maxHeight: 420, flex: 1 }}>
+                  {rejectionView === "ro" ? (
+                    <Table size="small" stickyHeader>
+                      <TableHead>
+                        <TableRow>
+                          <TableCell sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Reporting Officer</TableCell>
+                          <TableCell sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Department</TableCell>
+                          <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Duty Denials</TableCell>
+                          <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Total Rej.</TableCell>
+                          <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Max Rej. %</TableCell>
+                          <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Score</TableCell>
+                        </TableRow>
+                      </TableHead>
+                      <TableBody>
+                        {(data.reportingOfficerRejections || []).length === 0 ? (
+                          <TableRow>
+                            <TableCell colSpan={6} align="center" sx={{ py: 3, color: "#64748B" }}>
+                              No reporting officer rejection data in this period.
+                            </TableCell>
+                          </TableRow>
+                        ) : (
+                          (data.reportingOfficerRejections || []).map((r) => (
+                            <TableRow
+                              key={r.officerId}
+                              hover
+                              sx={{ cursor: (r.items || []).length > 0 ? "pointer" : "default" }}
+                              onClick={() => {
+                                if ((r.items || []).length > 0) {
+                                  setDetailModal({
+                                    open: true,
+                                    title: `${r.name} (${r.officerId}) — Duty Rejections / Denials (${r.totalRejections})`,
+                                    kind: "rejection",
+                                    items: r.items || [],
+                                  });
+                                }
+                              }}
+                            >
+                              <TableCell sx={{ fontWeight: 700, color: (r.items || []).length > 0 ? "#9F1239" : "inherit" }}>
+                                {r.name} <Typography component="span" variant="caption" color="text.secondary">({r.officerId})</Typography>
+                              </TableCell>
+                              <TableCell>{r.department}</TableCell>
+                              <TableCell align="right">{r.dutyDenials}</TableCell>
+                              <TableCell align="right" sx={{ fontWeight: 900, color: r.totalRejections > 0 ? "#BE123C" : "#047857" }}>
+                                {r.totalRejections}
+                              </TableCell>
+                              <TableCell align="right">
+                                <Chip
+                                  size="small"
+                                  label={`${r.rejectionIntensityPct}%`}
+                                  color={r.rejectionIntensityPct >= 50 ? "error" : r.rejectionIntensityPct > 0 ? "warning" : "default"}
+                                  variant="outlined"
+                                />
+                              </TableCell>
+                              <TableCell align="right" sx={{ fontWeight: 800 }}>{r.disciplineScore}</TableCell>
+                            </TableRow>
+                          ))
+                        )}
+                      </TableBody>
+                    </Table>
+                  ) : (
+                    <Table size="small" stickyHeader>
+                      <TableHead>
+                        <TableRow>
+                          <TableCell sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Department</TableCell>
+                          <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Admin</TableCell>
+                          <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Officer</TableCell>
+                          <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Employee</TableCell>
+                          <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Total Rejections</TableCell>
+                        </TableRow>
+                      </TableHead>
+                      <TableBody>
+                        {(data.departmentRejections || []).length === 0 ? (
+                          <TableRow>
+                            <TableCell colSpan={5} align="center" sx={{ py: 3, color: "#64748B" }}>
+                              No duty rejections/denials recorded in this period.
+                            </TableCell>
+                          </TableRow>
+                        ) : (
+                          (data.departmentRejections || []).map((row) => (
+                            <TableRow
+                              key={row.department}
+                              hover
+                              sx={{ cursor: "pointer" }}
+                              onClick={() => setDetailModal({
+                                open: true,
+                                title: `${row.department} — Duty Rejections / Denials (${row.totalCount})`,
+                                kind: "rejection",
+                                items: row.items || [],
+                              })}
+                            >
+                              <TableCell sx={{ fontWeight: 700, color: "#9F1239" }}>{row.department}</TableCell>
+                              <TableCell align="right">{row.adminDenials}</TableCell>
+                              <TableCell align="right">{row.officerDenials}</TableCell>
+                              <TableCell align="right">{row.employeeDenials}</TableCell>
+                              <TableCell align="right" sx={{ fontWeight: 900, color: "#BE123C" }}>{row.totalCount}</TableCell>
+                            </TableRow>
+                          ))
+                        )}
+                      </TableBody>
+                    </Table>
+                  )}
+                </TableContainer>
+              </Paper>
+          </Box>
 
           {/* Leave & Training vs Replacement Comparison */}
           <Paper elevation={0} sx={{ borderRadius: 3, border: "1px solid #E2E8F0", overflow: "hidden" }}>
@@ -575,161 +898,60 @@ export default function AdminReplacementStats({ embedded = false, refreshTrigger
             </TableContainer>
           </Paper>
 
-          {/* Department-Wise Support & Department-Wise Rejections */}
-          <Grid container spacing={2}>
-            <Grid item xs={12} md={6}>
-              <Paper elevation={0} sx={{ borderRadius: 3, border: "1px solid #E2E8F0", overflow: "hidden", height: "100%" }}>
-                <Box sx={{ px: 2, py: 1.25, bgcolor: "#ECFDF5", borderBottom: "1px solid #A7F3D0" }}>
-                  <Typography variant="subtitle1" sx={{ fontWeight: 900, color: "#065F46" }}>
-                    Department-Wise Support (General Shift Replacements)
-                  </Typography>
-                </Box>
-                <TableContainer>
-                  <Table size="small">
-                    <TableHead>
-                      <TableRow sx={{ bgcolor: "#F8FAFC" }}>
-                        <TableCell sx={{ fontWeight: 800 }}>Department</TableCell>
-                        <TableCell align="right" sx={{ fontWeight: 800 }}>Leave</TableCell>
-                        <TableCell align="right" sx={{ fontWeight: 800 }}>Training</TableCell>
-                        <TableCell align="right" sx={{ fontWeight: 800 }}>Total Support</TableCell>
-                        <TableCell align="right" sx={{ fontWeight: 800 }}>Members</TableCell>
-                        <TableCell align="right" sx={{ fontWeight: 800 }}>Share %</TableCell>
-                      </TableRow>
-                    </TableHead>
-                    <TableBody>
-                      {(data.departmentSupport || []).length === 0 ? (
-                        <TableRow>
-                          <TableCell colSpan={6} align="center" sx={{ py: 3, color: "#64748B" }}>
-                            No general shift support recorded in this period.
-                          </TableCell>
-                        </TableRow>
-                      ) : (
-                        (data.departmentSupport || []).map((row) => (
-                          <TableRow key={row.department} hover>
-                            <TableCell sx={{ fontWeight: 700 }}>{row.department}</TableCell>
-                            <TableCell align="right">{row.leaveCount}</TableCell>
-                            <TableCell align="right">{row.trainingCount}</TableCell>
-                            <TableCell align="right" sx={{ fontWeight: 900, color: "#047857" }}>{row.supportCount}</TableCell>
-                            <TableCell align="right">{row.uniqueMembers}</TableCell>
-                            <TableCell align="right">{row.sharePct}%</TableCell>
-                          </TableRow>
-                        ))
-                      )}
-                    </TableBody>
-                  </Table>
-                </TableContainer>
-              </Paper>
-            </Grid>
-
-            <Grid item xs={12} md={6}>
-              <Paper elevation={0} sx={{ borderRadius: 3, border: "1px solid #E2E8F0", overflow: "hidden", height: "100%" }}>
-                <Box sx={{ px: 2, py: 1.25, bgcolor: "#FFF1F2", borderBottom: "1px solid #FECDD3" }}>
-                  <Typography variant="subtitle1" sx={{ fontWeight: 900, color: "#9F1239" }}>
-                    Department-Wise Rejection / Denial (Click row for details)
-                  </Typography>
-                </Box>
-                <TableContainer>
-                  <Table size="small">
-                    <TableHead>
-                      <TableRow sx={{ bgcolor: "#F8FAFC" }}>
-                        <TableCell sx={{ fontWeight: 800 }}>Department</TableCell>
-                        <TableCell align="right" sx={{ fontWeight: 800 }}>Admin</TableCell>
-                        <TableCell align="right" sx={{ fontWeight: 800 }}>Officer</TableCell>
-                        <TableCell align="right" sx={{ fontWeight: 800 }}>Employee</TableCell>
-                        <TableCell align="right" sx={{ fontWeight: 800 }}>Total Rejections</TableCell>
-                      </TableRow>
-                    </TableHead>
-                    <TableBody>
-                      {(data.departmentRejections || []).length === 0 ? (
-                        <TableRow>
-                          <TableCell colSpan={5} align="center" sx={{ py: 3, color: "#64748B" }}>
-                            No duty rejections/denials recorded in this period.
-                          </TableCell>
-                        </TableRow>
-                      ) : (
-                        (data.departmentRejections || []).map((row) => (
-                          <TableRow
-                            key={row.department}
-                            hover
-                            sx={{ cursor: "pointer" }}
-                            onClick={() => setDetailModal({
-                              open: true,
-                              title: `${row.department} — Duty Rejections / Denials (${row.totalCount})`,
-                              kind: "rejection",
-                              items: row.items || [],
-                            })}
-                          >
-                            <TableCell sx={{ fontWeight: 700, color: "#9F1239" }}>{row.department}</TableCell>
-                            <TableCell align="right">{row.adminDenials}</TableCell>
-                            <TableCell align="right">{row.officerDenials}</TableCell>
-                            <TableCell align="right">{row.employeeDenials}</TableCell>
-                            <TableCell align="right" sx={{ fontWeight: 900, color: "#BE123C" }}>{row.totalCount}</TableCell>
-                          </TableRow>
-                        ))
-                      )}
-                    </TableBody>
-                  </Table>
-                </TableContainer>
-              </Paper>
-            </Grid>
-          </Grid>
-
-          {/* General Shift Replacement Employee Breakdown */}
-          <Paper elevation={0} sx={{ borderRadius: 3, border: "1px solid #E2E8F0", overflow: "hidden" }}>
-            <Box sx={{ px: 2, py: 1.25, bgcolor: "#FFFBEB", borderBottom: "1px solid #FDE68A" }}>
-              <Typography variant="subtitle1" sx={{ fontWeight: 900, color: "#92400E" }}>
-                General Shift Replacement Breakdown (Click employee for dates)
+          {/* Crew Manager Scorecard */}
+          <Paper elevation={0} sx={{ p: 2, borderRadius: 3, border: "1px solid #BFDBFE", bgcolor: "#F8FAFC" }}>
+            <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 1.5 }}>
+              <Award size={18} color="#1D4ED8" />
+              <Typography variant="subtitle1" sx={{ fontWeight: 900, color: "#1E3A8A" }}>
+                Crew Manager Performance Scorecard
               </Typography>
-            </Box>
-            <TableContainer sx={{ maxHeight: 420 }}>
-              <Table size="small" stickyHeader>
-                <TableHead>
-                  <TableRow>
-                    <TableCell sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>#</TableCell>
-                    <TableCell sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Employee</TableCell>
-                    <TableCell sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Department</TableCell>
-                    <TableCell sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Designation</TableCell>
-                    <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Leave</TableCell>
-                    <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Training</TableCell>
-                    <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Total Support</TableCell>
-                  </TableRow>
-                </TableHead>
-                <TableBody>
-                  {(data.generalShiftReplacements || []).length === 0 ? (
-                    <TableRow>
-                      <TableCell colSpan={7} align="center" sx={{ py: 3, color: "#64748B" }}>
-                        No general shift replacements in this period.
-                      </TableCell>
-                    </TableRow>
-                  ) : (
-                    (data.generalShiftReplacements || []).map((row, idx) => (
-                      <TableRow
-                        key={row.employeeId}
-                        hover
-                        sx={{ cursor: "pointer" }}
-                        onClick={() => setDetailModal({
-                          open: true,
-                          title: `${row.name} (${row.employeeId}) — General Shift Replacements (${row.totalCount})`,
-                          kind: "support",
-                          items: row.items || [],
-                        })}
-                      >
-                        <TableCell>{idx + 1}</TableCell>
-                        <TableCell sx={{ fontWeight: 700 }}>
-                          {row.name} <Typography component="span" variant="caption" color="text.secondary">({row.employeeId})</Typography>
-                        </TableCell>
-                        <TableCell>{row.department}</TableCell>
-                        <TableCell>{row.designation}</TableCell>
-                        <TableCell align="right">{row.leaveCount}</TableCell>
-                        <TableCell align="right">{row.trainingCount}</TableCell>
-                        <TableCell align="right" sx={{ fontWeight: 900, color: "#B45309" }}>{row.totalCount}</TableCell>
-                      </TableRow>
-                    ))
-                  )}
-                </TableBody>
-              </Table>
-            </TableContainer>
+            </Stack>
+            <Grid container spacing={2}>
+              <Grid item xs={12} md={4}>
+                <Paper elevation={0} sx={{ p: 1.75, borderRadius: 2.5, border: "1px solid #DBEAFE", bgcolor: "#EFF6FF" }}>
+                  <Typography variant="caption" sx={{ fontWeight: 800, color: "#1D4ED8" }}>
+                    Overall Crew Manager Score (0–100)
+                  </Typography>
+                  <Typography variant="h4" sx={{ fontWeight: 900, color: "#1E3A8A", my: 0.5 }}>
+                    {mgr.overallScore ?? 0} <Typography component="span" variant="body2" color="text.secondary">/ 100</Typography>
+                  </Typography>
+                  <LinearProgress variant="determinate" value={Math.min(100, mgr.overallScore || 0)} sx={{ height: 8, borderRadius: 4, mb: 0.75 }} />
+                  <Typography variant="caption" color="text.secondary">
+                    60% Less Deployment Score + 40% Other-Dept Deployment Score
+                  </Typography>
+                </Paper>
+              </Grid>
+              <Grid item xs={12} md={4}>
+                <Paper elevation={0} sx={{ p: 1.75, borderRadius: 2.5, border: "1px solid #A7F3D0", bgcolor: "#ECFDF5" }}>
+                  <Typography variant="caption" sx={{ fontWeight: 800, color: "#047857" }}>
+                    Less Deployment Against Leaves Score
+                  </Typography>
+                  <Typography variant="h4" sx={{ fontWeight: 900, color: "#065F46", my: 0.5 }}>
+                    {mgr.lessDeploymentScore ?? 0} <Typography component="span" variant="body2" color="text.secondary">/ 100</Typography>
+                  </Typography>
+                  <LinearProgress color="success" variant="determinate" value={Math.min(100, mgr.lessDeploymentScore || 0)} sx={{ height: 8, borderRadius: 4, mb: 0.75 }} />
+                  <Typography variant="caption" color="text.secondary">
+                    {mgr.replacementGivenTotal ?? 0} deployed across {mgr.totalShiftAbsences ?? 0} shift absences ({mgr.deploymentRatioPct ?? 0}% ratio)
+                  </Typography>
+                </Paper>
+              </Grid>
+              <Grid item xs={12} md={4}>
+                <Paper elevation={0} sx={{ p: 1.75, borderRadius: 2.5, border: "1px solid #FDE68A", bgcolor: "#FFFBEB" }}>
+                  <Typography variant="caption" sx={{ fontWeight: 800, color: "#B45309" }}>
+                    Other-Department Deployment Score
+                  </Typography>
+                  <Typography variant="h4" sx={{ fontWeight: 900, color: "#92400E", my: 0.5 }}>
+                    {mgr.otherDeptScore ?? 0} <Typography component="span" variant="body2" color="text.secondary">/ 100</Typography>
+                  </Typography>
+                  <LinearProgress color="warning" variant="determinate" value={Math.min(100, mgr.otherDeptScore || 0)} sx={{ height: 8, borderRadius: 4, mb: 0.75 }} />
+                  <Typography variant="caption" color="text.secondary">
+                    Other Depts: {mgr.otherDeptDeployments ?? 0} ({mgr.otherDeptSharePct ?? 0}%) · SO General: {mgr.soGeneralDeployments ?? 0}
+                  </Typography>
+                </Paper>
+              </Grid>
+            </Grid>
           </Paper>
+
         </Stack>
       )}
 

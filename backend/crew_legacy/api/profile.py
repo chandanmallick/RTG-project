@@ -468,15 +468,67 @@ def activity_report(
             {"employeeId": 1, "date": 1, "isHoliday": 1, "holidayName": 1},
         ):
             leave_context[(str(item.get("employeeId") or ""), item.get("date"))] = item
+    # Load Special Marked Events (same source as Admin Leave & Duty Report)
+    special_events = []
+    for ev_doc in system_settings_collection.find({"type": "leave_block"}).sort("startDate", 1):
+        ev_start = str(ev_doc.get("startDate") or "").strip()
+        ev_end = str(ev_doc.get("endDate") or ev_start).strip()
+        if not ev_start:
+            continue
+        if endDate and ev_start > endDate:
+            continue
+        if startDate and ev_end < startDate:
+            continue
+        special_events.append({
+            "title": str(ev_doc.get("title") or ev_doc.get("reason") or "Special event").strip(),
+            "startDate": ev_start,
+            "endDate": ev_end,
+            "departmentIds": {str(x).strip() for x in (ev_doc.get("departmentIds") or []) if str(x).strip()},
+        })
+
+    emp_funcs_map = {}
+    if special_events and leave_employee_ids:
+        for emp_doc in employee_collection.find(
+            {"$or": [{"employeeId": {"$in": leave_employee_ids}}, {"userId": {"$in": leave_employee_ids}}]},
+            {"employeeId": 1, "userId": 1, "manualFunctionIds": 1, "functionIds": 1},
+        ):
+            eid_key = str(emp_doc.get("employeeId") or emp_doc.get("userId") or "").strip()
+            if eid_key:
+                emp_funcs_map[eid_key] = {
+                    str(x).strip()
+                    for x in (emp_doc.get("manualFunctionIds") or emp_doc.get("functionIds") or [])
+                    if str(x).strip()
+                }
+
     for item in leaves:
-        leave_date = item.get("date")
-        context = leave_context.get((str(item.get("employeeId") or ""), leave_date), {})
+        leave_date = str(item.get("date") or "").strip()
+        emp_id_str = str(item.get("employeeId") or "").strip()
+        context = leave_context.get((emp_id_str, leave_date), {})
         try:
-            is_weekend = datetime.strptime(str(leave_date), "%Y-%m-%d").weekday() >= 5
+            is_weekend = datetime.strptime(leave_date, "%Y-%m-%d").weekday() >= 5
         except ValueError:
             is_weekend = False
         is_holiday = str(context.get("isHoliday") or "").upper() == "Y"
-        day_label = f"Holiday · {context.get('holidayName') or 'Holiday'}" if is_holiday else "Weekend" if is_weekend else "Working day"
+
+        emp_funcs = emp_funcs_map.get(emp_id_str, set())
+        matched_special = list(dict.fromkeys([
+            ev["title"]
+            for ev in special_events
+            if ev["startDate"] <= leave_date <= ev["endDate"]
+            and (not ev["departmentIds"] or not emp_funcs or ev["departmentIds"].intersection(emp_funcs))
+        ]))
+        is_special_event = bool(matched_special)
+        special_label = ", ".join(matched_special)
+
+        parts = []
+        if is_holiday:
+            parts.append(f"Holiday ? {context.get('holidayName') or 'Holiday'}")
+        elif is_weekend:
+            parts.append("Weekend")
+        if is_special_event:
+            parts.append(f"Special ? {special_label}")
+        day_label = " | ".join(parts) if parts else "Working day"
+
         rows.append({
             "id": str(item.get("_id")), "kind": "Leave", "date": item.get("date"),
             "employeeId": item.get("employeeId"), "employeeName": item.get("name"),
@@ -484,6 +536,7 @@ def activity_report(
             "detail": item.get("reason") or "", "groupName": item.get("groupName") or "",
             "appliedOn": item.get("appliedOn") or item.get("createdOn"), "dayLabel": day_label,
             "isWeekend": is_weekend, "isHoliday": is_holiday,
+            "isSpecialEvent": is_special_event, "specialEventTitle": special_label,
         })
 
     training_query = ({"employeeId": target_ids[0]} if len(target_ids) == 1 else {"employeeId": {"$in": target_ids}}) if target_ids else {}

@@ -1,1 +1,0 @@
-import{I as e}from"./index-COZt1-XA.js";var t=e(`MousePointer2`,[[`path`,{d:`m4 4 7.07 17 2.51-7.39L21 11.07z`,key:`1vqm48`}]]);export{t};

@@ -1,4 +1,4 @@
-﻿import React, { useState, useEffect } from "react";
+import React, { useState, useEffect } from "react";
 import api from "./api";
 
 import {
@@ -16,11 +16,16 @@ import {
   Accordion,
   AccordionSummary,
   AccordionDetails,
+  Chip,
+  Stack,
+  ToggleButton,
+  ToggleButtonGroup,
   MenuItem
 } from "@mui/material";
 
 import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
 import ShiftTimeline from "./ShiftTimeline";
+import HistoricalBackfillCard from "./HistoricalBackfillCard";
 
 export default function ShiftHistoryAdmin() {
 
@@ -30,9 +35,28 @@ export default function ShiftHistoryAdmin() {
   const [editIndex, setEditIndex] = useState(null);
   const [selectedEmp, setSelectedEmp] = useState(null);
   const [totalDays, setTotalDays] = useState(0);
+  const [allEmployees, setAllEmployees] = useState([]);
+  const [searchInput, setSearchInput] = useState("");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [viewMode, setViewMode] = useState("combined");
 
   useEffect(() => {
     fetchAll();
+    api.get("/leave/employees")
+      .then((res) => {
+        const list = Array.isArray(res.data) ? res.data : (res.data?.employees || []);
+        setAllEmployees(
+          list
+            .map((e) => ({
+              employeeId: String(e.employeeId || e.userId || "").trim(),
+              name: String(e.name || e.employeeId || "").trim(),
+              department: String(e.department || "").trim(),
+              groupName: String(e.groupName || "").trim(),
+            }))
+            .filter((e) => e.employeeId)
+        );
+      })
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -182,7 +206,7 @@ export default function ShiftHistoryAdmin() {
         (end - start) / (1000 * 60 * 60 * 24)
       ) + 1;
 
-      total += diff;
+      if (diff > 0) total += diff;
     });
 
     return total;
@@ -205,6 +229,92 @@ export default function ShiftHistoryAdmin() {
 
     return result.trim();
   };
+
+  const normQuery = searchQuery.trim().toLowerCase();
+  const indexedRows = data
+    .map((row, origIndex) => ({ row, origIndex }))
+    .filter(({ row }) => {
+      if (!normQuery) return true;
+      return (
+        String(row.employeeId || "").toLowerCase().includes(normQuery) ||
+        String(row.name || "").toLowerCase().includes(normQuery) ||
+        String(row.groupName || "").toLowerCase().includes(normQuery)
+      );
+    });
+
+  const handleExportExcel = async () => {
+    try {
+      const res = await api.get("/roster/shift-history/export-excel", {
+        params: { search: searchQuery || "" },
+        responseType: "blob",
+      });
+      const blob = new Blob([res.data], {
+        type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "Shift_History_Combined_and_Spans.xlsx";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      console.error(err);
+      alert("Excel export failed");
+    }
+  };
+
+  const combinedRows = (() => {
+    const map = new Map();
+    // Seed all employees so 0-day employees are included
+    allEmployees.forEach((emp) => {
+      map.set(emp.employeeId, {
+        employeeId: emp.employeeId,
+        name: emp.name,
+        spans: [],
+        isActive: false,
+        latestGroup: emp.groupName || "",
+        latestStart: "",
+      });
+    });
+    data.forEach((row) => {
+      const eid = String(row.employeeId || "").trim() || String(row.name || "").trim();
+      if (!eid) return;
+      if (!map.has(eid)) {
+        map.set(eid, {
+          employeeId: row.employeeId,
+          name: row.name,
+          spans: [],
+          isActive: false,
+          latestGroup: row.groupName || "",
+          latestStart: row.startDate || "",
+        });
+      }
+      const entry = map.get(eid);
+      entry.spans.push(row);
+      if (row.isActive || !row.endDate) entry.isActive = true;
+      if (String(row.startDate || "") >= String(entry.latestStart || "")) {
+        entry.latestStart = row.startDate || "";
+        entry.latestGroup = row.groupName || entry.latestGroup;
+      }
+    });
+    return Array.from(map.values())
+      .filter((entry) => {
+        if (!normQuery) return true;
+        return (
+          String(entry.employeeId || "").toLowerCase().includes(normQuery) ||
+          String(entry.name || "").toLowerCase().includes(normQuery) ||
+          String(entry.latestGroup || "").toLowerCase().includes(normQuery)
+        );
+      })
+      .map((entry) => {
+        entry.spans.sort((a, b) => String(a.startDate || "").localeCompare(String(b.startDate || "")));
+        const days = calculateTotalDays(entry.spans);
+        return { ...entry, totalDays: days };
+      })
+      .sort((a, b) => b.totalDays - a.totalDays || String(a.name || "").localeCompare(String(b.name || "")));
+  })();
 
   return (
     <Box sx={{ p: 3 }}>
@@ -294,143 +404,273 @@ export default function ShiftHistoryAdmin() {
 
         <AccordionDetails>
 
-          <Table>
-            <TableHead>
-              <TableRow>
-                <TableCell>Emp ID</TableCell>
-                <TableCell>Name</TableCell>
-                <TableCell>Group</TableCell>
-                <TableCell>Start</TableCell>
-                <TableCell>End</TableCell>
-                <TableCell>Active</TableCell>
-                <TableCell>Action</TableCell>
-              </TableRow>
-            </TableHead>
+          <Stack
+            direction={{ xs: "column", md: "row" }}
+            justifyContent="space-between"
+            alignItems={{ md: "center" }}
+            spacing={1.5}
+            sx={{ mb: 2 }}
+          >
+            <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
+              <TextField
+                size="small"
+                label="Search Name / Emp ID / Group"
+                value={searchInput}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setSearchInput(v);
+                  if (!v.trim()) setSearchQuery("");
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") setSearchQuery(searchInput);
+                }}
+                sx={{ width: { xs: "100%", sm: 280 } }}
+              />
+              <Button variant="contained" size="small" onClick={() => setSearchQuery(searchInput)}>
+                Search
+              </Button>
+              {searchQuery && (
+                <Button
+                  variant="outlined"
+                  size="small"
+                  onClick={() => {
+                    setSearchInput("");
+                    setSearchQuery("");
+                  }}
+                >
+                  Clear
+                </Button>
+              )}
+            </Stack>
 
-            <TableBody>
-              {data.map((row, i) => (
-                <TableRow key={i}>
+            <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
+              <Button variant="outlined" color="success" size="small" onClick={handleExportExcel}>
+                Download Excel (2 Sheets)
+              </Button>
+              <ToggleButtonGroup
+                size="small"
+                exclusive
+                value={viewMode}
+                onChange={(_, val) => val && setViewMode(val)}
+              >
+                <ToggleButton value="combined">Combined Total ({combinedRows.length})</ToggleButton>
+                <ToggleButton value="spans">All Spans ({indexedRows.length})</ToggleButton>
+              </ToggleButtonGroup>
+            </Stack>
+          </Stack>
 
-                  {/* EMP ID */}
-                  <TableCell>
-                    {editIndex === i ? (
-                      <TextField
-                        value={row.employeeId}
-                        onChange={(e) =>
-                          handleChange(i, "employeeId", e.target.value)
-                        }
-                        size="small"
-                      />
-                    ) : row.employeeId}
-                  </TableCell>
-
-                  {/* NAME */}
-                  <TableCell>
-                    {editIndex === i ? (
-                      <TextField
-                        value={row.name}
-                        onChange={(e) =>
-                          handleChange(i, "name", e.target.value)
-                        }
-                        size="small"
-                      />
-                    ) : row.name}
-                  </TableCell>
-
-                  {/* GROUP */}
-                  <TableCell>
-                    {editIndex === i ? (
-                      <TextField
-                        value={row.groupName}
-                        onChange={(e) =>
-                          handleChange(i, "groupName", e.target.value)
-                        }
-                        size="small"
-                      />
-                    ) : row.groupName}
-                  </TableCell>
-
-                  {/* START */}
-                  <TableCell>
-                    {editIndex === i ? (
-                      <TextField
-                        type="date"
-                        value={row.startDate}
-                        onChange={(e) =>
-                          handleChange(i, "startDate", e.target.value)
-                        }
-                        size="small"
-                      />
-                    ) : row.startDate}
-                  </TableCell>
-
-                  {/* END */}
-                  <TableCell>
-                    {editIndex === i ? (
-                      <TextField
-                        type="date"
-                        value={row.endDate || ""}
-                        onChange={(e) =>
-                          handleChange(i, "endDate", e.target.value)
-                        }
-                        size="small"
-                      />
-                    ) : row.endDate || "-"}
-                  </TableCell>
-
-                  {/* ACTIVE */}
-                  <TableCell>
-                    {editIndex === i ? (
-                      <TextField
-                        select
-                        value={row.isActive}
-                        onChange={(e) =>
-                          handleChange(i, "isActive", e.target.value === "true")
-                        }
-                        size="small"
-                      >
-                        <MenuItem value="true">Yes</MenuItem>
-                        <MenuItem value="false">No</MenuItem>
-                      </TextField>
-                    ) : row.isActive ? "Yes" : "No"}
-                  </TableCell>
-
-                  {/* ACTION */}
-                  <TableCell>
-                    {editIndex === i ? (
-                      <Button
-                        onClick={async () => {
-                          try {
-                            const row = data[i];
-
-                            await api.put(`/roster/shift-history/${row._id}`, row);
-
-                            setEditIndex(null);
-                            fetchAll();
-                          } catch (err) {
-                            console.error(err);
-                            alert("Update failed");
-                          }
-                        }}
-                        color="success"
-                      >
-                        Save
-                      </Button>
-                    ) : (
-                      <Button onClick={() => setEditIndex(i)}>
-                        Edit
-                      </Button>
-                    )}
-
-                    <Button color="error" onClick={() => handleDelete(i)}>
-                      Delete
-                    </Button>
-                  </TableCell>
-
+          {viewMode === "combined" ? (
+            <Table size="small">
+              <TableHead>
+                <TableRow sx={{ bgcolor: "#F1F5F9" }}>
+                  <TableCell sx={{ fontWeight: 700 }}>Emp ID</TableCell>
+                  <TableCell sx={{ fontWeight: 700 }}>Name</TableCell>
+                  <TableCell sx={{ fontWeight: 700 }}>Current Group</TableCell>
+                  <TableCell sx={{ fontWeight: 700 }}>Shift Spans</TableCell>
+                  <TableCell align="right" sx={{ fontWeight: 700 }}>Total Days</TableCell>
+                  <TableCell sx={{ fontWeight: 700 }}>Total Duration</TableCell>
+                  <TableCell sx={{ fontWeight: 700 }}>In Shift</TableCell>
+                  <TableCell sx={{ fontWeight: 700 }}>Timeline</TableCell>
                 </TableRow>
-              ))}
-            </TableBody>
-          </Table>
+              </TableHead>
+              <TableBody>
+                {combinedRows.length === 0 ? (
+                  <TableRow>
+                    <TableCell colSpan={8} align="center" sx={{ py: 3, color: "text.secondary" }}>
+                      No matching shift records found.
+                    </TableCell>
+                  </TableRow>
+                ) : (
+                  combinedRows.map((entry) => (
+                    <TableRow key={entry.employeeId} hover>
+                      <TableCell>{entry.employeeId}</TableCell>
+                      <TableCell sx={{ fontWeight: 600 }}>{entry.name}</TableCell>
+                      <TableCell>{entry.latestGroup || "-"}</TableCell>
+                      <TableCell>
+                        {entry.spans.length === 0 ? (
+                          <Typography variant="caption" color="text.secondary">-</Typography>
+                        ) : (
+                        <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap>
+                          {entry.spans.map((sp, si) => (
+                            <Chip
+                              key={si}
+                              size="small"
+                              variant="outlined"
+                              color={sp.isActive || !sp.endDate ? "success" : "default"}
+                              label={`${sp.startDate} → ${sp.endDate || "Present"}`}
+                              sx={{ fontSize: 11 }}
+                            />
+                          ))}
+                        </Stack>
+                        )}
+                      </TableCell>
+                      <TableCell align="right" sx={{ fontWeight: 700 }}>{entry.totalDays}</TableCell>
+                      <TableCell sx={{ fontWeight: 700, color: "#1B5E20" }}>
+                        {formatDuration(entry.totalDays)}
+                      </TableCell>
+                      <TableCell>
+                        <Chip
+                          size="small"
+                          label={entry.isActive ? "Yes" : "No"}
+                          color={entry.isActive ? "success" : "default"}
+                          variant={entry.isActive ? "filled" : "outlined"}
+                        />
+                      </TableCell>
+                      <TableCell>
+                        <Button
+                          size="small"
+                          variant="text"
+                          onClick={() =>
+                            setSelectedEmp({ employeeId: entry.employeeId, name: entry.name })
+                          }
+                        >
+                          View
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  ))
+                )}
+              </TableBody>
+            </Table>
+          ) : (
+            <Table size="small">
+              <TableHead>
+                <TableRow sx={{ bgcolor: "#F1F5F9" }}>
+                  <TableCell sx={{ fontWeight: 700 }}>Emp ID</TableCell>
+                  <TableCell sx={{ fontWeight: 700 }}>Name</TableCell>
+                  <TableCell sx={{ fontWeight: 700 }}>Group</TableCell>
+                  <TableCell sx={{ fontWeight: 700 }}>Start</TableCell>
+                  <TableCell sx={{ fontWeight: 700 }}>End</TableCell>
+                  <TableCell sx={{ fontWeight: 700 }}>Active</TableCell>
+                  <TableCell sx={{ fontWeight: 700 }}>Action</TableCell>
+                </TableRow>
+              </TableHead>
+
+              <TableBody>
+                {indexedRows.map(({ row, origIndex: i }) => (
+                  <TableRow key={row._id || i} hover>
+
+                    {/* EMP ID */}
+                    <TableCell>
+                      {editIndex === i ? (
+                        <TextField
+                          value={row.employeeId}
+                          onChange={(e) =>
+                            handleChange(i, "employeeId", e.target.value)
+                          }
+                          size="small"
+                        />
+                      ) : row.employeeId}
+                    </TableCell>
+
+                    {/* NAME */}
+                    <TableCell>
+                      {editIndex === i ? (
+                        <TextField
+                          value={row.name}
+                          onChange={(e) =>
+                            handleChange(i, "name", e.target.value)
+                          }
+                          size="small"
+                        />
+                      ) : row.name}
+                    </TableCell>
+
+                    {/* GROUP */}
+                    <TableCell>
+                      {editIndex === i ? (
+                        <TextField
+                          value={row.groupName}
+                          onChange={(e) =>
+                            handleChange(i, "groupName", e.target.value)
+                          }
+                          size="small"
+                        />
+                      ) : row.groupName}
+                    </TableCell>
+
+                    {/* START */}
+                    <TableCell>
+                      {editIndex === i ? (
+                        <TextField
+                          type="date"
+                          value={row.startDate}
+                          onChange={(e) =>
+                            handleChange(i, "startDate", e.target.value)
+                          }
+                          size="small"
+                        />
+                      ) : row.startDate}
+                    </TableCell>
+
+                    {/* END */}
+                    <TableCell>
+                      {editIndex === i ? (
+                        <TextField
+                          type="date"
+                          value={row.endDate || ""}
+                          onChange={(e) =>
+                            handleChange(i, "endDate", e.target.value)
+                          }
+                          size="small"
+                        />
+                      ) : row.endDate || "Present"}
+                    </TableCell>
+
+                    {/* ACTIVE */}
+                    <TableCell>
+                      {editIndex === i ? (
+                        <TextField
+                          select
+                          value={row.isActive}
+                          onChange={(e) =>
+                            handleChange(i, "isActive", e.target.value === "true")
+                          }
+                          size="small"
+                        >
+                          <MenuItem value="true">Yes</MenuItem>
+                          <MenuItem value="false">No</MenuItem>
+                        </TextField>
+                      ) : row.isActive ? "Yes" : "No"}
+                    </TableCell>
+
+                    {/* ACTION */}
+                    <TableCell>
+                      {editIndex === i ? (
+                        <Button
+                          onClick={async () => {
+                            try {
+                              const target = data[i];
+
+                              await api.put(`/roster/shift-history/${target._id}`, target);
+
+                              setEditIndex(null);
+                              fetchAll();
+                            } catch (err) {
+                              console.error(err);
+                              alert("Update failed");
+                            }
+                          }}
+                          color="success"
+                        >
+                          Save
+                        </Button>
+                      ) : (
+                        <Button onClick={() => setEditIndex(i)}>
+                          Edit
+                        </Button>
+                      )}
+
+                      <Button color="error" onClick={() => handleDelete(i)}>
+                        Delete
+                      </Button>
+                    </TableCell>
+
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
 
         </AccordionDetails>
       </Accordion>
@@ -496,6 +736,17 @@ export default function ShiftHistoryAdmin() {
             </Typography>
           )}
 
+        </AccordionDetails>
+      </Accordion>
+
+      <Accordion sx={{ mt: 2 }}>
+        <AccordionSummary expandIcon={<ExpandMoreIcon />}>
+          <Typography fontWeight="bold">
+            Historical Roster / Leave / Training / Replacement Backfill (Excel Upload)
+          </Typography>
+        </AccordionSummary>
+        <AccordionDetails>
+          <HistoricalBackfillCard />
         </AccordionDetails>
       </Accordion>
 

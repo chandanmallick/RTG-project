@@ -3,6 +3,10 @@ import html
 import re
 
 from services.db_handler import MongoService
+from services.psp_mismatch_summary import (
+    collect_psp_cross_check_mismatches,
+    render_psp_mismatches_html,
+)
 from routes.psp_routes import (
     get_psp_report_checking,
     get_state_generation_sources,
@@ -241,8 +245,10 @@ async def build_mobile_briefing_data(date_str: str = None) -> dict:
     # 3. Fetch PSP Report Checking (Energy & Demand Comparison Tables)
     psp_energy_rows = []
     psp_demand_rows = []
+    psp_mismatches = {}
     try:
         report_check = await get_psp_report_checking(date_str=target_date, include_curve=False)
+        psp_mismatches = collect_psp_cross_check_mismatches(db, target_date, report_check=report_check)
         tables = report_check.get("tables", [])
         for t in tables:
             if t.get("key") == "energy":
@@ -371,6 +377,7 @@ async def build_mobile_briefing_data(date_str: str = None) -> dict:
         "crew_days": crew_days_data,
         "psp_energy_rows": psp_energy_rows,
         "psp_demand_rows": psp_demand_rows,
+        "psp_mismatches": psp_mismatches,
         "gen_sources": gen_sources_data,
         "power_position": power_position_rows,
         "nldc_summary": nldc_summary,
@@ -516,6 +523,7 @@ def generate_mobile_briefing_html(data: dict) -> str:
 """)
 
     # ─────────────────────────────────────────────────────────────
+    html_parts.append(render_psp_mismatches_html(data.get("psp_mismatches")))
     # PART 1: CREW MANAGEMENT - DUTY OF NEXT 4 DAYS (IMAGE 2 STYLE)
     # Dynamic shift timings, leave strikethrough, replacement & flashing R
     # ─────────────────────────────────────────────────────────────

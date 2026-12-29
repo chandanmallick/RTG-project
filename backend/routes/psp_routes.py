@@ -1,9 +1,10 @@
-from fastapi import APIRouter, BackgroundTasks, Depends
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel
 from datetime import date, timedelta, datetime
 import io
 from services.db_handler import MongoService
 from services.psp_service import PSPService
+from services.psp_historical_service import export_psp_historical_excel, import_psp_historical_excel
 from services.pipeline_config_service import PipelineConfigService
 import traceback
 import pandas as pd
@@ -3169,13 +3170,14 @@ def build_report_checking_rows(db, target_date_str: str, curve_metrics: dict):
             return f"{hh:02d}:{mm:02d}"
         return None
 
-    sc_errors = shortage_cc.get("errors")
+    sc_errors = (shortage_cc.get("files") or {}).get("errors") or []
     hourly_demand_error = "; ".join(sc_errors) if sc_errors else None
     demand_rows = []
     for state in states:
         state_values = target_values.get(state, {})
         st_upper = _norm_shortage_state(state).upper()
         state_15m_map = demand_15m_lookup.get(st_upper, {})
+        has_state_15m = any(v is not None for v in state_15m_map.values())
         row = {"state": state}
         for metric_key, metric_label, _, _, time_key in demand_metrics:
             operational_value = state_values.get(metric_key)
@@ -3206,7 +3208,7 @@ def build_report_checking_rows(db, target_date_str: str, curve_metrics: dict):
             )
             if metric_key in {"max_demand", "peak_demand", "off_peak_demand"}:
                 tolerance_mw = 1.0
-                if not state_15m_map:
+                if not has_state_15m:
                     row[f"{metric_key}_hourly_status"] = None
                     row[f"{metric_key}_hourly_reason"] = f"15-min file data not available for {state}."
                 elif not hhmm:
@@ -7962,3 +7964,58 @@ async def analyze_all_india_15min_demand(req: AllIndiaDemandAnalysisRequest):
     except Exception as exc:
         traceback.print_exc()
         return {"success": False, "message": str(exc)}
+
+
+@router.get("/historical/download")
+async def download_psp_historical_excel(
+    start_date: str = Query(None, description="Optional start date YYYY-MM-DD"),
+    end_date: str = Query(None, description="Optional end date YYYY-MM-DD"),
+):
+    """Download rtg_db.psp_historical as a formatted Excel workbook for review/correction."""
+    try:
+        buf, count, min_d, max_d = export_psp_historical_excel(
+            start_date=start_date or None,
+            end_date=end_date or None,
+        )
+        range_tag = f"{min_d}_to_{max_d}" if min_d and max_d else "empty"
+        filename = f"PSP_Historical_Data_{range_tag}.xlsx"
+        return StreamingResponse(
+            buf,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "X-Row-Count": str(count),
+                "Cache-Control": "no-store",
+            },
+        )
+    except Exception as exc:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@router.post("/historical/upload")
+async def upload_psp_historical_excel(file: UploadFile = File(...)):
+    """
+    Upload corrected PSP Historical Excel (.xlsx).
+    Overwrites rtg_db.psp_historical ONLY for the date period [min_date, max_date] in the file,
+    then rebuilds psp_highest_records.
+    """
+    try:
+        raw = await file.read()
+        if not raw:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+        result = import_psp_historical_excel(raw)
+        try:
+            rebuild_highest_records_from_psp_historical()
+            result["highest_records_rebuilt"] = True
+        except Exception as exc:
+            result["highest_records_rebuilt"] = False
+            result["highest_records_warning"] = str(exc)
+        return result
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(exc))

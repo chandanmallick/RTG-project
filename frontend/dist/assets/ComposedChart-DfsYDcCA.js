@@ -1,1 +1,0 @@
-import{Jn as e,Un as t}from"./index-COZt1-XA.js";import{rt as n,t as r}from"./CartesianChart-_XVIPJeo.js";var i=e(t()),a=[`axis`],o=(0,i.forwardRef)((e,t)=>i.createElement(r,{chartName:`ComposedChart`,defaultTooltipEventType:`axis`,validateTooltipEventTypes:a,tooltipPayloadSearcher:n,categoricalChartProps:e,ref:t}));export{o as t};

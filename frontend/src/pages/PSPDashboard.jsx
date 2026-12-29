@@ -16,6 +16,7 @@ import {
   Clock,
   ArrowLeft,
   Download,
+  Upload,
   PieChart as PieChartIcon
 } from "lucide-react";
 import {
@@ -429,10 +430,78 @@ const CustomTooltip = ({ active, payload }) => {
 export default function PSPDashboard({ highlightsOnly = false }) {
   const navigate = useNavigate();
   const loadSequenceRef = useRef(0);
+  const histUploadInputRef = useRef(null);
   const [statusData, setStatusData] = useState([]);
   const [loading, setLoading] = useState(false);
   const [sourceRefreshLoading, setSourceRefreshLoading] = useState(false);
   const [sourceRefreshMessage, setSourceRefreshMessage] = useState(null);
+  const [histBusy, setHistBusy] = useState(false);
+
+  const handleDownloadHistoricalExcel = async () => {
+    try {
+      setHistBusy(true);
+      setSourceRefreshMessage(null);
+      const token = localStorage.getItem("token");
+      const res = await fetch("/api/psp/historical/download", {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!res.ok) {
+        const txt = await res.text();
+        throw new Error(txt || "Failed to download PSP historical Excel.");
+      }
+      const blob = await res.blob();
+      const cd = res.headers.get("content-disposition") || "";
+      const match = cd.match(/filename="?([^"]+)"?/i);
+      const filename = match ? match[1] : "PSP_Historical_Data.xlsx";
+      const url = window.URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.URL.revokeObjectURL(url);
+      const rowCount = res.headers.get("x-row-count") || "";
+      setSourceRefreshMessage({
+        type: "success",
+        text: `Downloaded ${filename}${rowCount ? ` (${rowCount} rows)` : ""}. Edit and upload back to overwrite that period.`,
+      });
+    } catch (err) {
+      setSourceRefreshMessage({ type: "error", text: err.message || "Historical Excel download failed." });
+    } finally {
+      setHistBusy(false);
+    }
+  };
+
+  const handleUploadHistoricalExcel = async (file) => {
+    if (!file) return;
+    try {
+      setHistBusy(true);
+      setSourceRefreshMessage(null);
+      const formData = new FormData();
+      formData.append("file", file);
+      const token = localStorage.getItem("token");
+      const res = await fetch("/api/psp/historical/upload", {
+        method: "POST",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        body: formData,
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.detail || data?.message || "Failed to upload PSP historical Excel.");
+      }
+      setSourceRefreshMessage({
+        type: "success",
+        text: `PSP Historical updated for ${data.start_date} to ${data.end_date}: overwritten ${data.deleted_count} existing rows with ${data.inserted_count} uploaded rows (total in DB: ${data.total_collection_docs}).`,
+      });
+      loadHighestRecords();
+    } catch (err) {
+      setSourceRefreshMessage({ type: "error", text: err.message || "Historical Excel upload failed." });
+    } finally {
+      setHistBusy(false);
+      if (histUploadInputRef.current) histUploadInputRef.current.value = "";
+    }
+  };
 
   // Real MongoDB Analytics State
   const [analyticsData, setAnalyticsData] = useState(null);
@@ -1327,6 +1396,31 @@ export default function PSPDashboard({ highlightsOnly = false }) {
                   </select>
                 </div>
               )}
+              <input
+                ref={histUploadInputRef}
+                type="file"
+                accept=".xlsx,.xls"
+                style={{ display: "none" }}
+                onChange={(e) => handleUploadHistoricalExcel(e.target.files?.[0])}
+              />
+              <button
+                className="btn theme-btn-banner-refresh d-flex align-items-center gap-2"
+                onClick={handleDownloadHistoricalExcel}
+                disabled={histBusy}
+                title="Download rtg_db.psp_historical as Excel to review and correct"
+              >
+                <Download size={14} />
+                <span>Historical Excel</span>
+              </button>
+              <button
+                className="btn theme-btn-banner-refresh d-flex align-items-center gap-2"
+                onClick={() => histUploadInputRef.current?.click()}
+                disabled={histBusy}
+                title="Upload corrected PSP Historical Excel (overwrites only the uploaded date range)"
+              >
+                <Upload size={14} className={histBusy ? "animate-spin-custom" : ""} />
+                <span>Upload Historical</span>
+              </button>
               <button
                 className="btn theme-btn-banner-refresh d-flex align-items-center gap-2"
                 onClick={handleFetchSources}

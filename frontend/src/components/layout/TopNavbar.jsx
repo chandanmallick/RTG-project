@@ -182,6 +182,7 @@ export default function TopNavbar() {
     location.pathname === "/outage-analysis" ||
     location.pathname === "/outage-analysis/ml-training" ||
     location.pathname === "/analytics/weather-data" ||
+    location.pathname === "/analytics/presentations" ||
     location.pathname === "/mis-report" ||
     location.pathname === "/analytics/power-map" ||
     location.pathname.startsWith("/analytics/data-validation");
@@ -547,6 +548,16 @@ export default function TopNavbar() {
                     iconBg="#E6F4F1"
                     path="/analytics/weather-data"
                     active={location.pathname === "/analytics/weather-data"}
+                    onClick={handleNavigate}
+                  />
+                  <DropdownItem
+                    title="PPT Generator"
+                    description="One-click editable 16:9 PowerPoint slides from live DB"
+                    icon={FileText}
+                    iconColor="#1D70B8"
+                    iconBg="#E8F2FC"
+                    path="/analytics/presentations"
+                    active={location.pathname === "/analytics/presentations"}
                     onClick={handleNavigate}
                   />
                 </Box>
