@@ -29,6 +29,7 @@ from crew_legacy.admin_logic.notification_service import (
 
 logger = logging.getLogger("replacement_roster_service")
 KOLKATA_TZ = ZoneInfo("Asia/Kolkata")
+IST = KOLKATA_TZ
 CONFIG_ID = "replacement-roster-config"
 SEQUENCE_START_DATE = "2026-11-16"
 
@@ -291,9 +292,41 @@ def init_default_pools() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
                 "isActive": True,
             })
 
-    # Sort deterministically by name
-    sic_pool.sort(key=lambda x: x["name"].lower())
-    shift_eng_pool.sort(key=lambda x: x["name"].lower())
+    # Apply admin-selected replacement logic (alphabetical vs department_stack)
+    alloc_logic = str(config.get("allocationLogic") or "alphabetical").strip().lower()
+    eff_date = str(config.get("logicEffectiveDate") or "").strip()[:10]
+    today_iso = datetime.now(IST).strftime("%Y-%m-%d")
+    if alloc_logic == "department_stack" and (not eff_date or today_iso >= eff_date):
+        try:
+            from crew_legacy.services.replacement_stack_service import stack_collection, _dept_rank, DEFAULT_DEPARTMENT_SEQUENCE
+            dept_seq = config.get("departmentSequence") or DEFAULT_DEPARTMENT_SEQUENCE
+            stack_map = {}
+            for sd in stack_collection.find({"isActive": True}):
+                s_from = str(sd.get("startDate") or "")[:10]
+                s_to = str(sd.get("endDate") or "")[:10]
+                if (not s_from or s_from <= today_iso) and (not s_to or today_iso <= s_to):
+                    stack_map[clean_id(sd.get("employeeId"))] = (
+                        _dept_rank(sd.get("department") or "", dept_seq),
+                        int(sd.get("stackOrder") or 999),
+                    )
+            emp_dept_map = {
+                clean_id(e.get("userId") or e.get("employeeId")): str(e.get("department") or "")
+                for e in active_employees
+            }
+            def _stack_key(item):
+                eid_k = clean_id(item.get("employeeId"))
+                if eid_k in stack_map:
+                    return (0, stack_map[eid_k][0], stack_map[eid_k][1], item["name"].lower())
+                return (1, _dept_rank(emp_dept_map.get(eid_k, ""), dept_seq), 9999, item["name"].lower())
+            sic_pool.sort(key=_stack_key)
+            shift_eng_pool.sort(key=_stack_key)
+        except Exception:
+            sic_pool.sort(key=lambda x: x["name"].lower())
+            shift_eng_pool.sort(key=lambda x: x["name"].lower())
+    else:
+        # Sort deterministically by name (legacy alphabetical logic)
+        sic_pool.sort(key=lambda x: x["name"].lower())
+        shift_eng_pool.sort(key=lambda x: x["name"].lower())
 
     for i, item in enumerate(sic_pool):
         item["seniorityOrder"] = i + 1

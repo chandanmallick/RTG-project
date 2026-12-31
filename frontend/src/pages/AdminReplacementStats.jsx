@@ -24,14 +24,19 @@ import {
   ToggleButtonGroup,
   Typography,
 } from "@mui/material";
-import { RefreshCw, ExternalLink, Award, Download, Trophy } from "lucide-react";
+import { RefreshCw, ExternalLink, Award, Download, Trophy, Clock } from "lucide-react";
 import {
+  Bar,
+  BarChart,
+  CartesianGrid,
   Cell,
   Legend,
   Pie,
   PieChart,
   ResponsiveContainer,
   Tooltip,
+  XAxis,
+  YAxis,
 } from "recharts";
 import api from "../crewLegacy/api";
 
@@ -70,6 +75,35 @@ const downloadDepartmentExcel = (departmentSupport = [], startDate = "", endDate
   URL.revokeObjectURL(url);
 };
 
+const downloadLeadTimeExcel = (deptLeadTime = [], startDate = "", endDate = "") => {
+  const esc = (v) => String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const header = ["Department", "Total Tracked", "On-Time / Advance (>=0d)", "Post-Facto (<0d)", "Avg Days Before", "Min Days", "Max Days", "Same-Day (0d)", "1-3 Days", "4-7 Days", ">7 Days", ">=3d Advance %"];
+  const rowsHtml = deptLeadTime.map((d) =>
+    `<tr><td>${esc(d.department)}</td><td>${esc(d.totalReplacements)}</td><td>${esc(d.advanceTracked)}</td><td>${esc(d.postFactoCount)}</td><td>${esc(d.avgDaysBefore)}</td><td>${esc(d.minDaysBefore)}</td><td>${esc(d.maxDaysBefore)}</td><td>${esc(d.sameDayCount)}</td><td>${esc(d.oneToThreeDaysCount)}</td><td>${esc(d.fourToSevenDaysCount)}</td><td>${esc(d.overSevenDaysCount)}</td><td>${esc(d.pctAdvance3Plus)}%</td></tr>`
+  ).join("");
+  const detailHeader = ["Department", "Duty Date", "Notification Sent On", "Days Before", "Type", "Replacement Employee", "Covered For", "Shift"];
+  const detailRows = deptLeadTime.flatMap((d) =>
+    (d.items || []).map((it) =>
+      `<tr><td>${esc(d.department)}</td><td>${esc(it.date)}</td><td>${esc(it.sentOn)}</td><td>${esc(it.daysBefore)}</td><td>${esc(it.type)}</td><td>${esc(it.employeeName)} (${esc(it.employeeId)})</td><td>${esc(it.forEmployee)}</td><td>${esc(it.shift)}</td></tr>`
+    )
+  ).join("");
+  const html = `<html><head><meta charset="utf-8" /></head><body>` +
+    `<h3>Department-Wise Replacement Notification Lead Time (${esc(startDate)} to ${esc(endDate)})</h3>` +
+    `<table border="1" cellspacing="0" cellpadding="4"><thead><tr>${header.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rowsHtml}</tbody></table><br/>` +
+    `<h4>Individual Notification Log</h4>` +
+    `<table border="1" cellspacing="0" cellpadding="4"><thead><tr>${detailHeader.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${detailRows}</tbody></table>` +
+    `</body></html>`;
+  const blob = new Blob([html], { type: "application/vnd.ms-excel;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `replacement_notification_lead_time_${startDate || "start"}_to_${endDate || "end"}.xls`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+};
+
 export default function AdminReplacementStats({ embedded = false, refreshTrigger = 0 }) {
   const [startDate, setStartDate] = useState(yearStartStr());
   const [endDate, setEndDate] = useState(todayStr());
@@ -89,6 +123,8 @@ export default function AdminReplacementStats({ embedded = false, refreshTrigger
     shiftWiseTraining: [],
     topReplacementLeaderboard: [],
     changedDutyLeaderboard: [],
+    leadTimeSummary: {},
+    departmentLeadTime: [],
   });
   const [leaderboardView, setLeaderboardView] = useState("general");
   const [supportView, setSupportView] = useState("department");
@@ -512,16 +548,15 @@ export default function AdminReplacementStats({ embedded = false, refreshTrigger
                         <TableCell sx={{ fontWeight: 800, bgcolor: "#F8FAFC", width: 52 }}>Rank</TableCell>
                         <TableCell sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Employee</TableCell>
                         <TableCell sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Department</TableCell>
-                        <TableCell sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Source</TableCell>
+                        <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Total</TableCell>
                         <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Leave</TableCell>
                         <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Training</TableCell>
-                        <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Total</TableCell>
                       </TableRow>
                     </TableHead>
                     <TableBody>
                       {leaderboardRows.length === 0 ? (
                         <TableRow>
-                          <TableCell colSpan={7} align="center" sx={{ py: 4, color: "#64748B" }}>
+                          <TableCell colSpan={6} align="center" sx={{ py: 4, color: "#64748B" }}>
                             No replacement duties recorded in this period.
                           </TableCell>
                         </TableRow>
@@ -535,18 +570,9 @@ export default function AdminReplacementStats({ embedded = false, refreshTrigger
                               {row.name} <Typography component="span" variant="caption" color="text.secondary">({row.employeeId})</Typography>
                             </TableCell>
                             <TableCell>{row.department}</TableCell>
-                            <TableCell>
-                              <Chip
-                                size="small"
-                                label={row.source}
-                                color={row.source === "Shift" ? "info" : "success"}
-                                variant="outlined"
-                                sx={{ height: 20, fontSize: 10, fontWeight: 700 }}
-                              />
-                            </TableCell>
+                            <TableCell align="right" sx={{ fontWeight: 900, color: "#047857" }}>{row.totalCount}</TableCell>
                             <TableCell align="right">{row.leaveCount}</TableCell>
                             <TableCell align="right">{row.trainingCount}</TableCell>
-                            <TableCell align="right" sx={{ fontWeight: 900, color: "#047857" }}>{row.totalCount}</TableCell>
                           </TableRow>
                         ))
                       )}
@@ -952,6 +978,179 @@ export default function AdminReplacementStats({ embedded = false, refreshTrigger
             </Grid>
           </Paper>
 
+          {/* Department-Wise Replacement Notification Lead Time */}
+          <Paper elevation={0} sx={{ p: 2, borderRadius: 3, border: "1px solid #99F6E4", bgcolor: "#F0FDFA" }}>
+            <Stack direction={{ xs: "column", sm: "row" }} justifyContent="space-between" alignItems={{ sm: "center" }} spacing={1} sx={{ mb: 1.5 }}>
+              <Stack direction="row" spacing={1} alignItems="center">
+                <Clock size={18} color="#0F766E" />
+                <Box>
+                  <Typography variant="subtitle1" sx={{ fontWeight: 900, color: "#134E4A", lineHeight: 1.2 }}>
+                    Department-Wise Replacement Notification Lead Time
+                  </Typography>
+                  <Typography variant="caption" color="text.secondary">
+                    How many days before the duty date replacement notifications were sent (click any department row for exact dates)
+                  </Typography>
+                </Box>
+              </Stack>
+              <Button
+                size="small"
+                variant="outlined"
+                startIcon={<Download size={13} />}
+                disabled={!(data.departmentLeadTime || []).length}
+                onClick={() => downloadLeadTimeExcel(data.departmentLeadTime || [], startDate, endDate)}
+                sx={{ textTransform: "none", fontWeight: 800, borderColor: "#0F766E", color: "#0F766E", bgcolor: "#FFFFFF" }}
+              >
+                Export Excel
+              </Button>
+            </Stack>
+
+            {/* 4 Compact Summary KPIs */}
+            <Box sx={{ display: "grid", gridTemplateColumns: { xs: "repeat(2, 1fr)", md: "repeat(4, 1fr)" }, gap: 1.25, mb: 1.75 }}>
+              <Paper elevation={0} sx={{ p: 1.25, borderRadius: 2, bgcolor: "#FFFFFF", border: "1px solid #CCFBF1", borderTop: "3px solid #0F766E" }}>
+                <Typography sx={{ fontSize: 10.5, fontWeight: 800, color: "#64748B", textTransform: "uppercase" }}>
+                  Avg. Notice Sent
+                </Typography>
+                <Typography sx={{ fontSize: 22, fontWeight: 900, color: "#0F766E", lineHeight: 1.2 }}>
+                  {(data.leadTimeSummary?.avgDaysBefore ?? 0)} <Typography component="span" variant="caption" sx={{ fontWeight: 700, color: "#475569" }}>days before</Typography>
+                </Typography>
+                <Typography sx={{ fontSize: 11, color: "#64748B" }}>
+                  {data.leadTimeSummary?.advanceTracked ?? 0} advance / same-day tracked
+                </Typography>
+              </Paper>
+
+              <Paper elevation={0} sx={{ p: 1.25, borderRadius: 2, bgcolor: "#FFFFFF", border: "1px solid #CCFBF1", borderTop: "3px solid #0284C7" }}>
+                <Typography sx={{ fontSize: 10.5, fontWeight: 800, color: "#64748B", textTransform: "uppercase" }}>
+                  ≥ 3 Days Advance
+                </Typography>
+                <Typography sx={{ fontSize: 22, fontWeight: 900, color: "#0284C7", lineHeight: 1.2 }}>
+                  {data.leadTimeSummary?.pctAdvance3Plus ?? 0}%
+                </Typography>
+                <Typography sx={{ fontSize: 11, color: "#64748B" }}>
+                  Max: {data.leadTimeSummary?.maxDaysBefore ?? 0}d · &gt;7d: {data.leadTimeSummary?.overSevenDaysCount ?? 0}
+                </Typography>
+              </Paper>
+
+              <Paper elevation={0} sx={{ p: 1.25, borderRadius: 2, bgcolor: "#FFFFFF", border: "1px solid #CCFBF1", borderTop: "3px solid #D97706" }}>
+                <Typography sx={{ fontSize: 10.5, fontWeight: 800, color: "#64748B", textTransform: "uppercase" }}>
+                  Same-Day Notice (0d)
+                </Typography>
+                <Typography sx={{ fontSize: 22, fontWeight: 900, color: "#D97706", lineHeight: 1.2 }}>
+                  {data.leadTimeSummary?.sameDayCount ?? 0}
+                </Typography>
+                <Typography sx={{ fontSize: 11, color: "#64748B" }}>
+                  Sent on the duty date itself
+                </Typography>
+              </Paper>
+
+              <Paper elevation={0} sx={{ p: 1.25, borderRadius: 2, bgcolor: "#FFFFFF", border: "1px solid #FECACA", borderTop: "3px solid #DC2626" }}>
+                <Typography sx={{ fontSize: 10.5, fontWeight: 800, color: "#64748B", textTransform: "uppercase" }}>
+                  Post-Facto / Backfill (&lt;0d)
+                </Typography>
+                <Typography sx={{ fontSize: 22, fontWeight: 900, color: "#DC2626", lineHeight: 1.2 }}>
+                  {data.leadTimeSummary?.postFactoCount ?? 0}
+                </Typography>
+                <Typography sx={{ fontSize: 11, color: "#64748B" }}>
+                  Recorded after duty date (excl. from avg)
+                </Typography>
+              </Paper>
+            </Box>
+
+            <Box sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", lg: "1fr 1.65fr" }, gap: 1.5, alignItems: "stretch" }}>
+              {/* Bar Chart: Avg Days Before by Department */}
+              <Paper elevation={0} sx={{ p: 1.5, borderRadius: 2.5, bgcolor: "#FFFFFF", border: "1px solid #CCFBF1", minHeight: 260 }}>
+                <Typography variant="caption" sx={{ fontWeight: 900, color: "#134E4A", display: "block", mb: 0.75, fontSize: 12.5 }}>
+                  Average Days Before Duty (by Department)
+                </Typography>
+                {(data.departmentLeadTime || []).filter((d) => (d.advanceTracked || 0) > 0).length === 0 ? (
+                  <Box sx={{ height: 210, display: "grid", placeItems: "center", color: "#64748B", fontSize: 13 }}>No lead-time data</Box>
+                ) : (
+                  <ResponsiveContainer width="100%" height={220}>
+                    <BarChart
+                      data={(data.departmentLeadTime || []).filter((d) => (d.advanceTracked || 0) > 0)}
+                      margin={{ top: 10, right: 12, left: -12, bottom: 20 }}
+                    >
+                      <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#E2E8F0" />
+                      <XAxis dataKey="department" tick={{ fontSize: 10, fontWeight: 700 }} interval={0} angle={-15} textAnchor="end" height={42} />
+                      <YAxis tick={{ fontSize: 10, fontWeight: 700 }} />
+                      <Tooltip formatter={(v) => [`${v} days before`, "Avg. Notice"]} />
+                      <Bar dataKey="avgDaysBefore" name="Avg Days Before" fill="#0F766E" radius={[4, 4, 0, 0]} maxBarSize={44} />
+                    </BarChart>
+                  </ResponsiveContainer>
+                )}
+              </Paper>
+
+              {/* Clickable Department-Wise Lead Time Table */}
+              <Paper elevation={0} sx={{ borderRadius: 2.5, bgcolor: "#FFFFFF", border: "1px solid #CCFBF1", overflow: "hidden" }}>
+                <TableContainer sx={{ maxHeight: 290 }}>
+                  <Table size="small" stickyHeader>
+                    <TableHead>
+                      <TableRow>
+                        <TableCell sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Department</TableCell>
+                        <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Tracked</TableCell>
+                        <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Avg Days</TableCell>
+                        <TableCell align="center" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>Min / Max</TableCell>
+                        <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>0d</TableCell>
+                        <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>1–3d</TableCell>
+                        <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>4–7d</TableCell>
+                        <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>&gt;7d</TableCell>
+                        <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>&lt;0d</TableCell>
+                        <TableCell align="right" sx={{ fontWeight: 800, bgcolor: "#F8FAFC" }}>≥3d %</TableCell>
+                      </TableRow>
+                    </TableHead>
+                    <TableBody>
+                      {(data.departmentLeadTime || []).length === 0 ? (
+                        <TableRow>
+                          <TableCell colSpan={10} align="center" sx={{ py: 4, color: "#64748B" }}>
+                            No replacement notifications found in this period.
+                          </TableCell>
+                        </TableRow>
+                      ) : (
+                        (data.departmentLeadTime || []).map((row) => (
+                          <TableRow
+                            key={row.department}
+                            hover
+                            sx={{ cursor: "pointer" }}
+                            onClick={() =>
+                              setDetailModal({
+                                open: true,
+                                kind: "leadtime",
+                                title: `${row.department} — Notification Lead Time (${row.totalReplacements} records)`,
+                                items: row.items || [],
+                              })
+                            }
+                          >
+                            <TableCell sx={{ fontWeight: 700, color: "#0F172A" }}>{row.department}</TableCell>
+                            <TableCell align="right">{row.totalReplacements}</TableCell>
+                            <TableCell align="right" sx={{ fontWeight: 900, color: "#0F766E" }}>
+                              {row.advanceTracked > 0 ? `${row.avgDaysBefore}d` : "—"}
+                            </TableCell>
+                            <TableCell align="center" sx={{ fontSize: 12, color: "#475569" }}>
+                              {row.advanceTracked > 0 ? `${row.minDaysBefore}d / ${row.maxDaysBefore}d` : "—"}
+                            </TableCell>
+                            <TableCell align="right" sx={{ color: row.sameDayCount > 0 ? "#B45309" : "#94A3B8", fontWeight: row.sameDayCount > 0 ? 700 : 400 }}>{row.sameDayCount}</TableCell>
+                            <TableCell align="right">{row.oneToThreeDaysCount}</TableCell>
+                            <TableCell align="right">{row.fourToSevenDaysCount}</TableCell>
+                            <TableCell align="right" sx={{ color: "#047857", fontWeight: row.overSevenDaysCount > 0 ? 700 : 400 }}>{row.overSevenDaysCount}</TableCell>
+                            <TableCell align="right" sx={{ color: row.postFactoCount > 0 ? "#DC2626" : "#94A3B8", fontWeight: row.postFactoCount > 0 ? 700 : 400 }}>{row.postFactoCount}</TableCell>
+                            <TableCell align="right">
+                              <Chip
+                                size="small"
+                                label={`${row.pctAdvance3Plus}%`}
+                                color={row.pctAdvance3Plus >= 50 ? "success" : "warning"}
+                                variant="outlined"
+                                sx={{ height: 20, fontSize: 10.5, fontWeight: 700 }}
+                              />
+                            </TableCell>
+                          </TableRow>
+                        ))
+                      )}
+                    </TableBody>
+                  </Table>
+                </TableContainer>
+              </Paper>
+            </Box>
+          </Paper>
+
         </Stack>
       )}
 
@@ -970,6 +1169,16 @@ export default function AdminReplacementStats({ embedded = false, refreshTrigger
                   <TableCell sx={{ fontWeight: 800 }}>Denied / On Behalf Of</TableCell>
                   <TableCell sx={{ fontWeight: 800 }}>Reason</TableCell>
                   <TableCell sx={{ fontWeight: 800 }}>Proof</TableCell>
+                </TableRow>
+              ) : detailModal.kind === "leadtime" ? (
+                <TableRow>
+                  <TableCell sx={{ fontWeight: 800 }}>Duty Date</TableCell>
+                  <TableCell sx={{ fontWeight: 800 }}>Notified On</TableCell>
+                  <TableCell align="right" sx={{ fontWeight: 800 }}>Days Before</TableCell>
+                  <TableCell sx={{ fontWeight: 800 }}>Type</TableCell>
+                  <TableCell sx={{ fontWeight: 800 }}>Replacement Employee</TableCell>
+                  <TableCell sx={{ fontWeight: 800 }}>Covered For</TableCell>
+                  <TableCell sx={{ fontWeight: 800 }}>Shift</TableCell>
                 </TableRow>
               ) : (
                 <TableRow>
@@ -1031,6 +1240,24 @@ export default function AdminReplacementStats({ embedded = false, refreshTrigger
                         "-"
                       )}
                     </TableCell>
+                  </TableRow>
+                ) : detailModal.kind === "leadtime" ? (
+                  <TableRow key={idx} hover>
+                    <TableCell>{it.date}</TableCell>
+                    <TableCell>{it.sentOn}</TableCell>
+                    <TableCell align="right">
+                      <Chip
+                        size="small"
+                        label={it.daysBefore < 0 ? `${it.daysBefore}d (Post)` : `${it.daysBefore}d`}
+                        color={it.daysBefore < 0 ? "error" : it.daysBefore === 0 ? "warning" : it.daysBefore >= 3 ? "success" : "info"}
+                        variant="outlined"
+                        sx={{ height: 20, fontSize: 10.5, fontWeight: 800 }}
+                      />
+                    </TableCell>
+                    <TableCell>{it.type}</TableCell>
+                    <TableCell>{it.employeeName} ({it.employeeId})</TableCell>
+                    <TableCell>{it.forEmployee}</TableCell>
+                    <TableCell>{it.shift}</TableCell>
                   </TableRow>
                 ) : (
                   <TableRow key={idx}>

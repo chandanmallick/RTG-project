@@ -44,7 +44,7 @@ function openLeaveFormShortcut() {
 }
 
 function _ensurePendingInputsSheet(ss) {
-  const sheet = ss.getSheetByName("Pending_Inputs") || ss.insertSheet("Pending_Inputs");
+  const sheet = ss.getSheetByName("Pending_Inputs") || ss.insertSheet("Pending_Inputs", ss.getNumSheets());
   const expected = ["Timestamp", "Email", "EmployeeID", "Action", "Date", "EndDate", "LeaveType", "Remarks", "SyncStatus", "SyncNote"];
   if (sheet.getLastRow() === 0) {
     sheet.appendRow(expected);
@@ -254,6 +254,35 @@ function doGet(e) {
   });
 }
 
+function _parseMonthTabKey_(name) {
+  const m = String(name || '').trim().match(/^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s*['’]?\s*(\d{2,4})$/i);
+  if (!m) return null;
+  const months = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+  const mo = months[m[1].toLowerCase().slice(0, 3)];
+  let yr = parseInt(m[2], 10);
+  if (yr < 100) yr += 2000;
+  return yr * 100 + mo;
+}
+
+function _sortMonthlySheetsChronologically_(ss) {
+  const sheets = ss.getSheets();
+  const monthly = [];
+  const other = [];
+  sheets.forEach((s) => {
+    const key = _parseMonthTabKey_(s.getName());
+    if (key !== null) monthly.push({ sheet: s, key: key });
+    else other.push(s);
+  });
+  if (monthly.length < 2) return;
+  monthly.sort((a, b) => a.key - b.key);
+  const ordered = monthly.map((x) => x.sheet).concat(other);
+  if (sheets.map((s) => s.getName()).join('||') === ordered.map((s) => s.getName()).join('||')) return;
+  ordered.forEach((s, idx) => {
+    ss.setActiveSheet(s);
+    ss.moveActiveSheet(idx + 1);
+  });
+}
+
 function doPost(e) {
   const body = JSON.parse((e && e.postData && e.postData.contents) || "{}");
   if (!_checkSecret((e && e.parameter) || {}, body)) {
@@ -282,7 +311,8 @@ function doPost(e) {
   if (!sheetName) return _json({ status: "error", message: "sheetName is required" });
 
   let sheet = ss.getSheetByName(sheetName);
-  if (!sheet) sheet = ss.insertSheet(sheetName);
+  if (!sheet) sheet = ss.insertSheet(sheetName, ss.getNumSheets());
+  _sortMonthlySheetsChronologically_(ss);
 
   const updates = body.updates || [];
   const days = body.days || [];

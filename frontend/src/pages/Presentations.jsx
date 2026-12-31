@@ -65,6 +65,8 @@ import {
 } from "lucide-react";
 
 import AppShell from "../components/layout/AppShell";
+import SmallWindowAnalysisSection from "../components/presentations/SmallWindowAnalysisSection";
+import NppHistoricalSection from "../components/presentations/NppHistoricalSection";
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || "/api";
 
@@ -108,6 +110,7 @@ export default function Presentations() {
   const mapInputRef = useRef(null);
   const logoInputRef = useRef(null);
 
+  const [studioSection, setStudioSection] = useState("overview"); // "overview" | "small-window"
   const [activeSlide, setActiveSlide] = useState(0); // 0..7 (consecutive All-India first!)
   const [slidePeriods, setSlidePeriods] = useState({
     0: { baseFy: "2016-17", currentFy: "2026-27", useAllTimePeaks: true },
@@ -490,11 +493,18 @@ export default function Presentations() {
               }
             : null,
           slide6: slide6Data ? { ...slide6Data, custom_logo_base64: customLogo || null } : null,
+          slide_npp: {
+            start_year: 1947,
+            end_year: 2026,
+            cap_chart_type: "area",
+            cons_chart_type: "area",
+            custom_logo_base64: customLogo || null,
+          },
         },
         { responseType: "blob" }
       );
       triggerBlobDownload(res.data, `GRID_INDIA_One_Decade_Apart_Deck_${stamp}.pptx`);
-      setNotice("Full 8-slide editable deck (.pptx) generated and downloaded!");
+      setNotice("Full 9-slide editable deck (.pptx) generated and downloaded!");
     } catch (err) {
       setError(err?.response?.data?.detail || err?.message || "Failed to generate full deck.");
     } finally {
@@ -584,18 +594,71 @@ export default function Presentations() {
                     PowerPoint Presentation Studio
                   </Typography>
                   <Chip
-                  label="8 Slides · Native Editable PPTX"
+                  label={studioSection === "overview" ? "9 Slides · Native Editable PPTX" : "2 Slides · Frequency & Diurnal"}
                   size="small"
                   sx={{ height: 22, fontSize: 11, fontWeight: 700, bgcolor: "#E8F2FC", color: "#1D70B8" }}
                 />
                 </Stack>
-                <Typography variant="body2" sx={{ color: "#64748B", mt: 0.4, fontSize: 13 }}>
-                  Preview, customize, and export any individual slide or the complete 8-slide editable deck (All-India slides 1–3 consecutive).
-                </Typography>
               </Box>
             </Stack>
 
-            <Stack direction="row" spacing={1.25} flexWrap="wrap" useFlexGap>
+            <Stack direction="row" spacing={1.25} flexWrap="wrap" useFlexGap alignItems="center">
+              <Stack
+                direction="row"
+                spacing={0.5}
+                sx={{
+                  bgcolor: "#F1F5F9",
+                  p: 0.45,
+                  borderRadius: 2.5,
+                  border: "1px solid #CBD5E1",
+                }}
+              >
+                <Button
+                  size="small"
+                  variant={studioSection === "overview" ? "contained" : "text"}
+                  onClick={() => setStudioSection("overview")}
+                  sx={{
+                    textTransform: "none",
+                    fontWeight: 800,
+                    fontSize: 12.5,
+                    borderRadius: 2,
+                    px: 1.8,
+                    whiteSpace: "nowrap",
+                    bgcolor: studioSection === "overview" ? "#133B5C" : "transparent",
+                    color: studioSection === "overview" ? "#FFFFFF" : "#475569",
+                    boxShadow: "none",
+                    "&:hover": {
+                      bgcolor: studioSection === "overview" ? "#0F2F4A" : "#E2E8F0",
+                    },
+                  }}
+                >
+                  Grid Overview Deck (9 Slides)
+                </Button>
+                <Button
+                  size="small"
+                  variant={studioSection === "small-window" ? "contained" : "text"}
+                  onClick={() => setStudioSection("small-window")}
+                  sx={{
+                    textTransform: "none",
+                    fontWeight: 800,
+                    fontSize: 12.5,
+                    borderRadius: 2,
+                    px: 1.8,
+                    whiteSpace: "nowrap",
+                    bgcolor: studioSection === "small-window" ? "#0E8A7D" : "transparent",
+                    color: studioSection === "small-window" ? "#FFFFFF" : "#475569",
+                    boxShadow: "none",
+                    "&:hover": {
+                      bgcolor: studioSection === "small-window" ? "#0B6E63" : "#E2E8F0",
+                    },
+                  }}
+                >
+                  Small Window Analysis (2 Slides)
+                </Button>
+              </Stack>
+
+              {studioSection === "overview" && (
+              <>
               <Button
                 variant="outlined"
                 onClick={() => fetchAllSlides(slidePeriods)}
@@ -609,45 +672,10 @@ export default function Presentations() {
                   borderColor: "#CBD5E1",
                   color: "#334155",
                   bgcolor: "#FFFFFF",
+                  whiteSpace: "nowrap",
                 }}
               >
                 Refresh
-              </Button>
-
-              <Button
-                variant={showEditor ? "contained" : "outlined"}
-                onClick={() => setShowEditor((v) => !v)}
-                startIcon={<Edit3 size={15} />}
-                sx={{
-                  textTransform: "none",
-                  fontWeight: 700,
-                  fontSize: 13,
-                  borderRadius: 2,
-                  ...(showEditor
-                    ? { bgcolor: "#133B5C", color: "#FFFFFF", "&:hover": { bgcolor: "#0D2B44" } }
-                    : { borderColor: "#CBD5E1", color: "#334155", bgcolor: "#FFFFFF" }),
-                }}
-              >
-                {showEditor ? "Hide Editor" : "Edit Slide"}
-              </Button>
-
-              <Button
-                variant="outlined"
-                onClick={handleDownloadActiveSlide}
-                disabled={generating || !currentSlideData}
-                startIcon={<FileDown size={15} />}
-                sx={{
-                  textTransform: "none",
-                  fontWeight: 700,
-                  fontSize: 13,
-                  borderRadius: 2,
-                  borderColor: "#03624C",
-                  color: "#03624C",
-                  bgcolor: "#FFFFFF",
-                  "&:hover": { bgcolor: "#E6F4F1", borderColor: "#03624C" },
-                }}
-              >
-                Slide {activeSlide + 1} Only
               </Button>
 
               <Button
@@ -663,12 +691,15 @@ export default function Presentations() {
                   bgcolor: "#03624C",
                   color: "#FFFFFF",
                   px: 2.4,
+                  whiteSpace: "nowrap",
                   boxShadow: "0 4px 14px rgba(3,98,76,0.28)",
                   "&:hover": { bgcolor: "#024B3A" },
                 }}
               >
-                {generating ? "Generating..." : "Download Full Deck (8 Slides)"}
+                {generating ? "Generating..." : "Download Full Deck (9 Slides)"}
               </Button>
+              </>
+              )}
             </Stack>
           </Paper>
 
@@ -688,11 +719,15 @@ export default function Presentations() {
             </Alert>
           )}
 
+          {studioSection === "small-window" ? (
+            <SmallWindowAnalysisSection customLogo={customLogo} />
+          ) : (
+          <>
           {/* ── Main Studio Grid ────────────────────────────────────────────── */}
           <Box
             sx={{
               display: "grid",
-              gridTemplateColumns: { xs: "1fr", xl: "minmax(0, 1fr) 310px" },
+              gridTemplateColumns: activeSlide === 8 ? "1fr" : { xs: "1fr", xl: "minmax(0, 1fr) 310px" },
               gap: 2.5,
               alignItems: "start",
             }}
@@ -753,6 +788,7 @@ export default function Presentations() {
                   <Tab label="6 · Cross-Border" />
                   <Tab label="7 · Frequency" />
                   <Tab label="8 · ER States" />
+                  <Tab label="9 · NPP Historical" />
                 </Tabs>
 
                 <Stack direction="row" spacing={0.8} alignItems="center">
@@ -763,6 +799,10 @@ export default function Presentations() {
                 </Stack>
               </Stack>
 
+              {activeSlide === 8 ? (
+                <NppHistoricalSection customLogo={customLogo} />
+              ) : (
+              <>
               {/* True 16:9 White Slide Canvas */}
               <Box
                 sx={{
@@ -2002,9 +2042,12 @@ export default function Presentations() {
                 </Box>
                 <Box sx={{ position: "absolute", bottom: 0, right: 0, width: "20%", height: "0.7%", bgcolor: "#00A859" }} />
               </Box>
+              </>
+              )}
             </Paper>
 
             {/* RIGHT: Sleek Controls Sidebar */}
+            {activeSlide !== 8 && (
             <Stack spacing={2}>
               <Paper elevation={0} sx={{ p: 2.25, borderRadius: 3, border: "1px solid #DCE5E2", bgcolor: "#FFFFFF" }}>
                 <Stack direction="row" alignItems="center" justifyContent="space-between" sx={{ mb: 1.75 }}>
@@ -2372,9 +2415,51 @@ export default function Presentations() {
                       Base: <strong>{slide2Data?.meta?.base_latest_date || "—"}</strong> · Curr: <strong>{slide2Data?.meta?.current_latest_date || "—"}</strong>
                     </Typography>
                   </Box>
+
+                  <Divider sx={{ my: 0.25 }} />
+
+                  <Button
+                    fullWidth
+                    variant={showEditor ? "contained" : "outlined"}
+                    onClick={() => setShowEditor((v) => !v)}
+                    startIcon={<Edit3 size={15} />}
+                    sx={{
+                      textTransform: "none",
+                      fontWeight: 700,
+                      fontSize: 13,
+                      borderRadius: 2,
+                      whiteSpace: "nowrap",
+                      ...(showEditor
+                        ? { bgcolor: "#133B5C", color: "#FFFFFF", "&:hover": { bgcolor: "#0D2B44" } }
+                        : { borderColor: "#CBD5E1", color: "#334155", bgcolor: "#FFFFFF" }),
+                    }}
+                  >
+                    {showEditor ? "Hide Editor" : "Edit Slide"}
+                  </Button>
+
+                  <Button
+                    fullWidth
+                    variant="contained"
+                    onClick={handleDownloadActiveSlide}
+                    disabled={generating || !currentSlideData}
+                    startIcon={<FileDown size={15} />}
+                    sx={{
+                      textTransform: "none",
+                      fontWeight: 700,
+                      fontSize: 13,
+                      borderRadius: 2,
+                      whiteSpace: "nowrap",
+                      bgcolor: "#133B5C",
+                      color: "#FFFFFF",
+                      "&:hover": { bgcolor: "#0D2B44" },
+                    }}
+                  >
+                    Export Slide {activeSlide + 1} Only (.pptx)
+                  </Button>
                 </Stack>
               </Paper>
             </Stack>
+            )}
           </Box>
 
           {/* ── Collapsible Active Slide Editor ─────────────────────────────── */}
@@ -2449,6 +2534,8 @@ export default function Presentations() {
               </TableContainer>
             </Paper>
           </Collapse>
+          </>
+          )}
         </Box>
       </Box>
     </AppShell>

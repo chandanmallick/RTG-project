@@ -10,6 +10,7 @@ from crew_legacy.api.mail_settings import router as mail_settings_router
 from crew_legacy.api.notification_api import router as notification_router
 from crew_legacy.api.profile import router as profile_router
 from crew_legacy.api.replacement import router as replacement_router
+from crew_legacy.api.replacement_stack_api import router as replacement_stack_router
 from crew_legacy.api.roster_api import router as roster_router
 from crew_legacy.api.training_assignment import router as training_assignment_router
 from crew_legacy.api.training_holiday_api import router as training_holiday_router
@@ -33,6 +34,7 @@ router.include_router(mail_settings_router, prefix="/admin/mail-settings")
 router.include_router(notification_router, prefix="/notifications")
 router.include_router(profile_router, prefix="/profile")
 router.include_router(replacement_router, prefix="/replacement")
+router.include_router(replacement_stack_router)
 router.include_router(roster_router, prefix="/roster")
 router.include_router(training_assignment_router, prefix="/training-assign")
 router.include_router(training_holiday_router, prefix="/Training_holiday")

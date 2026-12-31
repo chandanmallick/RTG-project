@@ -32,6 +32,7 @@ import {
   Download,
   RefreshCw,
   Save,
+  Shuffle,
   Sparkles,
   Users,
 } from "lucide-react";
@@ -81,6 +82,8 @@ export default function MorningPresentationRoster() {
   const [month, setMonth] = useState(monthValue());
   const [blocks, setBlocks] = useState([]);
   const [cycleStateAfter, setCycleStateAfter] = useState({});
+  const [cycleMeta, setCycleMeta] = useState(null);
+  const [recentHistory, setRecentHistory] = useState([]);
   const [status, setStatus] = useState("");
   const [loading, setLoading] = useState(true);
   const [working, setWorking] = useState(false);
@@ -144,11 +147,28 @@ export default function MorningPresentationRoster() {
 
   const loadRoster = async (selectedMonth) => {
     try {
-      const response = await api.get(`/presentation-roster/${selectedMonth}`);
+      const response = await api.get(`/presentation-roster/${selectedMonth}`, {
+        params: { autoPreview: true },
+      });
       const roster = response.data?.roster;
-      setBlocks(groupEntries(roster?.entries || []));
-      setCycleStateAfter(roster?.cycleStateAfter || {});
-      setStatus(roster?.status || "");
+      const preview = response.data?.preview;
+      setRecentHistory(response.data?.recentHistory || []);
+      if (roster) {
+        setBlocks(groupEntries(roster.entries || []));
+        setCycleStateAfter(roster.cycleStateAfter || {});
+        setCycleMeta(null);
+        setStatus(roster.status || "DRAFT");
+      } else if (preview) {
+        setBlocks(groupEntries(preview.entries || []));
+        setCycleStateAfter(preview.cycleStateAfter || {});
+        setCycleMeta(preview.cycleMeta || null);
+        setStatus("PREVIEW");
+      } else {
+        setBlocks([]);
+        setCycleStateAfter({});
+        setCycleMeta(null);
+        setStatus("");
+      }
     } catch (error) {
       setNotice({ severity: "error", text: error.response?.data?.detail || "Saved roster could not be loaded." });
     }
@@ -194,12 +214,50 @@ export default function MorningPresentationRoster() {
   }, [blocks, holidays, month]);
 
   const useEligiblePool = () => {
-    setDraft((current) => ({
-      ...current,
-      participantIds: eligibleEmployees.map((item) => item.id),
-      excludedIds: (current.excludedIds || []).filter((id) =>
-        eligibleEmployees.some((item) => item.id === id)),
-    }));
+    setDraft((current) => {
+      const nextIds = eligibleEmployees.map((item) => item.id);
+      const nextIdSet = new Set(nextIds);
+      const prevParticipantSet = new Set(current.participantIds || []);
+      const prevExcluded = (current.excludedIds || []).filter((id) => nextIdSet.has(id));
+      const newJeIds = eligibleEmployees
+        .filter((item) => !prevParticipantSet.has(item.id) && item.isJuniorEngineer)
+        .map((item) => item.id);
+      return {
+        ...current,
+        participantIds: nextIds,
+        excludedIds: [...new Set([...prevExcluded, ...newJeIds])],
+      };
+    });
+  };
+
+  const resetDefaultExclusions = () => {
+    setDraft((current) => {
+      const pSet = new Set(current.participantIds || []);
+      const defaultSet = new Set(setup?.defaultExcludedIds || []);
+      const ids = employees
+        .filter((item) => pSet.has(item.id) && (item.isJuniorEngineer || defaultSet.has(item.id) || item.id === "00307"))
+        .map((item) => item.id);
+      return { ...current, excludedIds: ids };
+    });
+    setNotice({ severity: "info", text: "Exclusions reset to default (Junior Engineers + Sharad Kumar Yadav). Click Save cycle to persist." });
+  };
+
+  const shuffleBlocks = () => {
+    setBlocks((current) => {
+      if (current.length < 2) return current;
+      const people = current.map((b) => ({
+        employeeId: b.employeeId,
+        employeeName: b.employeeName,
+        designation: b.designation,
+        department: b.department,
+      }));
+      for (let i = people.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [people[i], people[j]] = [people[j], people[i]];
+      }
+      return current.map((b, idx) => ({ ...b, ...people[idx], manual: true }));
+    });
+    setNotice({ severity: "info", text: "Monthly two-day assignments shuffled. Review and Save draft or Publish." });
   };
 
   const moveParticipant = (index, direction) => {
@@ -246,8 +304,9 @@ export default function MorningPresentationRoster() {
       });
       setBlocks(groupEntries(response.data.entries));
       setCycleStateAfter(response.data.cycleStateAfter || {});
+      setCycleMeta(response.data.cycleMeta || null);
       setStatus("DRAFT");
-      setNotice({ severity: "success", text: "Monthly two-working-day cycle generated. You can now shift any block manually." });
+      setNotice({ severity: "success", text: "Circular roster generated using the last 2 months' history. You can shuffle or adjust any block manually." });
     } catch (error) {
       setNotice({ severity: "error", text: error.response?.data?.detail || error.message || "Roster could not be generated." });
     } finally {
@@ -438,7 +497,10 @@ export default function MorningPresentationRoster() {
               ))}
             </Select>
           </FormControl>
-          <Button onClick={useEligiblePool} variant="outlined" startIcon={<RefreshCw size={16} />} sx={{ minHeight: 40, fontWeight: 900 }}>Apply filters</Button>
+          <Stack direction="row" spacing={1}>
+            <Button onClick={useEligiblePool} variant="outlined" startIcon={<RefreshCw size={16} />} sx={{ minHeight: 40, fontWeight: 900, whiteSpace: "nowrap" }}>Apply filters</Button>
+            <Button onClick={resetDefaultExclusions} variant="outlined" color="warning" sx={{ minHeight: 40, fontWeight: 800, whiteSpace: "nowrap", fontSize: 12 }}>Default Excl. (JE)</Button>
+          </Stack>
         </Box>
         <Stack direction="row" alignItems="center" mt={1}>
           <Checkbox
@@ -454,7 +516,12 @@ export default function MorningPresentationRoster() {
             <Box key={employee.id} sx={{ display: "grid", gridTemplateColumns: "42px minmax(0,1fr) auto auto auto", alignItems: "center", gap: .7, p: .8, border: "1px solid #D7E9E3", borderRadius: 2, background: excluded.has(employee.id) ? "#F8FAFC" : "#F1FBF7", opacity: excluded.has(employee.id) ? .65 : 1 }}>
               <Chip label={index + 1} size="small" sx={{ fontWeight: 900, color: "#0057B7" }} />
               <Box sx={{ minWidth: 0 }}>
-                <Typography noWrap sx={{ fontSize: 12.5, fontWeight: 900 }}>{employee.name}</Typography>
+                <Stack direction="row" spacing={0.6} alignItems="center">
+                  <Typography noWrap sx={{ fontSize: 12.5, fontWeight: 900 }}>{employee.name}</Typography>
+                  {employee.isJuniorEngineer && (
+                    <Chip size="small" label="JE" sx={{ height: 17, fontSize: 10, fontWeight: 900, bgcolor: "#FEF3C7", color: "#92400E" }} />
+                  )}
+                </Stack>
                 <Typography noWrap sx={{ fontSize: 10.5, color: "#64748B" }}>{employee.designation} · {(employee.departments || []).join(", ") || "Department not mapped"}</Typography>
               </Box>
               <IconButton size="small" onClick={() => moveParticipant(index, -1)} disabled={index === 0}><ArrowUp size={15} /></IconButton>
@@ -478,13 +545,67 @@ export default function MorningPresentationRoster() {
             <Stack direction="row" alignItems="center" spacing={1}><CalendarDays size={18} color="#0057B7" /><Typography sx={{ fontWeight: 950 }}>Monthly assignments</Typography></Stack>
             <Typography sx={{ mt: .3, color: "#64748B", fontSize: 11.5 }}>Use arrows to shift complete two-day blocks, or select a different employee for a requested manual change.</Typography>
           </Box>
-          <Stack direction="row" spacing={1}>
+          <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
             <Button onClick={generate} disabled={working || !participants.length} variant="outlined" startIcon={<Sparkles size={16} />} sx={{ fontWeight: 900 }}>Generate month</Button>
+            <Button onClick={shuffleBlocks} disabled={working || blocks.length < 2} variant="outlined" startIcon={<Shuffle size={16} />} sx={{ fontWeight: 900 }}>Shuffle</Button>
             <Button onClick={downloadSnapshot} disabled={working || !blocks.length} variant="outlined" startIcon={<Download size={16} />} sx={{ fontWeight: 900 }}>Download snapshot</Button>
             <Button onClick={() => saveRoster(false)} disabled={working || !blocks.length} variant="outlined" startIcon={<Save size={16} />} sx={{ fontWeight: 900 }}>Save draft</Button>
             <Button onClick={() => saveRoster(true)} disabled={working || !blocks.length} variant="contained" color="success" startIcon={<CheckCircle2 size={16} />} sx={{ fontWeight: 900 }}>Publish</Button>
           </Stack>
         </Box>
+
+        {(cycleMeta || recentHistory.length > 0) && (
+          <Box sx={{ px: 2, py: 1.1, bgcolor: "#FFFBEB", borderTop: "1px solid #FDE68A", borderBottom: "1px solid #FDE68A" }}>
+            <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap alignItems="center">
+              <Typography sx={{ fontSize: 11.5, fontWeight: 900, color: "#92400E" }}>
+                Circular Lookback (Last 2 Months):
+              </Typography>
+              {(cycleMeta?.monthsSummary || recentHistory).map((m) => (
+                <Chip
+                  key={m.month}
+                  size="small"
+                  label={`${m.month}: ${m.uniquePresenters} presenters · Last: ${m.lastEmployeeName || "-"}`}
+                  sx={{ height: 22, fontSize: 11, fontWeight: 800, bgcolor: "#FEF3C7", color: "#78350F" }}
+                />
+              ))}
+              {cycleMeta && (
+                <>
+                  <Chip
+                    size="small"
+                    label={`Active Pool: ${cycleMeta.activePoolSize} · Needed: ${cycleMeta.slotsNeeded ?? "-"}`}
+                    sx={{ height: 22, fontSize: 11, fontWeight: 800, bgcolor: "#DBEAFE", color: "#1E40AF" }}
+                  />
+                  {cycleMeta.carryoverEmployeeName && (
+                    <Chip
+                      size="small"
+                      label={`Carryover (1d): ${cycleMeta.carryoverEmployeeName}`}
+                      sx={{ height: 22, fontSize: 11, fontWeight: 800, bgcolor: "#DCFCE7", color: "#166534" }}
+                    />
+                  )}
+                  {(cycleMeta.autoDeferredFromMMinus1 || []).length > 0 && (
+                    <Chip
+                      size="small"
+                      label={`Auto-deferred (end of M-1): ${cycleMeta.autoDeferredFromMMinus1.map((x) => x.name.split(" ")[0]).join(", ")}`}
+                      sx={{ height: 22, fontSize: 11, fontWeight: 800, bgcolor: "#FFE4E6", color: "#9F1239" }}
+                    />
+                  )}
+                  <Chip
+                    size="small"
+                    label={cycleMeta.repeatedSlotsCount === 0 ? "0 repeats before cycle completion" : `${cycleMeta.repeatedSlotsCount} wrap-around slot(s) (oldest first)`}
+                    sx={{ height: 22, fontSize: 11, fontWeight: 800, bgcolor: cycleMeta.repeatedSlotsCount === 0 ? "#DCFCE7" : "#F3E8FF", color: cycleMeta.repeatedSlotsCount === 0 ? "#166534" : "#6B21A8" }}
+                  />
+                </>
+              )}
+              {status === "PREVIEW" && (
+                <Chip
+                  size="small"
+                  label="Auto-loaded M+1 Preview — verify & Publish"
+                  sx={{ height: 22, fontSize: 11, fontWeight: 900, bgcolor: "#E0F2FE", color: "#0369A1" }}
+                />
+              )}
+            </Stack>
+          </Box>
+        )}
 
         <TableContainer>
           <Table size="small" data-crew-table-tools="off">

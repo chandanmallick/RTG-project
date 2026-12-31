@@ -197,6 +197,7 @@ export default function TopNavbar() {
     location.pathname === "/admin/psp-settings" ||
     location.pathname === "/admin/user-access" ||
     location.pathname === "/admin/mail-settings" ||
+    location.pathname === "/admin/pool-settings" ||
     location.pathname === "/admin/audit-trail" ||
     location.pathname === "/admin/past-comp-off";
 
@@ -886,6 +887,16 @@ export default function TopNavbar() {
                     iconBg="#EAF2FF"
                     path="/admin/mail-settings"
                     active={location.pathname === "/admin/mail-settings"}
+                    onClick={handleNavigate}
+                  />
+                  <DropdownItem
+                    title="Pool & Leave Settings"
+                    description="Logic, manual vs auto live mode & leave approval rules"
+                    icon={Settings}
+                    iconColor="#03624C"
+                    iconBg="#ECFDF5"
+                    path="/admin/pool-settings"
+                    active={location.pathname === "/admin/pool-settings"}
                     onClick={handleNavigate}
                   />
                   <DropdownItem

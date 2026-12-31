@@ -180,6 +180,7 @@ def list_events(include_past=Query(True), user=Depends(get_authenticated_user)):
             "departmentIds": list(scope),
             "departmentNames": item.get("departmentNames", []),
             "leaveBlocked": item.get("leaveBlocked", True),
+            "negativeMarking": bool(item.get("negativeMarking", True)),
             "rosterCommitted": bool(item.get("rosterCommitted", False)),
             "rosterCommittedAt": item.get("rosterCommittedAt").strftime("%Y-%m-%d %H:%M") if item.get("rosterCommittedAt") else None,
             "rosterCommittedBy": item.get("rosterCommittedBy"),
@@ -207,7 +208,8 @@ def mark_event(data: dict, user=Depends(get_authenticated_user)):
     scope = list(dict.fromkeys(raw_scope))
     require_scope(user, scope)
     names = {item["id"]: item["name"] for item in event_access(user)["departments"]}
-    result = system_settings_collection.insert_one({"type": "leave_block", "active": True, "leaveBlocked": False, "title": title, "reason": reason, "startDate": start, "endDate": end, "submissionDeadline": deadline, "departmentIds": scope, "departmentNames": [names[value] for value in scope], "createdBy": str(user.get("employeeId")), "createdOn": datetime.utcnow()})
+    negative_marking = bool(data.get("negativeMarking", True))
+    result = system_settings_collection.insert_one({"type": "leave_block", "active": True, "leaveBlocked": False, "negativeMarking": negative_marking, "title": title, "reason": reason, "startDate": start, "endDate": end, "submissionDeadline": deadline, "departmentIds": scope, "departmentNames": [names[value] for value in scope], "createdBy": str(user.get("employeeId")), "createdOn": datetime.utcnow()})
     return {"id": str(result.inserted_id), "message": "Event announced; leave applications remain open"}
 
 
@@ -219,6 +221,27 @@ def block_event(event_id: str, data: dict, user=Depends(get_authenticated_user))
         raise HTTPException(400, "blocked must be true or false")
     system_settings_collection.update_one({"_id": item["_id"], "type": "leave_block"}, {"$set": {"leaveBlocked": data["blocked"]}, "$push": {"eventAudit": {"blocked": data["blocked"], "actor": str(user.get("employeeId")), "at": datetime.utcnow()}}})
     return {"message": "No leave application in this period" if data["blocked"] else "Leave applications reopened; event remains announced"}
+
+
+@router.put("/{event_id}/negative-marking")
+def toggle_event_negative_marking(event_id: str, data: dict, user=Depends(get_authenticated_user)):
+    item = event_document(event_id)
+    require_scope(user, item.get("departmentIds") or [])
+    if not isinstance(data.get("negativeMarking"), bool):
+        raise HTTPException(400, "negativeMarking must be true or false")
+    flag = data["negativeMarking"]
+    system_settings_collection.update_one(
+        {"_id": item["_id"], "type": "leave_block"},
+        {
+            "$set": {"negativeMarking": flag},
+            "$push": {"eventAudit": {"negativeMarking": flag, "actor": str(user.get("employeeId")), "at": datetime.utcnow()}},
+        },
+    )
+    return {
+        "success": True,
+        "negativeMarking": flag,
+        "message": "Marked as Crunch Period (Yes)" if flag else "Marked as Crunch Period (No)",
+    }
 
 
 @router.put("/{event_id}/commit-roster")
@@ -523,6 +546,16 @@ def get_special_roster_matrix(
                 req_flag = False  # General shift persons do not require replacement
 
             is_covered = bool(l.get("replacementAssigned") or l.get("replacement"))
+            rep_obj = l.get("replacement")
+            if isinstance(rep_obj, dict) and rep_obj.get("employeeId"):
+                rep_eid = str(rep_obj.get("employeeId") or "").strip()
+                rep_grp = str(rep_obj.get("groupName") or "").strip()
+                if not rep_grp or rep_grp.lower() == "none":
+                    rep_daily_doc = daily_by_emp_date.get((rep_eid, ldate)) or {}
+                    rep_orig_grp = str((rep_daily_doc.get("replacementOriginal") or {}).get("groupName") or "").strip()
+                    resolved_rep_grp = rep_orig_grp or emp_to_group.get(rep_eid, "")
+                    if resolved_rep_grp:
+                        rep_obj = {**rep_obj, "groupName": resolved_rep_grp}
 
             entry = {
                 "employeeId": eid,
@@ -541,7 +574,7 @@ def get_special_roster_matrix(
                 "replacementRequired": req_flag,
                 "replacementMarked": is_marked_for_rep,
                 "replacementAssigned": is_covered,
-                "replacement": l.get("replacement"),
+                "replacement": rep_obj,
             }
             grid[ldate]["Leave"].append(entry)
             if req_flag:
@@ -2861,6 +2894,7 @@ def _perform_delete_daily_assignment(
     proof_meta: Optional[dict] = None,
     on_behalf_of_id: Optional[str] = None,
     is_admin_routine_delete: bool = False,
+    permanent_no_record: bool = False,
 ):
     """
     Remove or revert a misfired, replacement, Acting SIC, or additional manpower duty assignment for an employee on a given date.
@@ -3126,60 +3160,69 @@ def _perform_delete_daily_assignment(
         except Exception:
             pass
 
-    # 5c. Record cancellation/exclusion in duty_denial_collection so candidate is excluded for this date
-    from crew_legacy.database.database_mongo import duty_denial_collection
-    ob_id = str(on_behalf_of_id or "").strip()
-    ob_meta = None
-    if ob_id:
-        ob_doc = employee_collection.find_one({"$or": [{"userId": ob_id}, {"employeeId": ob_id}]}) or {}
-        ob_meta = {
-            "employeeId": ob_id,
-            "name": ob_doc.get("name") or ob_id,
-            "department": ob_doc.get("department") or "-",
-            "role": "Reporting/HOD Officer",
+    from crew_legacy.database.database_mongo import duty_denial_collection, duty_switch_collection
+    if permanent_no_record:
+        # Completely remove denial, notification, switch audit & lastDutySwitch marker so no record remains
+        duty_denial_collection.delete_many({"employeeId": emp_id, "date": d_date})
+        duty_switch_collection.delete_many({"employeeId": emp_id, "date": d_date})
+        duty_notification_collection.delete_many({"employeeId": emp_id, "date": d_date})
+        employee_daily_collection.update_many(
+            {"employeeId": emp_id, "date": d_date},
+            {"$unset": {"lastDutySwitch": ""}},
+        )
+    else:
+        # 5c. Record cancellation/exclusion in duty_denial_collection so candidate is excluded for this date
+        ob_id = str(on_behalf_of_id or "").strip()
+        ob_meta = None
+        if ob_id:
+            ob_doc = employee_collection.find_one({"$or": [{"userId": ob_id}, {"employeeId": ob_id}]}) or {}
+            ob_meta = {
+                "employeeId": ob_id,
+                "name": ob_doc.get("name") or ob_id,
+                "department": ob_doc.get("department") or "-",
+                "role": "Reporting/HOD Officer",
+            }
+        denial_set = {
+            "employeeId": emp_id,
+            "employeeName": (daily or {}).get("name") or emp_meta.get("name") or emp_id,
+            "date": d_date,
+            "shift": shift or ((daily or {}).get("assignedDuty") if daily else "Shift"),
+            "reason": denial_reason,
+            "deniedBy": ob_id if ob_id else actor,
+            "deniedByName": ob_meta["name"] if ob_meta else (user.get("name") or actor),
+            "deniedByRole": "Reporting/HOD Officer" if ob_meta else actor_role,
+            "actedByAdmin": actor if actor_role == "Administrator" else None,
+            "onBehalfOf": ob_meta,
+            "isAdminRoutineDelete": bool(is_admin_routine_delete or (actor_role == "Administrator" and not ob_id)),
+            "createdAt": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
+            "isInPeriod": True,
+            "status": "Denied by Admin" if actor_role == "Administrator" else "Canceled / Excluded",
+            "proofAttached": bool(proof_meta),
         }
-    denial_set = {
-        "employeeId": emp_id,
-        "employeeName": (daily or {}).get("name") or emp_meta.get("name") or emp_id,
-        "date": d_date,
-        "shift": shift or ((daily or {}).get("assignedDuty") if daily else "Shift"),
-        "reason": denial_reason,
-        "deniedBy": ob_id if ob_id else actor,
-        "deniedByName": ob_meta["name"] if ob_meta else (user.get("name") or actor),
-        "deniedByRole": "Reporting/HOD Officer" if ob_meta else actor_role,
-        "actedByAdmin": actor if actor_role == "Administrator" else None,
-        "onBehalfOf": ob_meta,
-        "isAdminRoutineDelete": bool(is_admin_routine_delete or (actor_role == "Administrator" and not ob_id)),
-        "createdAt": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
-        "isInPeriod": True,
-        "status": "Denied by Admin" if actor_role == "Administrator" else "Canceled / Excluded",
-        "proofAttached": bool(proof_meta),
-    }
-    if proof_meta:
-        denial_set["proofFile"] = proof_meta
-    duty_denial_collection.update_one(
-        {"employeeId": emp_id, "date": d_date},
-        {"$set": denial_set},
-        upsert=True,
-    )
+        if proof_meta:
+            denial_set["proofFile"] = proof_meta
+        duty_denial_collection.update_one(
+            {"employeeId": emp_id, "date": d_date},
+            {"$set": denial_set},
+            upsert=True,
+        )
 
-    # 6. Audit entry in duty_switch_collection
-    from crew_legacy.database.database_mongo import duty_switch_collection
-    switch_doc = {
-        "switchId": str(uuid.uuid4()),
-        "date": d_date,
-        "employeeId": emp_id,
-        "employeeName": (daily or {}).get("name") or emp_meta.get("name") or emp_id,
-        "direction": "delete_assignment",
-        "reason": effective_reason,
-        "changedBy": actor,
-        "changedOn": datetime.utcnow(),
-        "source": "Matrix Delete Assignment Action (Denied by Admin)" if actor_role == "Administrator" else "Matrix Delete Assignment Action",
-        "proofAttached": bool(proof_meta),
-    }
-    if proof_meta:
-        switch_doc["proofFile"] = proof_meta
-    duty_switch_collection.insert_one(switch_doc)
+        # 6. Audit entry in duty_switch_collection
+        switch_doc = {
+            "switchId": str(uuid.uuid4()),
+            "date": d_date,
+            "employeeId": emp_id,
+            "employeeName": (daily or {}).get("name") or emp_meta.get("name") or emp_id,
+            "direction": "delete_assignment",
+            "reason": effective_reason,
+            "changedBy": actor,
+            "changedOn": datetime.utcnow(),
+            "source": "Matrix Delete Assignment Action (Denied by Admin)" if actor_role == "Administrator" else "Matrix Delete Assignment Action",
+            "proofAttached": bool(proof_meta),
+        }
+        if proof_meta:
+            switch_doc["proofFile"] = proof_meta
+        duty_switch_collection.insert_one(switch_doc)
 
     # 7. Recalculate sequential pointers so deleted/misfired duties never leave pointers stranded
     try:
@@ -3192,7 +3235,7 @@ def _perform_delete_daily_assignment(
     try:
         from crew_legacy.services.replacement_roster_service import get_candidate_cycle_rejections
         r_chk = get_candidate_cycle_rejections(emp_id)
-        if int(r_chk.get("count") or 0) >= 3:
+        if not permanent_no_record and int(r_chk.get("count") or 0) >= 3:
             emp_disp = (daily or {}).get("name") or emp_meta.get("name") or emp_id
             rej_alert_info = {
                 "threeRejectionAlert": True,
@@ -3239,9 +3282,13 @@ async def delete_daily_assignment_with_proof(
     reason: str = Form(""),
     onBehalfOfEmployeeId: str = Form(""),
     isAdminRoutineDelete: str = Form(""),
+    permanentNoRecord: str = Form(""),
     file: UploadFile = File(None),
     user=Depends(get_authenticated_user),
 ):
+    perm_flag = str(permanentNoRecord or "").strip().lower() in {"true", "1", "yes"}
+    if perm_flag and not is_admin(user):
+        raise HTTPException(403, "Only Administrator can permanently delete with no record.")
     proof_meta = None
     if file and file.filename:
         orig_name = Path(file.filename).name
@@ -3276,6 +3323,7 @@ async def delete_daily_assignment_with_proof(
         proof_meta=proof_meta,
         on_behalf_of_id=str(onBehalfOfEmployeeId or "").strip() or None,
         is_admin_routine_delete=(str(isAdminRoutineDelete or "").strip().lower() in {"true", "1", "yes"}),
+        permanent_no_record=perm_flag,
     )
 
 

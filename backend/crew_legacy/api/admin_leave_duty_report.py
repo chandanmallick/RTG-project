@@ -176,6 +176,7 @@ def _special_events_in_range(start_date: str, end_date: str) -> list[dict]:
             "endDate": ev_end,
             "active": bool(item.get("active", True)),
             "leaveBlocked": bool(item.get("leaveBlocked", True)),
+            "negativeMarking": bool(item.get("negativeMarking", True)),
             "departmentIds": {str(x) for x in (item.get("departmentIds") or []) if _clean(x)},
             "departmentNames": item.get("departmentNames") or [],
         })
@@ -226,6 +227,7 @@ def get_admin_leave_duty_report(
         return True
 
     events = _special_events_in_range(start, end)
+    negative_marking_events = [ev for ev in events if ev.get("negativeMarking", True)]
     holidays = {
         _clean(h.get("date")): _clean(h.get("holidayName") or h.get("name") or "Holiday")
         for h in holiday_master_collection.find(
@@ -250,7 +252,7 @@ def get_admin_leave_duty_report(
         lv_date = _clean(lv.get("date"))
         emp_info = employees.get(eid, {})
         rep = lv.get("replacement") if isinstance(lv.get("replacement"), dict) else {}
-        matched_evs = _matching_events(lv_date, emp_info, events)
+        matched_evs = _matching_events(lv_date, emp_info, negative_marking_events)
         row = {
             "id": str(lv["_id"]),
             "date": lv_date,
@@ -596,6 +598,7 @@ def get_admin_leave_duty_report(
                 "endDate": ev["endDate"],
                 "active": ev["active"],
                 "leaveBlocked": ev["leaveBlocked"],
+                "negativeMarking": bool(ev.get("negativeMarking", True)),
                 "departmentNames": ev["departmentNames"],
             }
             for ev in events
@@ -821,6 +824,83 @@ def get_admin_replacement_support_stats(
             "shift": f"{shift_lbl or '-'} ({rmeta['name']})",
         })
 
+    # --- Lead-Time Tracking (days before duty date replacement notification was sent) ---
+    lead_time_by_dept: dict[str, dict] = {}
+    lead_time_all_days: list[int] = []
+
+    def _to_date_obj(raw_ts):
+        if raw_ts is None:
+            return None
+        if isinstance(raw_ts, datetime):
+            return raw_ts.date()
+        txt = _clean(raw_ts)
+        if not txt:
+            return None
+        for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+            try:
+                return datetime.strptime(txt[:len(fmt) + 2].replace("Z", "")[:19] if "T" in fmt else txt[:10], fmt).date()
+            except Exception:
+                continue
+        return None
+
+    def _record_lead_time(
+        rid: str,
+        r_name: str,
+        duty_date_str: str,
+        sent_raw,
+        kind: str,
+        for_name: str,
+        shift_lbl: str,
+    ):
+        sent_dt = _to_date_obj(sent_raw)
+        duty_dt = _to_date_obj(duty_date_str)
+        if not sent_dt or not duty_dt:
+            return
+        days_before = (duty_dt - sent_dt).days
+        # Guard against obviously corrupt dates (>365d ahead or <-180d)
+        if days_before > 365 or days_before < -180:
+            return
+        rmeta = _emp_meta(rid, r_name)
+        dept = rmeta["department"]
+        lead_time_all_days.append(days_before)
+        entry = lead_time_by_dept.setdefault(dept, {
+            "department": dept,
+            "days": [],
+            "leaveCount": 0,
+            "trainingCount": 0,
+            "postFactoCount": 0,
+            "sameDayCount": 0,
+            "oneToThreeDaysCount": 0,
+            "fourToSevenDaysCount": 0,
+            "overSevenDaysCount": 0,
+            "items": [],
+        })
+        entry["days"].append(days_before)
+        if kind == "Leave":
+            entry["leaveCount"] += 1
+        else:
+            entry["trainingCount"] += 1
+        if days_before < 0:
+            entry["postFactoCount"] += 1
+        elif days_before == 0:
+            entry["sameDayCount"] += 1
+        elif days_before <= 3:
+            entry["oneToThreeDaysCount"] += 1
+        elif days_before <= 7:
+            entry["fourToSevenDaysCount"] += 1
+        else:
+            entry["overSevenDaysCount"] += 1
+        entry["items"].append({
+            "date": duty_date_str,
+            "sentOn": sent_dt.strftime("%Y-%m-%d"),
+            "daysBefore": days_before,
+            "type": kind,
+            "employeeId": rid,
+            "employeeName": rmeta["name"],
+            "forEmployee": for_name,
+            "shift": shift_lbl or "-",
+        })
+
     for lv in leaves:
         eid = _clean(lv.get("employeeId"))
         d_str = _clean(lv.get("date"))[:10]
@@ -833,6 +913,15 @@ def get_admin_replacement_support_stats(
         rep = lv.get("replacement") or lv.get("replacementEmployee") or {}
         rid = _clean(rep.get("employeeId"))
         if rid:
+            _record_lead_time(
+                rid,
+                _clean(rep.get("name")),
+                d_str,
+                rep.get("assignedOn") or lv.get("updatedOn") or lv.get("createdOn"),
+                "Leave",
+                _clean(lv.get("name") or eid),
+                _clean(rep.get("assignedDuty") or lv.get("assignedDuty") or lv.get("shift") or ""),
+            )
             if _is_in_shift_group_on(rid, d_str, shift_periods):
                 leave_rep_other_shift += 1
                 _record_other_shift_breakup(rid, "Leave", _clean(lv.get("assignedDuty") or lv.get("shift") or daily_rep_shift_map.get((rid, d_str)) or ""))
@@ -885,6 +974,23 @@ def get_admin_replacement_support_stats(
             rid = _clean(rep.get("employeeId"))
             has_rep_flag = bool(tr.get("replacementRequired")) or (d_str in req_dates_set) or (d_str in rep_by_date)
             if rid and has_rep_flag:
+                tr_hist = tr.get("replacementDecisionHistory") or []
+                tr_sent = (
+                    rep.get("assignedOn")
+                    or (tr_hist[-1].get("decidedOn") or tr_hist[-1].get("timestamp") or tr_hist[-1].get("date") if tr_hist and isinstance(tr_hist[-1], dict) else None)
+                    or tr.get("approvedOn")
+                    or tr.get("updatedOn")
+                    or tr.get("createdOn")
+                )
+                _record_lead_time(
+                    rid,
+                    _clean(rep.get("name")),
+                    d_str,
+                    tr_sent,
+                    "Training",
+                    _clean(tr.get("employeeName") or eid),
+                    _clean(duty_by_date.get(d_str) or tr.get("workflowKind") or "Training"),
+                )
                 if _is_in_shift_group_on(rid, d_str, shift_periods):
                     tr_rep_other_shift += 1
                     _record_other_shift_breakup(rid, "Training", _clean(duty_by_date.get(d_str) or tr.get("workflowKind") or ""))
@@ -1126,6 +1232,48 @@ def get_admin_replacement_support_stats(
     ]
     other_shift_group_list = sorted(other_shift_by_group.values(), key=lambda x: (-x["totalCount"], x["groupName"]))
 
+    department_lead_time = []
+    for entry in lead_time_by_dept.values():
+        dlist = entry["days"]
+        adv_list = [v for v in dlist if v >= 0]
+        tot = len(dlist)
+        adv_tot = len(adv_list)
+        adv3 = sum(1 for v in adv_list if v >= 3)
+        entry["items"].sort(key=lambda x: x["date"], reverse=True)
+        department_lead_time.append({
+            "department": entry["department"],
+            "totalReplacements": tot,
+            "advanceTracked": adv_tot,
+            "postFactoCount": entry["postFactoCount"],
+            "leaveCount": entry["leaveCount"],
+            "trainingCount": entry["trainingCount"],
+            "avgDaysBefore": round(sum(adv_list) / adv_tot, 1) if adv_tot > 0 else 0.0,
+            "minDaysBefore": min(adv_list) if adv_tot > 0 else 0,
+            "maxDaysBefore": max(adv_list) if adv_tot > 0 else 0,
+            "sameDayCount": entry["sameDayCount"],
+            "oneToThreeDaysCount": entry["oneToThreeDaysCount"],
+            "fourToSevenDaysCount": entry["fourToSevenDaysCount"],
+            "overSevenDaysCount": entry["overSevenDaysCount"],
+            "pctAdvance3Plus": round((adv3 / adv_tot) * 100.0, 1) if adv_tot > 0 else 0.0,
+            "items": entry["items"],
+        })
+    department_lead_time.sort(key=lambda x: (-x["advanceTracked"], -x["totalReplacements"], x["department"]))
+
+    adv_all = [v for v in lead_time_all_days if v >= 0]
+    tot_lt = len(lead_time_all_days)
+    adv_lt = len(adv_all)
+    lead_time_summary = {
+        "totalTracked": tot_lt,
+        "advanceTracked": adv_lt,
+        "postFactoCount": sum(1 for v in lead_time_all_days if v < 0),
+        "avgDaysBefore": round(sum(adv_all) / adv_lt, 1) if adv_lt > 0 else 0.0,
+        "minDaysBefore": min(adv_all) if adv_lt > 0 else 0,
+        "maxDaysBefore": max(adv_all) if adv_lt > 0 else 0,
+        "sameDayCount": sum(1 for v in lead_time_all_days if v == 0),
+        "overSevenDaysCount": sum(1 for v in lead_time_all_days if v > 7),
+        "pctAdvance3Plus": round((sum(1 for v in adv_all if v >= 3) / adv_lt) * 100.0, 1) if adv_lt > 0 else 0.0,
+    }
+
     return {
         "startDate": start,
         "endDate": end,
@@ -1176,6 +1324,8 @@ def get_admin_replacement_support_stats(
             [v for v in leaderboard_map.values() if v["source"] == "Shift"],
             key=lambda x: (-x["totalCount"], x["name"]),
         )[:25],
+        "leadTimeSummary": lead_time_summary,
+        "departmentLeadTime": department_lead_time,
     }
 
 

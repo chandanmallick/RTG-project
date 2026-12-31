@@ -15,6 +15,7 @@ from pptx import Presentation
 from pptx.chart.data import CategoryChartData
 from pptx.dml.color import RGBColor
 from pptx.enum.chart import XL_CHART_TYPE, XL_LABEL_POSITION, XL_LEGEND_POSITION
+from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.oxml.ns import qn
 from pptx.util import Inches, Pt
@@ -60,6 +61,32 @@ def _extract_solar_wind_gw(doc: Dict[str, Any]) -> Tuple[float, float]:
     wind_raw = res.get("wind")
     wind_mw = float(wind_raw.get("total") or 0.0) if isinstance(wind_raw, dict) else float(wind_raw or 0.0)
     return round(solar_mw / 1000.0, 2), round(wind_mw / 1000.0, 2)
+
+
+def _add_card_top_accent(
+    slide,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    fill_color: RGBColor,
+    card_radius_in: float = 0.08,
+) -> None:
+    """Draws a flush top-rounded accent bar matching a rounded card's top corners (no sharp overhang)."""
+    shp = slide.shapes.add_shape(
+        MSO_SHAPE.ROUND_2_SAME_RECTANGLE,
+        Inches(x), Inches(y), Inches(w), Inches(h),
+    )
+    shp.fill.solid()
+    shp.fill.fore_color.rgb = fill_color
+    shp.line.fill.background()
+    shp.shadow.inherit = False
+    try:
+        min_dim = max(min(w, h), 0.001)
+        shp.adjustments[0] = min(0.5, card_radius_in / min_dim)
+        shp.adjustments[1] = 0.0
+    except Exception:
+        pass
 
 
 def _add_shared_chrome(slide, payload: Dict[str, Any], default_title: str, default_footer: str = "Overview of Indian Grid"):
@@ -450,8 +477,8 @@ def add_ai_demand_only_slide_to_presentation(prs: Presentation, payload: Dict[st
     _add_shared_chrome(slide, payload, "All-India Maximum Demand Met & Growth")
 
     left_x, top_y, card_w, card_h = 0.28, 1.06, 6.26, 5.88
-    _add_rect(slide, left_x, top_y, card_w, card_h, fill_color=CARD_BG, line_color=DIVIDER_GRAY, line_width_pt=0.9, rounded=True, adj=0.025)
-    _add_rect(slide, left_x, top_y, card_w, 0.06, fill_color=DEMAND_GREEN)
+    _add_rect(slide, left_x, top_y, card_w, card_h, fill_color=CARD_BG, line_color=DIVIDER_GRAY, line_width_pt=0.9, rounded=True, adj=0.02)
+    _add_card_top_accent(slide, left_x, top_y, card_w, 0.06, DEMAND_GREEN, card_radius_in=0.08)
     _add_textbox(
         slide, left_x + 0.16, top_y + 0.12, card_w - 0.32, 0.34,
         str(payload.get("demand_chart_title") or "ALL INDIA MAXIMUM DEMAND MET (GW) & YoY GROWTH (%)"),
@@ -614,8 +641,8 @@ def add_ai_demand_only_slide_to_presentation(prs: Presentation, payload: Dict[st
     diurnal_meta = payload.get("diurnal_meta") or []
     if diurnal_rows and diurnal_meta:
         rx, ry, rw, rh = left_x + card_w + 0.25, top_y, card_w, card_h
-        _add_rect(slide, rx, ry, rw, rh, fill_color=CARD_BG, line_color=DIVIDER_GRAY, line_width_pt=0.9, rounded=True, adj=0.025)
-        _add_rect(slide, rx, ry, rw, 0.06, fill_color=RGBColor(0x1D, 0x70, 0xB8))
+        _add_rect(slide, rx, ry, rw, rh, fill_color=CARD_BG, line_color=DIVIDER_GRAY, line_width_pt=0.9, rounded=True, adj=0.02)
+        _add_card_top_accent(slide, rx, ry, rw, 0.06, RGBColor(0x1D, 0x70, 0xB8), card_radius_in=0.08)
         _add_textbox(
             slide, rx + 0.16, ry + 0.12, rw - 0.32, 0.34,
             str(payload.get("diurnal_chart_title") or "DIURNAL DEMAND CURVE (GW)"),
@@ -677,8 +704,8 @@ def add_ai_re_bess_slide_to_presentation(prs: Presentation, payload: Dict[str, A
 
     # Left Card: Solar & Wind Installed Capacity (GW) — Stacked
     lx, ty, lw, lh = 0.26, 1.06, 6.26, 5.88
-    _add_rect(slide, lx, ty, lw, lh, fill_color=CARD_BG, line_color=DIVIDER_GRAY, line_width_pt=0.9, rounded=True, adj=0.025)
-    _add_rect(slide, lx, ty, lw, 0.06, fill_color=SOLAR_YELLOW)
+    _add_rect(slide, lx, ty, lw, lh, fill_color=CARD_BG, line_color=DIVIDER_GRAY, line_width_pt=0.9, rounded=True, adj=0.02)
+    _add_card_top_accent(slide, lx, ty, lw, 0.06, SOLAR_YELLOW, card_radius_in=0.08)
     _add_textbox(
         slide, lx + 0.16, ty + 0.12, lw - 0.32, 0.32,
         str(payload.get("capacity_chart_title") or "SOLAR & WIND INSTALLED CAPACITY (GW)"),
@@ -731,8 +758,8 @@ def add_ai_re_bess_slide_to_presentation(prs: Presentation, payload: Dict[str, A
 
     # Right Top Card: Max Solar & Wind Generation (GW)
     rx, rw, rh = lx + lw + 0.28, 6.26, 2.82
-    _add_rect(slide, rx, ty, rw, rh, fill_color=CARD_BG, line_color=DIVIDER_GRAY, line_width_pt=0.9, rounded=True, adj=0.03)
-    _add_rect(slide, rx, ty, rw, 0.06, fill_color=SOLAR_AMBER)
+    _add_rect(slide, rx, ty, rw, rh, fill_color=CARD_BG, line_color=DIVIDER_GRAY, line_width_pt=0.9, rounded=True, adj=0.025)
+    _add_card_top_accent(slide, rx, ty, rw, 0.06, SOLAR_AMBER, card_radius_in=0.08)
     _add_textbox(
         slide, rx + 0.14, ty + 0.10, rw - 0.28, 0.28,
         str(payload.get("gen_chart_title") or "MAX SOLAR & WIND GENERATION (GW)"),
@@ -794,8 +821,8 @@ def add_ai_re_bess_slide_to_presentation(prs: Presentation, payload: Dict[str, A
 
     # Right Bottom Card: Quarterly Max BESS Despatch (MW)
     by = ty + rh + 0.24
-    _add_rect(slide, rx, by, rw, rh, fill_color=CARD_BG, line_color=DIVIDER_GRAY, line_width_pt=0.9, rounded=True, adj=0.03)
-    _add_rect(slide, rx, by, rw, 0.06, fill_color=BESS_TEAL)
+    _add_rect(slide, rx, by, rw, rh, fill_color=CARD_BG, line_color=DIVIDER_GRAY, line_width_pt=0.9, rounded=True, adj=0.025)
+    _add_card_top_accent(slide, rx, by, rw, 0.06, BESS_TEAL, card_radius_in=0.08)
     _add_textbox(
         slide, rx + 0.14, by + 0.10, rw - 0.28, 0.28,
         str(payload.get("bess_chart_title") or "QUARTERLY MAX BESS DESPATCH (MW)"),

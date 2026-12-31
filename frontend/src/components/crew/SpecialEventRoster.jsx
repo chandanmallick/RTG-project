@@ -59,6 +59,7 @@ const blankForm = {
   endDate: "",
   submissionDeadline: "",
   departmentIds: [],
+  negativeMarking: true,
 };
 
 const blankDeploy = {
@@ -234,6 +235,28 @@ export default function SpecialEventRoster({ onOpenMatrix } = {}) {
       setDeployCandidates([]);
     } finally {
       setCandidatesLoading(false);
+    }
+  };
+
+  const handleToggleNegativeMarking = async (ev) => {
+    const currentlyEnabled = ev.negativeMarking !== false;
+    setError("");
+    try {
+      const { data } = await api.put(`/special-events/${ev.id}/negative-marking`, {
+        negativeMarking: !currentlyEnabled,
+      });
+      setSuccessNotice(
+        data?.message ||
+          (!currentlyEnabled
+            ? "Marked as Crunch Period (Yes)."
+            : "Marked as Crunch Period (No).")
+      );
+      await load();
+      window.dispatchEvent(new Event("crew-special-events-changed"));
+    } catch (e) {
+      setError(
+        e.response?.data?.detail || "Could not update Crunch Period setting"
+      );
     }
   };
 
@@ -586,6 +609,26 @@ export default function SpecialEventRoster({ onOpenMatrix } = {}) {
                               fontSize: "0.75rem",
                             }}
                           />
+                          <Chip
+                            size="small"
+                            label={
+                              event.negativeMarking !== false
+                                ? "Crunch Period: Yes"
+                                : "Crunch Period: No"
+                            }
+                            sx={{
+                              bgcolor:
+                                event.negativeMarking !== false
+                                  ? "#FEE2E2"
+                                  : "#F1F5F9",
+                              color:
+                                event.negativeMarking !== false
+                                  ? "#B91C1C"
+                                  : "#475569",
+                              fontWeight: 800,
+                              fontSize: "0.75rem",
+                            }}
+                          />
                           {event.rosterCommitted ? (
                             <Chip
                               size="small"
@@ -843,6 +886,27 @@ export default function SpecialEventRoster({ onOpenMatrix } = {}) {
                               : "Block leave applications for event"}
                           </Button>
                         )}
+                        {event.canManage && (
+                          <Button
+                            size="small"
+                            variant="text"
+                            onClick={() => handleToggleNegativeMarking(event)}
+                            sx={{
+                              color:
+                                event.negativeMarking !== false
+                                  ? "#B91C1C"
+                                  : "#0F766E",
+                              fontWeight: 800,
+                              textTransform: "none",
+                              fontSize: "0.74rem",
+                              py: 0.1,
+                            }}
+                          >
+                            {event.negativeMarking !== false
+                              ? "Set Crunch Period: No"
+                              : "Set Crunch Period: Yes"}
+                          </Button>
+                        )}
                       </Stack>
                     </CardContent>
                   </Card>
@@ -994,6 +1058,53 @@ export default function SpecialEventRoster({ onOpenMatrix } = {}) {
                   value={form.reason}
                   onChange={(e) => setForm({ ...form, reason: e.target.value })}
                 />
+                <Box
+                  onClick={() =>
+                    setForm({
+                      ...form,
+                      negativeMarking: !(form.negativeMarking !== false),
+                    })
+                  }
+                  sx={{
+                    p: 1.25,
+                    borderRadius: 2,
+                    border: "1px solid",
+                    borderColor:
+                      form.negativeMarking !== false ? "#FCA5A5" : "#E2E8F0",
+                    bgcolor:
+                      form.negativeMarking !== false ? "#FEF2F2" : "#F8FAFC",
+                    display: "flex",
+                    alignItems: "flex-start",
+                    gap: 1,
+                    cursor: "pointer",
+                  }}
+                >
+                  <Checkbox
+                    size="small"
+                    checked={form.negativeMarking !== false}
+                    onChange={(e) => {
+                      e.stopPropagation();
+                      setForm({ ...form, negativeMarking: e.target.checked });
+                    }}
+                    sx={{ p: 0.25, mt: 0.1 }}
+                  />
+                  <Box>
+                    <Typography
+                      sx={{
+                        fontSize: "0.84rem",
+                        fontWeight: 800,
+                        color: "#0F172A",
+                      }}
+                    >
+                      Crunch Period (Yes / No)
+                    </Typography>
+                    <Typography sx={{ fontSize: "0.74rem", color: "#64748B" }}>
+                      When checked, leaves taken during this event count under
+                      &ldquo;Leave During Special Events&rdquo; in Leave &amp;
+                      Duty Segregation.
+                    </Typography>
+                  </Box>
+                </Box>
               </>
             )}
           </Stack>

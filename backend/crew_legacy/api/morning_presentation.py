@@ -26,7 +26,10 @@ from crew_legacy.database.database_mongo import (
 router = APIRouter(prefix="/presentation-roster", tags=["Morning Presentation Roster"])
 
 CONFIG_KEY = "morning-presentation"
-CYCLE_SEQUENCE_VERSION = "2026-07-approved-v1"
+CYCLE_SEQUENCE_VERSION = "2026-12-circular-v3"
+DEFAULT_DEPT_KEYS = {"systemoperation", "marketoperation", "scada", "communication"}
+JE_DESIGNATION_KEYS = {"juniorengineer", "je"}
+DEFAULT_EXCLUDED_IDS = {"00307"}  # Sharad Kumar Yadav — default excluded per Admin instruction
 HISTORICAL_SEQUENCE = [
     "Ganesh Kumar", "Gitesh Patel", "Saurabh Vijay Agarwal", "Ramakant Shukla",
     "Roshan Jaiswal", "Doodam Vardhan", "Amit Kumar Chowdhury", "Bibek Agarwal",
@@ -180,6 +183,7 @@ def _employee_rows(designations, organization_units):
             "verticals": verticals,
             "organizationUnitIds": organization_unit_ids,
             "isShiftGroupMember": employee_id in shift_employee_ids,
+            "isJuniorEngineer": _text_key(item.get("designation")) in JE_DESIGNATION_KEYS,
             "_historyRank": history_rank.get(_text_key(item.get("name")), 10**9),
         })
     rows.sort(key=lambda item: (
@@ -192,39 +196,169 @@ def _employee_rows(designations, organization_units):
     return rows
 
 
+def _is_junior_engineer(employee: dict) -> bool:
+    return _text_key(employee.get("designation")) in JE_DESIGNATION_KEYS
+
+
+def _prev_month(month_value: str, steps: int = 1) -> str:
+    year, month = _parse_month(month_value)
+    total = (year * 12 + (month - 1)) - steps
+    return f"{total // 12:04d}-{(total % 12) + 1:02d}"
+
+
+def _recent_roster_history(month_value: str, lookback_months: int = 2) -> dict:
+    """Inspect the last `lookback_months` saved rosters strictly prior to `month_value`
+    to drive circular non-repeating scheduling and trailing 1-day slot carryover.
+    """
+    lookback = [_prev_month(month_value, i) for i in range(lookback_months, 0, -1)]
+    docs = list(
+        morning_presentation_roster_collection.find(
+            {"month": {"$in": lookback}},
+            {"month": 1, "status": 1, "entries": 1, "cycleStateAfter": 1},
+        ).sort("month", 1)
+    )
+    if not docs:
+        # Fallback to the latest 2 rosters before month_value if exact calendar gap exists
+        docs = list(
+            morning_presentation_roster_collection.find(
+                {"month": {"$lt": month_value}},
+                {"month": 1, "status": 1, "entries": 1, "cycleStateAfter": 1},
+            )
+            .sort("month", -1)
+            .limit(lookback_months)
+        )
+        docs.sort(key=lambda d: str(d.get("month") or ""))
+
+    recent_counts: dict[str, int] = {}
+    last_served_date: dict[str, str] = {}
+    months_summary = []
+
+    for doc in docs:
+        ents = sorted(
+            [e for e in (doc.get("entries") or []) if e.get("employeeId") and e.get("date")],
+            key=lambda e: str(e.get("date") or ""),
+        )
+        seen_in_month = []
+        for e in ents:
+            eid = str(e.get("employeeId") or "").strip()
+            dt = str(e.get("date") or "")[:10]
+            if not eid:
+                continue
+            recent_counts[eid] = recent_counts.get(eid, 0) + 1
+            if dt and (eid not in last_served_date or dt > last_served_date[eid]):
+                last_served_date[eid] = dt
+            if eid not in seen_in_month:
+                seen_in_month.append(eid)
+        last_ent = ents[-1] if ents else {}
+        months_summary.append({
+            "month": doc.get("month"),
+            "status": doc.get("status") or "DRAFT",
+            "entryCount": len(ents),
+            "uniquePresenters": len(seen_in_month),
+            "lastDate": last_ent.get("date") or "",
+            "lastEmployeeId": str(last_ent.get("employeeId") or "").strip(),
+            "lastEmployeeName": str(last_ent.get("employeeName") or "").strip(),
+        })
+
+    carryover_id = ""
+    carryover_name = ""
+    carryover_days = 0
+    last_emp_id = ""
+    prev_m_ids: set[str] = set()
+    prev_m_minus1_end_order: list[str] = []
+
+    if docs:
+        latest_doc = docs[-1]
+        ents = sorted(
+            [e for e in (latest_doc.get("entries") or []) if e.get("employeeId") and e.get("date")],
+            key=lambda e: str(e.get("date") or ""),
+        )
+        prev_m_ids = {str(e.get("employeeId") or "").strip() for e in ents if str(e.get("employeeId") or "").strip()}
+        if ents:
+            last_ent = ents[-1]
+            last_emp_id = str(last_ent.get("employeeId") or "").strip()
+            last_emp_name = str(last_ent.get("employeeName") or "").strip()
+            # Count trailing consecutive working days for this last presenter
+            trailing_days = 0
+            for e in reversed(ents):
+                if str(e.get("employeeId") or "").strip() == last_emp_id:
+                    trailing_days += 1
+                else:
+                    break
+            if trailing_days == 1:
+                carryover_id = last_emp_id
+                carryover_name = last_emp_name
+                carryover_days = 1
+
+    if len(docs) >= 2:
+        m_minus1_doc = docs[-2]
+        m1_ents = sorted(
+            [e for e in (m_minus1_doc.get("entries") or []) if e.get("employeeId") and e.get("date")],
+            key=lambda e: str(e.get("date") or ""),
+        )
+        seen_rev = set()
+        for e in reversed(m1_ents):
+            eid = str(e.get("employeeId") or "").strip()
+            if eid and eid not in seen_rev:
+                seen_rev.add(eid)
+                prev_m_minus1_end_order.append(eid)
+
+    return {
+        "lookbackMonths": lookback,
+        "monthsSummary": months_summary,
+        "recentCounts": recent_counts,
+        "lastServedDate": last_served_date,
+        "lastEmployeeId": last_emp_id,
+        "carryoverEmployeeId": carryover_id,
+        "carryoverEmployeeName": carryover_name,
+        "carryoverDaysRemaining": carryover_days,
+        "prevMIds": prev_m_ids,
+        "prevMMinus1EndOrder": prev_m_minus1_end_order,
+    }
+
+
+def _is_default_excluded(employee: dict) -> bool:
+    eid = str(employee.get("id") or "").strip()
+    return _is_junior_engineer(employee) or eid in DEFAULT_EXCLUDED_IDS
+
+
 def _default_config(employees, designations, organization_units):
     chief_manager = next(
         (item for item in designations if _text_key(item["name"]) == "chiefmanager"),
         None,
     )
     cutoff_rank = (chief_manager or {}).get("seniorityOrder")
-    departments = sorted({
-        department for employee in employees for department in employee["departments"]
-    })
     department_unit_ids = [
-        item["id"] for item in organization_units if item["unitType"] == "department"
+        item["id"] for item in organization_units
+        if item["unitType"] == "department" and _text_key(item["name"]) in DEFAULT_DEPT_KEYS
     ]
-    historical_ids = []
-    for approved_name in HISTORICAL_SEQUENCE:
-        candidates = [
-            employee for employee in employees
-            if _text_key(employee.get("name")) == _text_key(approved_name)
-            and not employee.get("isShiftGroupMember")
-            and employee.get("organizationUnitIds")
-            and (
-                not cutoff_rank
-                or (
-                    employee.get("designationSeniority")
-                    and employee["designationSeniority"] > cutoff_rank
-                )
-            )
+    if not department_unit_ids:
+        department_unit_ids = [
+            item["id"] for item in organization_units if item["unitType"] == "department"
         ]
-        candidates.sort(key=lambda employee: (
-            not bool(re.fullmatch(r"[A-Za-z0-9_-]+", employee["id"])),
-            employee["id"],
-        ))
-        if candidates:
-            historical_ids.append(candidates[0]["id"])
+    unit_by_id = {item["id"]: item for item in organization_units}
+    departments = sorted({
+        unit_by_id[uid]["name"] for uid in department_unit_ids if uid in unit_by_id
+    })
+    dept_set = set(department_unit_ids)
+
+    eligible_pool = [
+        employee for employee in employees
+        if not employee.get("isShiftGroupMember")
+        and (not dept_set or dept_set.intersection(employee.get("organizationUnitIds") or []))
+        and (
+            not cutoff_rank
+            or (
+                employee.get("designationSeniority")
+                and employee["designationSeniority"] > cutoff_rank
+            )
+        )
+    ]
+    participant_ids = [employee["id"] for employee in eligible_pool]
+    default_excluded_ids = [
+        employee["id"] for employee in eligible_pool if _is_default_excluded(employee)
+    ]
+    active_ids = [eid for eid in participant_ids if eid not in set(default_excluded_ids)]
     return {
         "key": CONFIG_KEY,
         "sequenceVersion": CYCLE_SEQUENCE_VERSION,
@@ -232,11 +366,11 @@ def _default_config(employees, designations, organization_units):
         "organizationUnitIds": department_unit_ids,
         "cutoffDesignationId": (chief_manager or {}).get("id") or "",
         "cutoffSeniorityOrder": cutoff_rank,
-        "participantIds": historical_ids,
-        "excludedIds": [],
-        "nextEmployeeId": historical_ids[0] if historical_ids else "",
-        # Ganesh Kumar served on 31 July 2026; his second working day starts the next roster.
-        "daysAssignedInCurrentSlot": 1 if historical_ids else 0,
+        "participantIds": participant_ids,
+        "excludedIds": default_excluded_ids,
+        "defaultExcludedIds": default_excluded_ids,
+        "nextEmployeeId": active_ids[0] if active_ids else "",
+        "daysAssignedInCurrentSlot": 0,
         "slotDays": 2,
         "skipHolidays": True,
     }
@@ -274,15 +408,21 @@ def _config(employees, designations, organization_units):
         "excludedIds": _list(saved.get("excludedIds")),
     }
     if saved.get("sequenceVersion") != CYCLE_SEQUENCE_VERSION:
-        approved_ids = [
-            value for value in defaults["participantIds"]
-            if value in _eligible_employee_ids(result, employees)
-        ]
+        # Upgrade to circular v3:
+        # - Default departments: MO, SCADA, SO, Communication (below CM)
+        # - Permanent default exclusions ONLY: Junior Engineers + Sharad Kumar Yadav (00307)
+        # - Previous-month (M) and end-of-(M-1) exclusions are handled automatically in _generate!
+        result["organizationUnitIds"] = defaults["organizationUnitIds"]
+        result["departments"] = defaults["departments"]
+        result["cutoffDesignationId"] = defaults["cutoffDesignationId"]
+        result["cutoffSeniorityOrder"] = defaults["cutoffSeniorityOrder"]
         result["sequenceVersion"] = CYCLE_SEQUENCE_VERSION
-        result["participantIds"] = approved_ids
-        result["excludedIds"] = []
-        result["nextEmployeeId"] = approved_ids[0] if approved_ids else ""
-        result["daysAssignedInCurrentSlot"] = 1 if approved_ids else 0
+        result["participantIds"] = defaults["participantIds"]
+        result["excludedIds"] = list(defaults["defaultExcludedIds"])
+        result["defaultExcludedIds"] = list(defaults["defaultExcludedIds"])
+        active_ids = [eid for eid in result["participantIds"] if eid not in set(result["excludedIds"])]
+        result["nextEmployeeId"] = active_ids[0] if active_ids else ""
+        result["daysAssignedInCurrentSlot"] = 0
     if "organizationUnitIds" not in saved:
         saved_departments = set(_list(saved.get("departments")))
         result["organizationUnitIds"] = [
@@ -295,6 +435,15 @@ def _config(employees, designations, organization_units):
     eligible_employee_ids = _eligible_employee_ids(result, employees)
     result["participantIds"] = [
         value for value in result["participantIds"] if value in eligible_employee_ids
+    ]
+    # Add any newly eligible employees not yet listed in participantIds (so new joiners never silently vanish)
+    emp_by_id = {e["id"]: e for e in employees}
+    for eid in sorted(eligible_employee_ids):
+        if eid not in result["participantIds"]:
+            result["participantIds"].append(eid)
+    result["defaultExcludedIds"] = [
+        eid for eid in result["participantIds"]
+        if eid in emp_by_id and _is_default_excluded(emp_by_id[eid])
     ]
     result["excludedIds"] = [
         value for value in result["excludedIds"] if value in result["participantIds"]
@@ -337,6 +486,8 @@ def _working_dates(month_value, skip_holidays=True):
 
 
 def _generate(month_value, config, employees):
+    import math
+
     employee_by_id = {item["id"]: item for item in employees}
     eligible_employee_ids = _eligible_employee_ids(config, employees)
     excluded = set(_list(config.get("excludedIds")))
@@ -348,19 +499,111 @@ def _generate(month_value, config, employees):
     if not participant_ids:
         raise HTTPException(400, "Add at least one included employee to the presentation cycle")
 
-    next_employee_id = str(config.get("nextEmployeeId") or "")
-    current_index = participant_ids.index(next_employee_id) if next_employee_id in participant_ids else 0
-    days_used = min(_positive_int(config.get("daysAssignedInCurrentSlot")) or 0, 1)
+    history = _recent_roster_history(month_value, lookback_months=2)
+    prev_m_ids: set[str] = history["prevMIds"]
+    prev_m_minus1_end_order: list[str] = history["prevMMinus1EndOrder"]
+    raw_carryover_id = history["carryoverEmployeeId"]
+
+    # Boundary 1-day carryover rule: NEVER exclude a person who only completed 1 day on M's boundary!
+    carryover_id = (
+        raw_carryover_id
+        if (raw_carryover_id and raw_carryover_id in eligible_employee_ids and raw_carryover_id in employee_by_id)
+        else ""
+    )
+
+    working_days = _working_dates(month_value, config.get("skipHolidays", True))
     slot_days = 2
     slot_number = 1
     entries = []
+    assigned_in_month: set[str] = set()
 
-    for working_day in _working_dates(month_value, config.get("skipHolidays", True)):
-        employee_id = participant_ids[current_index]
-        employee = employee_by_id[employee_id]
+    if carryover_id and working_days:
+        wd = working_days[0]
+        emp = employee_by_id[carryover_id]
         entries.append({
-            "date": working_day.isoformat(),
-            "day": working_day.strftime("%A"),
+            "date": wd.isoformat(),
+            "day": wd.strftime("%A"),
+            "employeeId": carryover_id,
+            "employeeName": emp["name"],
+            "designation": emp["designation"],
+            "department": ", ".join(emp["departments"]),
+            "slotId": f"{month_value}-{slot_number:02d}",
+            "manual": False,
+            "carryover": True,
+        })
+        assigned_in_month.add(carryover_id)
+        slot_number += 1
+        remaining_days = working_days[1:]
+    else:
+        remaining_days = working_days
+
+    # Exclude everyone who already presented in previous month M (and carryover person already placed on Day 1)
+    excluded_from_m = {eid for eid in prev_m_ids if eid != carryover_id}
+    remaining_candidates = [
+        eid for eid in participant_ids
+        if eid not in prev_m_ids and eid != carryover_id
+    ]
+    # Also track how many were auto-excluded from M
+    auto_excluded_from_m = [
+        {"employeeId": eid, "name": employee_by_id[eid]["name"]}
+        for eid in participant_ids
+        if eid in excluded_from_m and eid in employee_by_id
+    ]
+
+    # How many distinct presenters are needed to cover remaining_days (2 working days each; last gets 1 if odd)
+    slots_needed = math.ceil(len(remaining_days) / slot_days) if remaining_days else 0
+
+    # If remaining_candidates > slots_needed, auto-defer excess from END of M-1 backwards!
+    auto_deferred_m1: list[dict] = []
+    if len(remaining_candidates) > slots_needed:
+        excess = len(remaining_candidates) - slots_needed
+        defer_set: set[str] = set()
+        for eid in prev_m_minus1_end_order:
+            if len(defer_set) >= excess:
+                break
+            if eid in remaining_candidates:
+                defer_set.add(eid)
+                auto_deferred_m1.append({
+                    "employeeId": eid,
+                    "name": employee_by_id[eid]["name"],
+                })
+        # Order selected candidates: keep non-deferred ones (preferring unseen first, then oldest M-1)
+        selected_candidates = [eid for eid in remaining_candidates if eid not in defer_set]
+    else:
+        selected_candidates = list(remaining_candidates)
+
+    # Order selected candidates cleanly: unseen (never in M-1) first, then earliest in M-1
+    m1_rank = {eid: idx for idx, eid in enumerate(reversed(prev_m_minus1_end_order))}
+    selected_candidates.sort(key=lambda eid: (1 if eid in m1_rank else 0, m1_rank.get(eid, 0), participant_ids.index(eid)))
+
+    # If fewer candidates than slots_needed, wrap around only using oldest-first from M-1 then M
+    if len(selected_candidates) < slots_needed:
+        m1_oldest_first = [
+            eid for eid in reversed(prev_m_minus1_end_order)
+            if eid in participant_ids and eid not in selected_candidates and eid != carryover_id
+        ]
+        m_fallback = [
+            eid for eid in participant_ids
+            if eid not in selected_candidates and eid not in m1_oldest_first and eid != carryover_id
+        ]
+        circular_queue = selected_candidates + m1_oldest_first + m_fallback
+    else:
+        circular_queue = selected_candidates
+
+    if not circular_queue and carryover_id:
+        circular_queue = [carryover_id]
+
+    q_index = 0
+    days_used = 0
+    repeated_count = 0
+    for wd in remaining_days:
+        employee_id = circular_queue[q_index]
+        employee = employee_by_id[employee_id]
+        if days_used == 0 and employee_id in prev_m_ids:
+            repeated_count += 1
+        entries.append({
+            "date": wd.isoformat(),
+            "day": wd.strftime("%A"),
             "employeeId": employee_id,
             "employeeName": employee["name"],
             "designation": employee["designation"],
@@ -368,20 +611,36 @@ def _generate(month_value, config, employees):
             "slotId": f"{month_value}-{slot_number:02d}",
             "manual": False,
         })
+        assigned_in_month.add(employee_id)
         days_used += 1
         if days_used >= slot_days:
             days_used = 0
-            current_index = (current_index + 1) % len(participant_ids)
+            q_index = (q_index + 1) % len(circular_queue)
             slot_number += 1
 
+    next_emp_after = circular_queue[q_index] if circular_queue else ""
     return {
         "month": month_value,
         "entries": entries,
         "cycleStateAfter": {
-            "nextEmployeeId": participant_ids[current_index],
+            "nextEmployeeId": next_emp_after,
             "daysAssignedInCurrentSlot": days_used,
         },
         "participantIds": participant_ids,
+        "cycleMeta": {
+            "lookbackMonths": history["lookbackMonths"],
+            "monthsSummary": history["monthsSummary"],
+            "activePoolSize": len(participant_ids),
+            "remainingAfterPrevM": len(remaining_candidates),
+            "slotsNeeded": slots_needed + (1 if carryover_id else 0),
+            "carryoverEmployeeId": carryover_id,
+            "carryoverEmployeeName": employee_by_id[carryover_id]["name"] if carryover_id else "",
+            "carryoverDaysRemaining": 1 if carryover_id else 0,
+            "autoExcludedFromPrevM": auto_excluded_from_m,
+            "autoDeferredFromMMinus1": auto_deferred_m1,
+            "repeatedSlotsCount": repeated_count,
+            "uniqueAssignedInMonth": len(assigned_in_month),
+        },
     }
 
 
@@ -588,10 +847,8 @@ def get_setup(user=Depends(get_authenticated_user)):
         "designations": designations,
         "departmentOptions": department_options,
         "organizationUnitOptions": organization_units,
-        "unmatchedHistoricalNames": [
-            name for name in HISTORICAL_SEQUENCE
-            if _text_key(name) not in employee_name_keys
-        ],
+        "defaultExcludedIds": config.get("defaultExcludedIds") or [],
+        "unmatchedHistoricalNames": [],
     }
 
 
@@ -666,11 +923,34 @@ def generate_roster(data: dict, user=Depends(get_authenticated_user)):
 
 
 @router.get("/{month_value}")
-def get_roster(month_value: str, user=Depends(get_authenticated_user)):
+def get_roster(month_value: str, autoPreview: bool = True, user=Depends(get_authenticated_user)):
     _parse_month(month_value)
-    return {"roster": _serialize_roster(
-        morning_presentation_roster_collection.find_one({"month": month_value})
-    )}
+    saved = morning_presentation_roster_collection.find_one({"month": month_value})
+    history = _recent_roster_history(month_value, lookback_months=2)
+    if saved:
+        return {
+            "roster": _serialize_roster(saved),
+            "preview": None,
+            "recentHistory": history["monthsSummary"],
+            "lookbackMonths": history["lookbackMonths"],
+        }
+    preview = None
+    if autoPreview:
+        try:
+            designations = _designation_rows()
+            organization_units = _organization_unit_rows()
+            employees = _employee_rows(designations, organization_units)
+            config = _config(employees, designations, organization_units)
+            preview = _generate(month_value, config, employees)
+            preview["status"] = "PREVIEW"
+        except Exception:
+            preview = None
+    return {
+        "roster": None,
+        "preview": preview,
+        "recentHistory": history["monthsSummary"],
+        "lookbackMonths": history["lookbackMonths"],
+    }
 
 
 @router.put("/{month_value}")

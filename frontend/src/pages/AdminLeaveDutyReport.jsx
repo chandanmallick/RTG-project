@@ -470,8 +470,18 @@ export default function AdminLeaveDutyReport({ embedded = false, refreshTrigger 
               <Chip
                 key={ev.id}
                 size="small"
-                label={`${ev.title} (${formatDate(ev.startDate)} – ${formatDate(ev.endDate)})${ev.leaveBlocked ? " • Blocked" : ""}`}
-                sx={{ bgcolor: ev.leaveBlocked ? "#FEE2E2" : "#FEF3C7", color: "#78350F", fontWeight: 750 }}
+                label={`${ev.title} (${formatDate(ev.startDate)} – ${formatDate(ev.endDate)})${ev.leaveBlocked ? " • Blocked" : ""}${ev.negativeMarking === false ? " • Crunch Period: No" : ""}`}
+                sx={{
+                  bgcolor:
+                    ev.negativeMarking === false
+                      ? "#F1F5F9"
+                      : ev.leaveBlocked
+                      ? "#FEE2E2"
+                      : "#FEF3C7",
+                  color: ev.negativeMarking === false ? "#475569" : "#78350F",
+                  fontWeight: 750,
+                  border: ev.negativeMarking === false ? "1px dashed #94A3B8" : undefined,
+                }}
               />
             ))}
           </Stack>

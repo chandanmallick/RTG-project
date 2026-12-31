@@ -1,12 +1,15 @@
+import io
 import logging
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse, StreamingResponse
+from pptx import Presentation
 from pydantic import BaseModel
 
 from services.ppt_service import (
+    LOGO_PATH,
     _ensure_default_grid_map_png,
     fetch_decade_comparison_data,
     generate_decade_comparison_pptx,
@@ -47,6 +50,15 @@ from services.ppt_service_ai_re import (
     generate_ai_re_pptx,
     generate_eight_slide_deck_pptx,
     generate_seven_slide_deck_pptx,
+)
+from services.ppt_service_small_window import (
+    fetch_small_window_data,
+    generate_small_window_pptx,
+)
+from services.ppt_service_npp import (
+    add_npp_overview_slide_to_presentation,
+    fetch_npp_overview_data,
+    generate_npp_overview_pptx,
 )
 
 logger = logging.getLogger("ppt_routes")
@@ -214,6 +226,16 @@ class AllIndiaReBessPptRequest(BaseModel):
     custom_logo_base64: Optional[str] = None
 
 
+class NppOverviewPptRequest(BaseModel):
+    start_year: Optional[int] = 1947
+    end_year: Optional[int] = 2026
+    cap_chart_type: Optional[str] = "area"
+    cons_chart_type: Optional[str] = "area"
+    trans_chart_type: Optional[str] = "cumulative"
+    custom_logo_base64: Optional[str] = None
+    data: Optional[Dict[str, Any]] = None
+
+
 class CombinedDeckRequest(BaseModel):
     slide1: DecadePptRequest
     slide2: DecadePptRequest
@@ -224,6 +246,14 @@ class CombinedDeckRequest(BaseModel):
     slide7: Optional[AllIndiaRePptRequest] = None
     slide_ai_demand: Optional[AllIndiaDemandOnlyPptRequest] = None
     slide_ai_re: Optional[AllIndiaReBessPptRequest] = None
+    slide_npp: Optional[NppOverviewPptRequest] = None
+
+
+@router.get("/logo")
+async def get_ppt_logo():
+    if not LOGO_PATH or not LOGO_PATH.exists():
+        raise HTTPException(status_code=404, detail="Logo asset unavailable")
+    return FileResponse(str(LOGO_PATH), media_type="image/png")
 
 
 @router.get("/decade-comparison/data")
@@ -627,6 +657,29 @@ async def generate_full_deck(req: CombinedDeckRequest):
                 req.slide1.model_dump(),
                 req.slide2.model_dump(),
             )
+        if req.slide_npp is not None:
+            npp_req = req.slide_npp
+            npp_payload = (
+                npp_req.data
+                if (npp_req.data and npp_req.data.get("capacity_series"))
+                else fetch_npp_overview_data(
+                    start_year=npp_req.start_year or 1947,
+                    end_year=npp_req.end_year or 2026,
+                )
+            )
+            prs = Presentation(pptx_io)
+            add_npp_overview_slide_to_presentation(
+                prs,
+                npp_payload,
+                cap_chart_type="bar" if str(npp_req.cap_chart_type).lower() == "bar" else "area",
+                cons_chart_type="bar" if str(npp_req.cons_chart_type).lower() == "bar" else "area",
+                trans_chart_type="addition" if str(npp_req.trans_chart_type).lower() == "addition" else "cumulative",
+                custom_logo_base64=npp_req.custom_logo_base64,
+            )
+            merged_io = io.BytesIO()
+            prs.save(merged_io)
+            merged_io.seek(0)
+            pptx_io = merged_io
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         filename = f"GRID_INDIA_One_Decade_Apart_Deck_{stamp}.pptx"
         return StreamingResponse(
@@ -639,4 +692,105 @@ async def generate_full_deck(req: CombinedDeckRequest):
         )
     except Exception as e:
         logger.error(f"Error generating combined PPTX deck: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+class SmallWindowPptRequest(BaseModel):
+    start_date: str
+    end_date: str
+    mode: Optional[str] = "low"
+    slide_choice: Optional[str] = "both"
+    custom_logo_base64: Optional[str] = None
+    data: Optional[Dict[str, Any]] = None
+
+
+@router.get("/small-window/data")
+async def get_small_window_data(
+    start_date: str = Query(..., description="Start date YYYY-MM-DD"),
+    end_date: str = Query(..., description="End date YYYY-MM-DD"),
+    mode: str = Query("low", description="low (<49.90 Hz) or high (>50.05 Hz)"),
+    refresh: bool = Query(False),
+):
+    try:
+        payload = fetch_small_window_data(start_date=start_date, end_date=end_date, mode=mode, refresh=refresh)
+        return {"success": True, **payload}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Error computing small window analysis: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/small-window/generate")
+async def generate_small_window_ppt_route(req: SmallWindowPptRequest):
+    try:
+        import io
+        payload = req.data if (req.data and req.data.get("daily_rows")) else fetch_small_window_data(
+            start_date=req.start_date,
+            end_date=req.end_date,
+            mode=req.mode or "low",
+        )
+        pptx_bytes = generate_small_window_pptx(
+            payload,
+            slide_choice=req.slide_choice or "both",
+            custom_logo_base64=req.custom_logo_base64,
+        )
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        mode_lbl = "High_Freq" if str(req.mode).lower().startswith("h") else "Low_Freq"
+        filename = f"Small_Window_{mode_lbl}_{req.start_date}_to_{req.end_date}_{stamp}.pptx"
+        return StreamingResponse(
+            io.BytesIO(pptx_bytes),
+            media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "no-store",
+            },
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Error generating small window PPTX: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/npp-overview/data")
+async def get_npp_overview_data(
+    start_year: int = Query(1947),
+    end_year: int = Query(2026),
+):
+    try:
+        payload = fetch_npp_overview_data(start_year=start_year, end_year=end_year)
+        return {"success": True, **payload}
+    except Exception as e:
+        logger.error(f"Error loading NPP overview data: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/npp-overview/generate")
+async def generate_npp_overview_ppt_route(req: NppOverviewPptRequest):
+    try:
+        import io
+        payload = req.data if (req.data and req.data.get("capacity_series")) else fetch_npp_overview_data(
+            start_year=req.start_year or 1947,
+            end_year=req.end_year or 2026,
+        )
+        pptx_bytes = generate_npp_overview_pptx(
+            payload,
+            cap_chart_type="bar" if str(req.cap_chart_type).lower() == "bar" else "area",
+            cons_chart_type="bar" if str(req.cons_chart_type).lower() == "bar" else "area",
+            trans_chart_type="addition" if str(req.trans_chart_type).lower() == "addition" else "cumulative",
+            custom_logo_base64=req.custom_logo_base64,
+        )
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"NPP_Historical_Growth_{payload['start_year']}_{payload['end_year']}_{stamp}.pptx"
+        return StreamingResponse(
+            io.BytesIO(pptx_bytes),
+            media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "no-store",
+            },
+        )
+    except Exception as e:
+        logger.error(f"Error generating NPP overview PPTX: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))

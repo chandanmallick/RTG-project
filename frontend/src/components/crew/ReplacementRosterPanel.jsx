@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo } from "react";
 import api from "../../crewLegacy/api";
+import DepartmentStackTab from "./DepartmentStackTab";
 import dayjs from "dayjs";
 import {
   Box,
@@ -81,6 +82,10 @@ export default function ReplacementRosterPanel({ onRefreshReplacements }) {
   const [longLeaves, setLongLeaves] = useState([]);
   const [selectedMonth, setSelectedMonth] = useState("");
   const [activeTab, setActiveTab] = useState(0); // 0: Matrix, 1: SIC Pool, 2: Shift Engineer Pool, 3: Long Duration Policies, 4: Period Exclusions (Admin)
+  const [logicMode, setLogicMode] = useState("alphabetical"); // "alphabetical" | "department_stack"
+  const [activeLogic, setActiveLogic] = useState("alphabetical");
+  const [logicEffDate, setLogicEffDate] = useState("");
+  const [switchingLogic, setSwitchingLogic] = useState(false);
   const localEmpId = String(localStorage.getItem("crewEmployeeId") || localStorage.getItem("employeeId") || "").trim();
   const localRole = String(localStorage.getItem("crewRole") || localStorage.getItem("role") || "").trim().toLowerCase();
   const isAdminPanel = Boolean(localRole === "admin" || localEmpId === "50041");
@@ -628,149 +633,229 @@ export default function ReplacementRosterPanel({ onRefreshReplacements }) {
         </Alert>
       )}
 
-      {/* Compact Control & Summary Bar (No big tiles) */}
+      {/* Ultra-Clean Top Header Bar: Title | Alphabetical/Stack Switch | Live/Manual Toggle */}
       <Paper
         elevation={0}
         sx={{
-          p: 1.5,
-          mb: 1.75,
-          borderRadius: 2.5,
+          px: 2,
+          py: 0.85,
+          mb: 1.25,
+          borderRadius: 2,
           border: "1px solid #E2E8F0",
           bgcolor: "#FFFFFF",
         }}
       >
-        <Stack spacing={1.1}>
-          {/* Row 1: Title + Inline Stats + Mode/Scheduler Controls + Run D-5 */}
-          <Stack direction={{ xs: "column", lg: "row" }} justifyContent="space-between" alignItems={{ lg: "center" }} gap={1}>
-            <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
-              <Sparkles size={16} color="#0057B7" />
-              <Typography sx={{ fontWeight: 900, fontSize: 15, color: "#0F172A" }}>
-                Sequential Replacement Roster
-              </Typography>
-              <Chip size="small" label={`SIC: ${sicPoolCount} (Next #${((config?.nextSicIndex || 0) % (sicPoolCount || 1)) + 1})`} sx={{ height: 22, fontSize: 11.5, fontWeight: 800, bgcolor: "#EFF6FF", color: "#1D4ED8" }} />
-              <Chip size="small" label={`Shift Engg: ${shiftEngPoolCount} (Next #${((config?.nextShiftEngineerIndex || 0) % (shiftEngPoolCount || 1)) + 1})`} sx={{ height: 22, fontSize: 11.5, fontWeight: 800, bgcolor: "#F0FDF4", color: "#15803D" }} />
-              <Chip size="small" label={`Allocated (${selectedMonth || "All"}): ${totalDutiesAssigned}`} sx={{ height: 22, fontSize: 11.5, fontWeight: 800, bgcolor: "#FAF5FF", color: "#7E22CE" }} />
-              <Chip size="small" label={`Rejections: ${totalRejectionsCount}`} sx={{ height: 22, fontSize: 11.5, fontWeight: 800, bgcolor: totalRejectionsCount > 0 ? "#FEF2F2" : "#F1F5F9", color: totalRejectionsCount > 0 ? "#DC2626" : "#475569" }} />
-              {longLeaves && longLeaves.length > 0 && (
-                <Chip
-                  size="small"
-                  clickable
-                  onClick={() => setActiveTab(3)}
-                  icon={<Clock size={12} />}
-                  label={`${longLeaves.length} Long Leave(s) Pending`}
-                  sx={{ height: 22, fontSize: 11.5, fontWeight: 800, bgcolor: "#FFEDD5", color: "#C2410C" }}
-                />
-              )}
-            </Stack>
+        <Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" alignItems={{ md: "center" }} spacing={1.25}>
+          {/* Left: Clean Title */}
+          <Typography sx={{ fontWeight: 800, fontSize: 15, color: "#0F172A", whiteSpace: "nowrap", letterSpacing: "-0.01em" }}>
+            Replacement Roster
+          </Typography>
 
-            <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
-              <Stack direction="row" spacing={0.5} alignItems="center" sx={{ px: 1, py: 0.25, borderRadius: 2, bgcolor: "#F8FAFC", border: "1px solid #E2E8F0" }}>
-                <Typography sx={{ fontSize: 11.5, fontWeight: 800, color: config?.testMode ? "#B45309" : "#047857" }}>
-                  {config?.testMode ? "Test Basis" : "Live Duty"}
-                </Typography>
-                <Switch size="small" checked={!config?.testMode} onChange={(e) => toggleTestMode(!e.target.checked)} color="success" disabled={loading} />
-              </Stack>
+          {/* Center: Clean Segmented Pill Toggle (Alphabetical | Stack) */}
+          <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
+            <Box
+              sx={{
+                display: "inline-flex",
+                p: 0.35,
+                borderRadius: 999,
+                bgcolor: "#F1F5F9",
+                border: "1px solid #E2E8F0",
+              }}
+            >
+              {[
+                { id: "alphabetical", label: "Alphabetical", color: "#133B5C" },
+                { id: "department_stack", label: "Stack", color: "#03624C" },
+              ].map((item) => {
+                const isSelected = logicMode === item.id;
+                const isLive = activeLogic === item.id;
+                return (
+                  <Button
+                    key={item.id}
+                    size="small"
+                    variant="text"
+                    onClick={() => {
+                      setLogicMode(item.id);
+                      if (item.id === "alphabetical" && activeTab > 3) setActiveTab(0);
+                    }}
+                    sx={{
+                      textTransform: "none",
+                      fontWeight: isSelected ? 800 : 600,
+                      fontSize: 12.5,
+                      borderRadius: 999,
+                      px: 2,
+                      py: 0.35,
+                      minWidth: 0,
+                      whiteSpace: "nowrap",
+                      ...(isSelected
+                        ? {
+                            bgcolor: item.color,
+                            color: "#FFFFFF",
+                            boxShadow: "0 1px 4px rgba(15,23,42,0.16)",
+                            "&:hover": { bgcolor: item.color, color: "#FFFFFF" },
+                          }
+                        : {
+                            bgcolor: "transparent",
+                            color: isLive ? item.color : "#64748B",
+                            "&:hover": { bgcolor: "#E2E8F0", color: "#0F172A" },
+                          }),
+                    }}
+                  >
+                    {item.label}
+                    {isLive && (
+                      <Box
+                        component="span"
+                        sx={{
+                          ml: 0.75,
+                          width: 7,
+                          height: 7,
+                          borderRadius: "50%",
+                          display: "inline-block",
+                          bgcolor: isSelected ? "#4ADE80" : "#16A34A",
+                        }}
+                      />
+                    )}
+                  </Button>
+                );
+              })}
+            </Box>
 
-              <Stack
-                direction="row"
-                spacing={0.5}
-                alignItems="center"
-                sx={{
-                  px: 1,
-                  py: 0.25,
-                  borderRadius: 2,
-                  bgcolor: (config?.autoSchedulerEnabled && !config?.isPaused) ? "#ECFDF5" : "#FFFBEB",
-                  border: (config?.autoSchedulerEnabled && !config?.isPaused) ? "1px solid #A7F3D0" : "1px solid #FDE68A",
-                }}
-              >
-                <Typography sx={{ fontSize: 11.5, fontWeight: 800, color: (config?.autoSchedulerEnabled && !config?.isPaused) ? "#047857" : "#B45309" }}>
-                  {(config?.autoSchedulerEnabled && !config?.isPaused) ? "Auto 07:00" : "Auto Paused"}
-                </Typography>
-                <Switch size="small" checked={Boolean(config?.autoSchedulerEnabled && !config?.isPaused)} onChange={(e) => toggleAutoScheduler(e.target.checked)} color="success" disabled={loading} />
-              </Stack>
-
+            {isAdminPanel && logicMode !== activeLogic && (
               <Button
                 size="small"
                 variant="contained"
-                onClick={() => triggerAutoAllocate(false)}
-                disabled={allocating || loading}
-                startIcon={allocating ? <CircularProgress size={14} color="inherit" /> : <Play size={14} />}
+                disabled={switchingLogic}
+                onClick={() => handleActivateLogic(logicMode)}
                 sx={{
-                  bgcolor: "#2563EB",
-                  "&:hover": { bgcolor: "#1D4ED8" },
-                  fontWeight: 850,
                   textTransform: "none",
-                  borderRadius: 2,
-                  py: 0.45,
+                  fontWeight: 800,
+                  fontSize: 11,
+                  py: 0.3,
+                  px: 1.25,
+                  borderRadius: 999,
+                  bgcolor: "#DC2626",
+                  whiteSpace: "nowrap",
+                  "&:hover": { bgcolor: "#B91C1C" },
+                }}
+              >
+                {switchingLogic ? "Activating..." : "Activate"}
+              </Button>
+            )}
+          </Stack>
+
+          {/* Right: Live / Manual Toggle + Run D-5 */}
+          <Stack direction="row" spacing={1} alignItems="center" justifyContent="flex-end">
+            <Stack
+              direction="row"
+              spacing={0.4}
+              alignItems="center"
+              sx={{
+                pl: 1.1,
+                pr: 0.4,
+                py: 0.15,
+                borderRadius: 999,
+                bgcolor: (config?.autoSchedulerEnabled && !config?.isPaused) ? "#ECFDF5" : "#F8FAFC",
+                border: "1px solid #E2E8F0",
+              }}
+            >
+              <Typography
+                sx={{
+                  fontSize: 11.5,
+                  fontWeight: 800,
+                  color: (config?.autoSchedulerEnabled && !config?.isPaused) ? "#047857" : "#475569",
                   whiteSpace: "nowrap",
                 }}
               >
-                {allocating ? "Allocating..." : "Run D-5 Allocation"}
-              </Button>
-            </Stack>
-          </Stack>
-
-          {/* Row 2: Compact Base Departments Inline Selector */}
-          <Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" alignItems={{ md: "center" }} gap={1} sx={{ pt: 0.75, borderTop: "1px dashed #E2E8F0" }}>
-            <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap" useFlexGap>
-              <Typography sx={{ fontSize: 12, fontWeight: 800, color: "#475569", mr: 0.25 }}>
-                Base Depts ({selectedDepts.length}/5):
+                {(config?.autoSchedulerEnabled && !config?.isPaused) ? "Auto Live" : "Manual"}
               </Typography>
-              {BASE_5_DEPARTMENTS.map((dept) => {
-                const isSelected = selectedDepts.includes(dept);
-                return (
-                  <Chip
-                    key={dept}
-                    size="small"
-                    label={dept}
-                    clickable
-                    color={isSelected ? "primary" : "default"}
-                    variant={isSelected ? "filled" : "outlined"}
-                    onClick={() => handleToggleDepartment(dept)}
-                    sx={{ height: 24, fontWeight: 750, fontSize: 11.5, borderColor: isSelected ? "primary.main" : "#CBD5E1" }}
-                  />
-                );
-              })}
+              <Switch
+                size="small"
+                checked={Boolean(config?.autoSchedulerEnabled && !config?.isPaused)}
+                onChange={(e) => toggleAutoScheduler(e.target.checked)}
+                color="success"
+                disabled={loading || !isAdminPanel}
+              />
             </Stack>
-            <Button
-              variant="outlined"
-              size="small"
-              disabled={
-                savingDepts ||
-                (config?.selectedDepartments &&
-                  config.selectedDepartments.length === selectedDepts.length &&
-                  config.selectedDepartments.every((d) => selectedDepts.includes(d)))
-              }
-              onClick={handleSaveSelectedDepartments}
-              sx={{ textTransform: "none", fontWeight: 800, borderRadius: 2, py: 0.25, whiteSpace: "nowrap" }}
-            >
-              {savingDepts ? "Saving..." : "Save Depts"}
-            </Button>
+
+            <Tooltip title="Run D-5 Allocation">
+              <Button
+                size="small"
+                variant="outlined"
+                onClick={() => triggerAutoAllocate(false)}
+                disabled={allocating || loading}
+                startIcon={allocating ? <CircularProgress size={12} color="inherit" /> : <Play size={12} />}
+                sx={{
+                  borderColor: "#CBD5E1",
+                  color: "#133B5C",
+                  "&:hover": { bgcolor: "#F1F5F9", borderColor: "#94A3B8" },
+                  fontWeight: 700,
+                  fontSize: 11.5,
+                  textTransform: "none",
+                  borderRadius: 999,
+                  py: 0.35,
+                  px: 1.4,
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {allocating ? "Running..." : "Run D-5"}
+              </Button>
+            </Tooltip>
           </Stack>
         </Stack>
       </Paper>
 
-      {/* Main Tabs Navigation */}
-      <Paper elevation={0} sx={{ borderRadius: 3, border: "1px solid #E2E8F0", overflow: "hidden", mb: 3 }}>
+            {/* Main Content Container — Shows ONLY the selected logic's tabs */}
+      <Paper elevation={0} sx={{ borderRadius: 2.5, border: "1px solid #E2E8F0", overflow: "hidden", mb: 2 }}>
+        {logicMode === "department_stack" ? (
+          <DepartmentStackTab
+            isAdmin={isAdminPanel}
+            onLogicSaved={(lc) => {
+              if (lc?.allocationLogic) setActiveLogic(lc.allocationLogic);
+              if (lc?.logicEffectiveDate) setLogicEffDate(lc.logicEffectiveDate);
+            }}
+          />
+        ) : (
+        <>
         <Tabs
-          value={activeTab}
+          value={activeTab > 3 ? 0 : activeTab}
           onChange={(_, val) => setActiveTab(val)}
+          variant="scrollable"
+          scrollButtons="auto"
+          TabIndicatorProps={{ style: { display: "none" } }}
           sx={{
-            px: 2,
+            px: 1.25,
+            minHeight: 40,
             borderBottom: "1px solid #E2E8F0",
             bgcolor: "#F8FAFC",
             "& .MuiTab-root": {
               textTransform: "none",
-              fontWeight: 700,
-              fontSize: "0.92rem",
-              py: 2,
+              fontWeight: 600,
+              fontSize: "0.82rem",
+              minHeight: 40,
+              py: 0.5,
+              px: 1.5,
+              borderRadius: "0 !important",
+              color: "#64748B !important",
+              bgcolor: "transparent !important",
+              boxShadow: "none !important",
+              borderBottom: "3px solid transparent",
+              transition: "all 0.15s ease",
+              "&.Mui-selected": {
+                color: "#133B5C !important",
+                fontWeight: 800,
+                bgcolor: "#EFF6FF !important",
+                borderBottom: "3px solid #133B5C",
+              },
+              "&:hover:not(.Mui-selected)": {
+                color: "#1E293B !important",
+                bgcolor: "#F1F5F9 !important",
+              },
             },
           }}
         >
           <Tab
             icon={<FileText size={17} />}
             iconPosition="start"
-            label="Employee Duty & Rejection Matrix"
+            label="Duty & Rejection Matrix"
           />
           <Tab
             icon={<Users size={17} />}
@@ -792,30 +877,13 @@ export default function ReplacementRosterPanel({ onRefreshReplacements }) {
               </Stack>
             }
           />
-          <Tab
-            icon={<Clock size={17} />}
-            iconPosition="start"
-            label={
-              <Stack direction="row" spacing={0.8} alignItems="center">
-                <span>Long Duration Policies</span>
-                {longLeaves.length > 0 && (
-                  <Chip
-                    size="small"
-                    label={longLeaves.length}
-                    color="warning"
-                    sx={{ height: 20, fontSize: 11, fontWeight: 800 }}
-                  />
-                )}
-              </Stack>
-            }
-          />
           {isAdminPanel && (
             <Tab
               icon={<Shield size={17} />}
               iconPosition="start"
               label={
                 <Stack direction="row" spacing={0.8} alignItems="center">
-                  <span>Period Exclusions (Admin)</span>
+                  <span>Exclusion</span>
                   {exclusions.filter((x) => x.active).length > 0 && (
                     <Chip
                       size="small"
@@ -835,162 +903,160 @@ export default function ReplacementRosterPanel({ onRefreshReplacements }) {
         {/* ========================================================= */}
         {activeTab === 0 && (
           <Box sx={{ p: 2.5 }}>
-            {/* Filter and Control Bar */}
+            {/* Clean Single-Row Toolbar: Search | ALL/SIC/Shift Engineer | Sort Dropdown | Refresh | Effective Period */}
             <Stack
-              direction={{ xs: "column", md: "row" }}
-              spacing={2}
+              direction={{ xs: "column", lg: "row" }}
+              spacing={1.25}
               justifyContent="space-between"
-              alignItems={{ xs: "stretch", md: "center" }}
-              sx={{ mb: 2.5 }}
+              alignItems={{ xs: "stretch", lg: "center" }}
+              sx={{ mb: 1.5 }}
             >
-              {/* Left: Search & Filters */}
-              <Stack direction={{ xs: "column", sm: "row" }} spacing={1.5} alignItems="center" flexWrap="wrap">
+              <Stack direction={{ xs: "column", sm: "row" }} spacing={1} alignItems={{ sm: "center" }} flexWrap="wrap" useFlexGap>
                 <TextField
                   size="small"
-                  placeholder="Search employee by name, ID or role..."
+                  placeholder="Search..."
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  sx={{ minWidth: 260 }}
+                  sx={{
+                    minWidth: 200,
+                    "& .MuiOutlinedInput-root": {
+                      borderRadius: 999,
+                      bgcolor: "#F8FAFC",
+                      fontSize: 13,
+                      height: 34,
+                    },
+                  }}
                 />
 
-                {/* Pool Filter Chips */}
-                <Stack direction="row" spacing={0.8}>
-                  <Chip
-                    label={`All (${matrixData.length})`}
-                    onClick={() => setSelectedPoolFilter("ALL")}
-                    color={selectedPoolFilter === "ALL" ? "primary" : "default"}
-                    variant={selectedPoolFilter === "ALL" ? "filled" : "outlined"}
-                    size="small"
-                    sx={{ fontWeight: 700, cursor: "pointer" }}
-                  />
-                  <Chip
-                    label={`SIC (${sicPoolCount})`}
-                    onClick={() => setSelectedPoolFilter("SIC")}
-                    color={selectedPoolFilter === "SIC" ? "primary" : "default"}
-                    variant={selectedPoolFilter === "SIC" ? "filled" : "outlined"}
-                    size="small"
-                    sx={{ fontWeight: 700, cursor: "pointer" }}
-                  />
-                  <Chip
-                    label={`Shift Engg (${shiftEngPoolCount})`}
-                    onClick={() => setSelectedPoolFilter("Shift Engineer")}
-                    color={selectedPoolFilter === "Shift Engineer" ? "primary" : "default"}
-                    variant={selectedPoolFilter === "Shift Engineer" ? "filled" : "outlined"}
-                    size="small"
-                    sx={{ fontWeight: 700, cursor: "pointer" }}
-                  />
-                </Stack>
+                {/* Segmented Pool Filter: ALL | SIC | Shift Engineer */}
+                <Box
+                  sx={{
+                    display: "inline-flex",
+                    p: 0.3,
+                    borderRadius: 999,
+                    bgcolor: "#F1F5F9",
+                    border: "1px solid #E2E8F0",
+                  }}
+                >
+                  {[
+                    { key: "ALL", label: "ALL" },
+                    { key: "SIC", label: "SIC" },
+                    { key: "Shift Engineer", label: "Shift Engineer" },
+                  ].map((opt) => {
+                    const active = selectedPoolFilter === opt.key;
+                    return (
+                      <Button
+                        key={opt.key}
+                        size="small"
+                        onClick={() => setSelectedPoolFilter(opt.key)}
+                        sx={{
+                          textTransform: "none",
+                          fontWeight: active ? 800 : 600,
+                          fontSize: 12,
+                          borderRadius: 999,
+                          px: 1.4,
+                          py: 0.25,
+                          minWidth: 0,
+                          whiteSpace: "nowrap",
+                          bgcolor: active ? "#133B5C" : "transparent",
+                          color: active ? "#FFFFFF" : "#475569",
+                          "&:hover": { bgcolor: active ? "#133B5C" : "#E2E8F0" },
+                        }}
+                      >
+                        {opt.label}
+                      </Button>
+                    );
+                  })}
+                </Box>
 
-                {/* Month Selector */}
-                <TextField
-                  size="small"
-                  type="month"
-                  label="Filter Month"
-                  InputLabelProps={{ shrink: true }}
-                  value={selectedMonth}
-                  onChange={(e) => setSelectedMonth(e.target.value)}
-                  sx={{ width: 150 }}
-                />
-                {selectedMonth && (
-                  <Button
-                    size="small"
-                    variant="text"
-                    onClick={() => setSelectedMonth("")}
-                    sx={{ textTransform: "none", color: "#64748B", fontWeight: 700, minWidth: "auto", px: 1 }}
-                  >
-                    All Months
-                  </Button>
-                )}
-              </Stack>
-
-              {/* Right: Sort Order & Refresh */}
-              <Stack direction="row" spacing={1} alignItems="center" justifyContent="flex-end">
-                <Tooltip title={dutySortAsc ? "Showing Duty 1 as earliest duty assigned" : "Showing Duty 1 as most recent duty assigned"}>
-                  <Button
-                    size="small"
-                    variant="outlined"
-                    onClick={() => setDutySortAsc(!dutySortAsc)}
-                    startIcon={dutySortAsc ? <ArrowUp size={14} /> : <ArrowDown size={14} />}
+                {/* Compact Sort Dropdown */}
+                <FormControl size="small" sx={{ minWidth: 165 }}>
+                  <Select
+                    displayEmpty
+                    value={`${dutySortAsc ? "asc" : "desc"}_${lastDutySort}_${showOldDuties ? "old" : "new"}`}
+                    onChange={(e) => {
+                      const val = String(e.target.value);
+                      if (val === "toggle_cycle_asc") setDutySortAsc(true);
+                      else if (val === "toggle_cycle_desc") setDutySortAsc(false);
+                      else if (val === "toggle_last_none") setLastDutySort("none");
+                      else if (val === "toggle_last_asc") setLastDutySort("asc");
+                      else if (val === "toggle_last_desc") setLastDutySort("desc");
+                      else if (val === "toggle_old") setShowOldDuties((prev) => !prev);
+                    }}
+                    renderValue={() => (
+                      <Typography sx={{ fontSize: 12, fontWeight: 700, color: "#334155" }}>
+                        Sort: {lastDutySort === "asc" ? "Oldest" : lastDutySort === "desc" ? "Latest" : dutySortAsc ? "Cycle 1 Earliest" : "Cycle 1 Recent"}
+                      </Typography>
+                    )}
                     sx={{
-                      textTransform: "none",
-                      fontWeight: 700,
-                      borderRadius: 2,
-                      borderColor: "#CBD5E1",
-                      color: "#334155",
+                      height: 34,
+                      borderRadius: 999,
+                      bgcolor: "#F8FAFC",
                       fontSize: 12,
+                      "& .MuiOutlinedInput-notchedOutline": { borderColor: "#E2E8F0" },
                     }}
                   >
-                    {dutySortAsc ? "Duty 1 = Earliest" : "Duty 1 = Recent"}
-                  </Button>
-                </Tooltip>
-
-                <Tooltip title="Sort rows by each employee's last duty date (Default → Oldest first → Latest first)">
-                  <Button
-                    size="small"
-                    variant={lastDutySort !== "none" ? "contained" : "outlined"}
-                    onClick={() =>
-                      setLastDutySort((prev) => (prev === "none" ? "asc" : prev === "asc" ? "desc" : "none"))
-                    }
-                    startIcon={lastDutySort === "desc" ? <ArrowDown size={14} /> : <ArrowUp size={14} />}
-                    sx={{
-                      textTransform: "none",
-                      fontWeight: 700,
-                      borderRadius: 2,
-                      fontSize: 12,
-                      ...(lastDutySort === "none"
-                        ? { borderColor: "#CBD5E1", color: "#334155" }
-                        : { bgcolor: "#03624C", "&:hover": { bgcolor: "#024D3C" } }),
-                    }}
-                  >
-                    {lastDutySort === "none"
-                      ? "Sort: Last Duty"
-                      : lastDutySort === "asc"
-                      ? "Last Duty: Oldest First"
-                      : "Last Duty: Latest First"}
-                  </Button>
-                </Tooltip>
-
-                <Tooltip title="Toggle pre-16 Nov 2026 historical duties behind Duty 1">
-                  <Button
-                    size="small"
-                    variant={showOldDuties ? "contained" : "outlined"}
-                    onClick={() => setShowOldDuties((prev) => !prev)}
-                    sx={{
-                      textTransform: "none",
-                      fontWeight: 700,
-                      borderRadius: 2,
-                      bgcolor: showOldDuties ? "#475569" : "#FFFFFF",
-                      color: showOldDuties ? "#FFFFFF" : "#475569",
-                      borderColor: "#CBD5E1",
-                    }}
-                  >
-                    {showOldDuties ? "Hide Old Duties (< 16 Nov)" : "Show Old Duties (< 16 Nov)"}
-                  </Button>
-                </Tooltip>
-
-                <Chip
-                  size="small"
-                  label="Sequence: 16-Nov-2026 onwards"
-                  sx={{ fontWeight: 800, fontSize: 11, bgcolor: "#EFF6FF", color: "#1D4ED8", border: "1px solid #BFDBFE" }}
-                />
+                    <MenuItem value="toggle_cycle_asc" sx={{ fontSize: 12.5, fontWeight: dutySortAsc ? 800 : 500 }}>
+                      Cycle 1 = Earliest
+                    </MenuItem>
+                    <MenuItem value="toggle_cycle_desc" sx={{ fontSize: 12.5, fontWeight: !dutySortAsc ? 800 : 500 }}>
+                      Cycle 1 = Recent
+                    </MenuItem>
+                    <Divider />
+                    <MenuItem value="toggle_last_none" sx={{ fontSize: 12.5, fontWeight: lastDutySort === "none" ? 800 : 500 }}>
+                      Row Order: Default
+                    </MenuItem>
+                    <MenuItem value="toggle_last_asc" sx={{ fontSize: 12.5, fontWeight: lastDutySort === "asc" ? 800 : 500 }}>
+                      Last Cycle: Oldest First
+                    </MenuItem>
+                    <MenuItem value="toggle_last_desc" sx={{ fontSize: 12.5, fontWeight: lastDutySort === "desc" ? 800 : 500 }}>
+                      Last Cycle: Latest First
+                    </MenuItem>
+                    <Divider />
+                    <MenuItem value="toggle_old" sx={{ fontSize: 12.5, fontWeight: showOldDuties ? 800 : 500 }}>
+                      {showOldDuties ? "Hide Old (< 16 Nov)" : "Show Old (< 16 Nov)"}
+                    </MenuItem>
+                  </Select>
+                </FormControl>
 
                 <Button
-                  variant="contained"
+                  variant="outlined"
                   size="small"
                   onClick={loadData}
-                  startIcon={<RefreshCw size={14} />}
+                  startIcon={<RefreshCw size={13} />}
                   disabled={loading}
                   sx={{
                     textTransform: "none",
-                    fontWeight: 800,
-                    borderRadius: 2,
-                    bgcolor: "#2563EB",
-                    "&:hover": { bgcolor: "#1D4ED8" },
+                    fontWeight: 700,
+                    fontSize: 12,
+                    borderRadius: 999,
+                    height: 34,
+                    px: 1.75,
+                    borderColor: "#CBD5E1",
+                    color: "#1E293B",
+                    "&:hover": { bgcolor: "#F1F5F9", borderColor: "#94A3B8" },
                   }}
                 >
-                  Refresh Matrix
+                  Refresh
                 </Button>
               </Stack>
+
+              {/* Right: Effective period pill */}
+              <Chip
+                size="small"
+                label={`Effective period: ${logicEffDate ? dayjs(logicEffDate).format("DD MMM YY") : "16 Nov 26"} to --`}
+                sx={{
+                  fontWeight: 700,
+                  fontSize: 11.5,
+                  height: 30,
+                  px: 0.75,
+                  borderRadius: 999,
+                  bgcolor: "#EFF6FF",
+                  color: "#1D4ED8",
+                  border: "1px solid #BFDBFE",
+                  alignSelf: { xs: "flex-start", lg: "center" },
+                }}
+              />
             </Stack>
 
             {/* Open Logic Banner: Sequential Allocation Denial & Deferral Cooldown Policy */}
@@ -1081,11 +1147,11 @@ export default function ReplacementRosterPanel({ onRefreshReplacements }) {
                     {/* Dynamic Duty Columns: Duty 1, Duty 2, Duty 3... */}
                     {Array.from({ length: maxDutiesCount }).map((_, i) => (
                       <TableCell key={i} align="center" sx={{ minWidth: 135 }}>
-                        Duty {i + 1}
+                        Cycle {i + 1}
                       </TableCell>
                     ))}
 
-                    <TableCell align="center" sx={{ minWidth: 100 }}>Total Duties</TableCell>
+                    <TableCell align="center" sx={{ minWidth: 100 }}>Total Cycles</TableCell>
                     <TableCell align="center" sx={{ minWidth: 110 }}>Rejections</TableCell>
                     <TableCell align="center" sx={{ minWidth: 90 }}>Actions</TableCell>
                   </TableRow>
@@ -1860,98 +1926,9 @@ export default function ReplacementRosterPanel({ onRefreshReplacements }) {
         )}
 
         {/* ========================================================= */}
-        {/* TAB 3: LONG DURATION LEAVES POLICIES */}
-        {/* ========================================================= */}
-        {activeTab === 3 && (
-          <Box sx={{ p: 2.5 }}>
-            <Box sx={{ mb: 2 }}>
-              <Typography variant="subtitle1" sx={{ fontWeight: 800, color: "#0F172A" }}>
-                Long-Duration Leaves (Block &ge; {config?.longDurationThreshold || 3} Days)
-              </Typography>
-              <Typography variant="caption" sx={{ color: "#64748B" }}>
-                For longer leave periods, the system asks Admin whether to assign a <strong>Permanent Replacement</strong> (same employee handles all days) or <strong>Sequential Replacement</strong> (round-robin rotation).
-              </Typography>
-            </Box>
-
-            {longLeaves.length === 0 ? (
-              <Alert severity="success" sx={{ borderRadius: 2 }}>
-                No unconfigured long-duration leaves currently active.
-              </Alert>
-            ) : (
-              <Grid container spacing={2}>
-                {longLeaves.map((group) => (
-                  <Grid item xs={12} md={6} key={group.leaveGroupId}>
-                    <Paper
-                      elevation={0}
-                      sx={{
-                        p: 2.5,
-                        borderRadius: 2.5,
-                        border: "1px solid #FED7AA",
-                        bgcolor: "#FFFDF7",
-                      }}
-                    >
-                      <Stack direction="row" justifyContent="space-between" alignItems="flex-start" sx={{ mb: 1.5 }}>
-                        <Box>
-                          <Typography variant="subtitle2" sx={{ fontWeight: 800, color: "#0F172A" }}>
-                            {group.employeeName} ({group.employeeId})
-                          </Typography>
-                          <Typography variant="caption" sx={{ color: "#64748B" }}>
-                            {group.groupName} &bull; {group.leaveCount} Consecutive Days
-                          </Typography>
-                        </Box>
-                        <Chip
-                          size="small"
-                          label={group.policy === "permanent" ? "Permanent Assigned" : group.policy === "sequential" ? "Sequential Round-Robin" : "Policy Pending"}
-                          color={group.policy ? "success" : "warning"}
-                          sx={{ fontWeight: 800, fontSize: 11 }}
-                        />
-                      </Stack>
-
-                      <Divider sx={{ my: 1.5 }} />
-
-                      <Box sx={{ mb: 2 }}>
-                        <Typography variant="caption" sx={{ color: "#64748B", display: "block", mb: 0.5 }}>
-                          Leave Dates:
-                        </Typography>
-                        <Stack direction="row" spacing={0.6} flexWrap="wrap">
-                          {(group.dates || []).map((dt) => (
-                            <Chip key={dt} size="small" label={dayjs(dt).format("DD MMM")} sx={{ height: 20, fontSize: 10, mb: 0.4 }} />
-                          ))}
-                        </Stack>
-                      </Box>
-
-                      {group.policy === "permanent" && group.permanentEmployeeName && (
-                        <Alert severity="info" sx={{ mb: 2, py: 0.5, borderRadius: 2 }}>
-                          Permanent Replacement: <strong>{group.permanentEmployeeName}</strong>
-                        </Alert>
-                      )}
-
-                      <Button
-                        variant="contained"
-                        size="small"
-                        onClick={() => openPolicyDialog(group)}
-                        sx={{
-                          bgcolor: "#EA580C",
-                          "&:hover": { bgcolor: "#C2410C" },
-                          fontWeight: 800,
-                          textTransform: "none",
-                          borderRadius: 2,
-                        }}
-                      >
-                        {group.policy ? "Change Policy" : "Configure Replacement Policy"}
-                      </Button>
-                    </Paper>
-                  </Grid>
-                ))}
-              </Grid>
-            )}
-          </Box>
-        )}
-
-        {/* ========================================================= */}
         {/* TAB 4: ADMIN SEQUENTIAL POOL PERIOD EXCLUSIONS */}
         {/* ========================================================= */}
-        {activeTab === 4 && isAdminPanel && (
+        {activeTab === 3 && isAdminPanel && (
           <Box sx={{ p: 2.5 }} onPaste={handleExclPaste}>
             <Typography variant="h6" sx={{ fontWeight: 900, color: "#0F172A", mb: 0.5 }}>
               Exclude Employees from Sequential Pool for a Period (Departmental Mail Proof)
@@ -2155,6 +2132,8 @@ export default function ReplacementRosterPanel({ onRefreshReplacements }) {
               </Table>
             </TableContainer>
           </Box>
+        )}
+        </>
         )}
       </Paper>
 

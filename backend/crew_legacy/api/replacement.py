@@ -12,6 +12,8 @@ import uuid
 
 import pytz
 
+import logging
+logger = logging.getLogger("replacement")
 IST = pytz.timezone("Asia/Kolkata")
 
 
@@ -2066,6 +2068,7 @@ def exchange_employee_duties(
     user=Depends(get_authenticated_user),
 ):
     duty_date = str(payload.get("date") or "").strip()
+    second_date = str(payload.get("secondDate") or duty_date).strip()
     first_id = str(payload.get("firstEmployeeId") or "").strip()
     second_id = str(payload.get("secondEmployeeId") or "").strip()
     reason = str(payload.get("reason") or "").strip()
@@ -2073,11 +2076,15 @@ def exchange_employee_duties(
 
     try:
         datetime.strptime(duty_date, "%Y-%m-%d")
+        datetime.strptime(second_date, "%Y-%m-%d")
     except ValueError as exc:
         raise HTTPException(400, "Date must use YYYY-MM-DD format") from exc
+    is_cross_day = second_date != duty_date
     if not first_id or not second_id or first_id == second_id or not reason:
         raise HTTPException(400, "Two different employees and the exchange reason are required")
-    manager_authorized = has_duty_switch_authority(user, duty_date)
+    manager_authorized = has_duty_switch_authority(user, duty_date) and (
+        not is_cross_day or has_duty_switch_authority(user, second_date)
+    )
     if not manager_authorized and actor != first_id:
         raise HTTPException(403, "Employees may exchange only their own duty")
 
@@ -2087,10 +2094,10 @@ def exchange_employee_duties(
     })
     second = employee_daily_collection.find_one({
         "employeeId": employee_id_filter(second_id),
-        "date": duty_date,
+        "date": second_date,
     })
     if not first or not second:
-        raise HTTPException(404, "Both employees must have a duty record on the selected date")
+        raise HTTPException(404, "Both employees must have a duty record on their selected date(s)")
     if first.get("leaveStatus") in ACTIVE_LEAVE_STATUSES or second.get("leaveStatus") in ACTIVE_LEAVE_STATUSES:
         raise HTTPException(409, "Duty cannot be exchanged with an employee who is on leave")
 
@@ -2162,15 +2169,19 @@ def exchange_employee_duties(
         request = {
             "requestId": request_id,
             "date": duty_date,
+            "secondDate": second_date,
+            "isCrossDay": is_cross_day,
             "firstEmployee": {
                 "employeeId": first_id,
                 "name": first.get("name") or (employee_by_id(first_id) or {}).get("name"),
+                "date": duty_date,
                 "assignedDuty": first.get("assignedDuty"),
                 "groupName": first.get("groupName"),
             },
             "secondEmployee": {
                 "employeeId": second_id,
                 "name": second.get("name") or (employee_by_id(second_id) or {}).get("name"),
+                "date": second_date,
                 "assignedDuty": second.get("assignedDuty"),
                 "groupName": second.get("groupName"),
             },
@@ -2199,7 +2210,7 @@ def exchange_employee_duties(
             subject="Duty exchange approval required",
             message=(
                 f"{request['firstEmployee']['name'] or first_id} requested a duty exchange with you "
-                f"on {duty_date}. Review and approve or reject the request."
+                f"({duty_date}" + (f" ↔ {second_date}" if is_cross_day else "") + "). Review and approve or reject the request."
             ),
             ref_id=str(inserted.inserted_id),
             action="VIEW_CALENDAR",
@@ -2319,7 +2330,9 @@ def exchange_employee_duties(
         },
         {
             **common_switch,
-            "date": duty_date,
+            "date": second_date,
+            "pairedDate": duty_date,
+            "isCrossDay": is_cross_day,
             "employeeId": second_id,
             "employeeName": second.get("name"),
             "designation": second.get("designation"),
@@ -2336,8 +2349,8 @@ def exchange_employee_duties(
         employee_ids=[first_id, second_id],
         subject="Shift manpower exchanged",
         message=(
-            f"Duties for {first.get('name') or first_id} and {second.get('name') or second_id} "
-            f"on {duty_date} were exchanged. Reason: {reason}"
+            f"Duties for {first.get('name') or first_id} ({duty_date}) and {second.get('name') or second_id} "
+            f"({second_date}) were exchanged. Reason: {reason}"
         ),
         ref_id=exchange_id,
         action="VIEW_CALENDAR",
@@ -2355,7 +2368,7 @@ def exchange_employee_duties(
             note="Exchanged duty",
         )
         sync_leave_or_replacement_update(
-            date_str=duty_date,
+            date_str=second_date,
             employee_id=second_id,
             duty_or_leave=second_updated.get("assignedDuty") or "OFF",
             is_leave=False,
@@ -2369,8 +2382,11 @@ def exchange_employee_duties(
     return {
         "message": "Manpower exchanged successfully",
         "exchangeId": exchange_id,
-        "first": {"employeeId": first_id, **first_updated},
-        "second": {"employeeId": second_id, **second_updated},
+        "date": duty_date,
+        "secondDate": second_date,
+        "isCrossDay": is_cross_day,
+        "first": {"employeeId": first_id, "date": duty_date, **first_updated},
+        "second": {"employeeId": second_id, "date": second_date, **second_updated},
         "compOffAwarded": comp_off_ids,
     }
 
@@ -2429,9 +2445,14 @@ def decide_duty_exchange_request(
     stale_reason = ""
     for key_name in ("firstEmployee", "secondEmployee"):
         snapshot = request.get(key_name) or {}
+        check_date = (
+            (request.get("secondDate") or request.get("date"))
+            if key_name == "secondEmployee"
+            else request.get("date")
+        )
         current = employee_daily_collection.find_one({
             "employeeId": employee_id_filter(snapshot.get("employeeId")),
-            "date": request.get("date"),
+            "date": check_date,
         })
         if not current:
             stale_reason = "A duty record no longer exists"
@@ -2519,6 +2540,7 @@ def decide_duty_exchange_request(
             exchange_result = exchange_employee_duties(
                 {
                     "date": request.get("date"),
+                    "secondDate": request.get("secondDate") or request.get("date"),
                     "firstEmployeeId": (request.get("firstEmployee") or {}).get("employeeId"),
                     "secondEmployeeId": (request.get("secondEmployee") or {}).get("employeeId"),
                     "reason": f"Approved employee exchange: {request.get('reason')}",
@@ -4778,9 +4800,13 @@ async def delete_replacement_assignment_with_proof(
     reason: str = Form(""),
     onBehalfOfEmployeeId: str = Form(""),
     isAdminRoutineDelete: str = Form(""),
+    permanentNoRecord: str = Form(""),
     file: UploadFile = File(None),
     user=Depends(get_authenticated_user),
 ):
+    perm_flag = str(permanentNoRecord or "").strip().lower() in {"true", "1", "yes"}
+    if perm_flag and str(user.get("role") or "").lower() != "admin":
+        raise HTTPException(403, "Only Administrator can permanently delete with no record.")
     from crew_legacy.api.special_events import (
         _DUTY_DENIAL_UPLOAD_DIR,
         _ALLOWED_PROOF_EXTS,
@@ -4864,7 +4890,19 @@ async def delete_replacement_assignment_with_proof(
         incoming_emp_id if (incoming_emp_id and incoming_emp_id != leave_holder_id) else ""
     )
 
-    if target_rep_id and d_date:
+    if target_rep_id and d_date and perm_flag:
+        from crew_legacy.database.database_mongo import duty_notification_collection, duty_switch_collection
+        duty_denial_collection.delete_many({"employeeId": target_rep_id, "date": d_date})
+        duty_switch_collection.delete_many({"employeeId": target_rep_id, "date": d_date})
+        duty_notification_collection.delete_many({"employeeId": target_rep_id, "date": d_date})
+        compensatory_off_collection.delete_many({"employeeId": target_rep_id, "$or": [{"earnedDate": d_date}, {"date": d_date}]})
+        employee_daily_collection.update_many(
+            {"employeeId": target_rep_id, "date": d_date},
+            {"$unset": {"lastDutySwitch": ""}},
+        )
+        if isinstance(res, dict):
+            res["permanentNoRecord"] = True
+    elif target_rep_id and d_date:
         emp_doc = employee_collection.find_one({"$or": [{"userId": target_rep_id}, {"employeeId": target_rep_id}]}) or {}
         actual_rep_name = actual_rep_name or emp_doc.get("name") or target_rep_id
         ob_id = str(onBehalfOfEmployeeId or "").strip()
@@ -4917,6 +4955,11 @@ async def delete_replacement_assignment_with_proof(
                         f"Alert: {actual_rep_name} ({target_rep_id}) has reached {r_chk.get('count')} rejections "
                         f"in the current cycle and is deferred for 4 iterations."
                     )
+                    try:
+                        from crew_legacy.services.replacement_stack_service import send_three_rejection_exclusion_email_async
+                        send_three_rejection_exclusion_email_async(target_rep_id, pool_type="SIC", cycle_info=r_chk)
+                    except Exception:
+                        pass
             except Exception:
                 pass
 

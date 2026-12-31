@@ -780,6 +780,7 @@ export default function SpecialRosterMatrix({
     shiftKey: "",
     onBehalfOf: null,
     isAdminRoutineDelete: false,
+    permanentNoRecord: false,
     reason: "",
     file: null,
     previewUrl: "",
@@ -796,6 +797,7 @@ export default function SpecialRosterMatrix({
       shiftKey: shiftKey || "",
       onBehalfOf: null,
       isAdminRoutineDelete: false,
+      permanentNoRecord: false,
       reason: "",
       file: null,
       previewUrl: "",
@@ -847,6 +849,7 @@ export default function SpecialRosterMatrix({
       shiftKey: "",
       onBehalfOf: null,
       isAdminRoutineDelete: false,
+      permanentNoRecord: false,
       reason: "",
       file: null,
       previewUrl: "",
@@ -864,6 +867,7 @@ export default function SpecialRosterMatrix({
       fd.append("reason", String(deleteDutyDialog.reason || "").trim());
       fd.append("onBehalfOfEmployeeId", deleteDutyDialog.isAdminRoutineDelete ? "" : (deleteDutyDialog.onBehalfOf?.employeeId || ""));
       fd.append("isAdminRoutineDelete", deleteDutyDialog.isAdminRoutineDelete ? "true" : "false");
+      fd.append("permanentNoRecord", deleteDutyDialog.permanentNoRecord ? "true" : "false");
       if (deleteDutyDialog.file) {
         fd.append("file", deleteDutyDialog.file);
       }
@@ -896,7 +900,9 @@ export default function SpecialRosterMatrix({
       }
       setNotice({
         severity: "success",
-        text: deleteDutyDialog.isAdminRoutineDelete
+        text: deleteDutyDialog.permanentNoRecord
+          ? `Duty assignment for ${deleteDutyDialog.employeeName || deleteDutyDialog.employeeId} on ${deleteDutyDialog.dateStr} permanently deleted (no record kept).`
+          : deleteDutyDialog.isAdminRoutineDelete
           ? `Duty assignment for ${deleteDutyDialog.employeeName || deleteDutyDialog.employeeId} on ${deleteDutyDialog.dateStr} removed (not counted as rejection).`
           : `Duty assignment for ${deleteDutyDialog.employeeName || deleteDutyDialog.employeeId} on ${deleteDutyDialog.dateStr} deleted (Denied by Admin).`,
       });
@@ -1263,6 +1269,8 @@ export default function SpecialRosterMatrix({
       sourceDuty,
       date,
       groupName: person.groupName || "",
+      isReplacement: Boolean(person.isReplacement || person.replacementDuty),
+      leaveId: person.leaveId || "",
     };
     setDraggedItem(dragPayload);
     e.dataTransfer.setData("text/plain", JSON.stringify(dragPayload));
@@ -1299,12 +1307,45 @@ export default function SpecialRosterMatrix({
     }
     if (!payload || !payload.employeeId) return;
 
-    // Cross-date check: currently duty-switch is same-day shift rearrangement
+    // Cross-date move (e.g., 03-Jan -> 02-Jan or 01-Jan -> 02-Jan): move cleanly via change-date API (no rejection)
     if (payload.date !== targetDate) {
-      setNotice({
-        severity: "warning",
-        text: `Rearrangement is within the same date. Moving between dates requires Cross-Date Exchange in Duty Assignment.`,
-      });
+      // If dropped onto an uncovered leave card on another date, open Deploy Replacement modal
+      if (targetPerson && targetPerson.onLeave && !targetPerson.replacementAssigned) {
+        const leaveRec =
+          (matrixData.grid?.[targetDate]?.["Leave"] || []).find(
+            (l) => l.employeeId === targetPerson.employeeId
+          ) ||
+          (matrixData.replacementRequirements || []).find(
+            (r) => r.employeeId === targetPerson.employeeId && r.date === targetDate
+          ) ||
+          targetPerson;
+        openDeployReplacementModal(payload, leaveRec, targetDate, targetPerson.assignedDuty || targetShift);
+        setDraggedItem(null);
+        return;
+      }
+      setLoading(true);
+      try {
+        await api.post("/special-events/daily-assignment/change-date", {
+          employeeId: payload.employeeId,
+          oldDate: payload.date,
+          newDate: targetDate,
+          newShift: targetShift === "Off" ? "OFF" : targetShift,
+          reason: `Moved via Drag & Drop from ${payload.date} (${payload.sourceDuty}) to ${targetDate} (${targetShift})`,
+        });
+        setNotice({
+          severity: "success",
+          text: `Moved ${payload.name} from ${payload.date} (${payload.sourceDuty}) to ${targetDate} (${targetShift}).`,
+        });
+        await loadMatrix();
+      } catch (err) {
+        setNotice({
+          severity: "error",
+          text: err.response?.data?.detail || `Could not move ${payload.name} from ${payload.date} to ${targetDate}.`,
+        });
+      } finally {
+        setLoading(false);
+        setDraggedItem(null);
+      }
       return;
     }
 
@@ -1519,9 +1560,43 @@ export default function SpecialRosterMatrix({
         autoApprove: true,
       });
 
+      // If this was a Single Duty Reassignment ("normal") dragged from ANOTHER date's shift,
+      // clear/remove the source date so the person is MOVED instead of duplicated across both dates!
+      const srcDate = String(deployCandidate.date || "").trim();
+      const srcShift = String(deployCandidate.sourceDuty || "").trim();
+      const isShiftSource = ["Morning", "Evening", "Night"].includes(srcShift);
+      let movedFromMsg = "";
+      if (deployMode === "normal" && srcDate && srcDate !== deploySlot.date && isShiftSource) {
+        try {
+          if (deployCandidate.isReplacement && deployCandidate.leaveId) {
+            const fd = new FormData();
+            fd.append("date", srcDate);
+            fd.append("employeeId", deployCandidate.employeeId);
+            fd.append("shift", srcShift);
+            fd.append("reason", `Moved replacement duty to ${deploySlot.date} (${deploySlot.shift})`);
+            fd.append("isAdminRoutineDelete", "true");
+            fd.append("permanentNoRecord", "true");
+            await api.post(`/replacement/assign/${deployCandidate.leaveId}/delete-with-proof`, fd, {
+              headers: { "Content-Type": "multipart/form-data" },
+            });
+          } else {
+            await api.put("/replacement/duty-switch", {
+              date: srcDate,
+              employeeId: deployCandidate.employeeId,
+              assignedDuty: "OFF",
+              reason: `Reassigned to replacement duty for ${deployLeave.name} on ${deploySlot.date} (${deploySlot.shift})`,
+            });
+          }
+          movedFromMsg = ` Cleared ${srcDate} (${srcShift} → OFF).`;
+        } catch (clearErr) {
+          console.error("Failed to clear source date after replacement move:", clearErr);
+          movedFromMsg = ` Warning: Could not auto-clear ${srcDate} (${clearErr.response?.data?.detail || clearErr.message}).`;
+        }
+      }
+
       setNotice({
-        severity: "success",
-        text: `Successfully deployed ${deployCandidate.name || deployCandidate.employeeId} as replacement for ${deployLeave.name}! C-OFF record created in database & available in ledger.`,
+        severity: movedFromMsg.includes("Warning:") ? "warning" : "success",
+        text: `Successfully deployed ${deployCandidate.name || deployCandidate.employeeId} as replacement for ${deployLeave.name} on ${deploySlot.date}.${movedFromMsg}`,
       });
       setDeployModalOpen(false);
       await loadMatrix();
@@ -2405,14 +2480,33 @@ export default function SpecialRosterMatrix({
               )}
             </Stack>
 
-            {/* When Covered: Sleek Single-Line Replacement Info */}
+            {/* When Covered: Sleek Single-Line Replacement Info (Draggable!) */}
             {isCovered && (
               <Box
+                draggable={Boolean(l.replacement?.employeeId)}
+                onDragStart={(e) => {
+                  if (!l.replacement?.employeeId) return;
+                  e.stopPropagation();
+                  handleDragStart(
+                    e,
+                    {
+                      employeeId: l.replacement.employeeId,
+                      name: l.replacement.name,
+                      groupName: l.replacement.groupName || "",
+                      isReplacement: true,
+                      leaveId: l.leaveId,
+                    },
+                    shiftKey,
+                    dateStr
+                  );
+                }}
                 sx={{
                   p: 0.3,
                   borderRadius: 1,
                   bgcolor: "#DCFCE7",
                   border: "1px solid #86EFAC",
+                  cursor: l.replacement?.employeeId ? "grab" : "default",
+                  "&:active": { cursor: l.replacement?.employeeId ? "grabbing" : "default" },
                 }}
               >
                 <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={0.3}>
@@ -5582,6 +5676,37 @@ export default function SpecialRosterMatrix({
             control={
               <Checkbox
                 size="small"
+                checked={Boolean(deleteDutyDialog.permanentNoRecord)}
+                onChange={(e) =>
+                  setDeleteDutyDialog((prev) => ({
+                    ...prev,
+                    permanentNoRecord: e.target.checked,
+                    isAdminRoutineDelete: e.target.checked ? true : prev.isAdminRoutineDelete,
+                    onBehalfOf: e.target.checked ? null : prev.onBehalfOf,
+                  }))
+                }
+              />
+            }
+            label={
+              <Typography variant="body2" sx={{ fontWeight: 800, color: "#991B1B" }}>
+                Permanent delete (no denial / no audit record kept)
+              </Typography>
+            }
+            sx={{
+              mb: 0.5,
+              px: 1,
+              py: 0.35,
+              borderRadius: 1.5,
+              bgcolor: deleteDutyDialog.permanentNoRecord ? "#FEF2F2" : "transparent",
+              border: deleteDutyDialog.permanentNoRecord ? "1px solid #FCA5A5" : "1px solid transparent",
+              display: "flex",
+            }}
+          />
+          <FormControlLabel
+            control={
+              <Checkbox
+                size="small"
+                disabled={Boolean(deleteDutyDialog.permanentNoRecord)}
                 checked={Boolean(deleteDutyDialog.isAdminRoutineDelete)}
                 onChange={(e) =>
                   setDeleteDutyDialog((prev) => ({
@@ -5601,7 +5726,7 @@ export default function SpecialRosterMatrix({
           />
           <Autocomplete
             size="small"
-            disabled={Boolean(deleteDutyDialog.isAdminRoutineDelete)}
+            disabled={Boolean(deleteDutyDialog.isAdminRoutineDelete || deleteDutyDialog.permanentNoRecord)}
             options={onBehalfOptions}
             value={deleteDutyDialog.onBehalfOf}
             onChange={(_, val) => setDeleteDutyDialog((prev) => ({ ...prev, onBehalfOf: val }))}
@@ -5714,7 +5839,11 @@ export default function SpecialRosterMatrix({
             disabled={deleteDutyDialog.submitting}
             onClick={handleConfirmDeleteDutyAssignment}
           >
-            {deleteDutyDialog.submitting ? "Deleting..." : "Confirm Delete (Deny by Admin)"}
+            {deleteDutyDialog.submitting
+              ? "Deleting..."
+              : deleteDutyDialog.permanentNoRecord
+              ? "Permanent Delete (No Record)"
+              : "Confirm Delete (Deny by Admin)"}
           </Button>
         </DialogActions>
       </Dialog>

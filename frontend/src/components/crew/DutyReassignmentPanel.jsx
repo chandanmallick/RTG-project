@@ -74,6 +74,8 @@ export default function DutyReassignmentPanel({
   const [exchangeRequests, setExchangeRequests] = useState([]);
   const [firstId, setFirstId] = useState(initialEmployeeId || urlEmployeeId || "");
   const [secondId, setSecondId] = useState("");
+  const [secondDate, setSecondDate] = useState(initialDate || urlDate || dayjs().format("YYYY-MM-DD"));
+  const [secondDateEmployees, setSecondDateEmployees] = useState([]);
   const [destinationDate, setDestinationDate] = useState(dayjs(initialDate || urlDate || undefined).add(1, "day").format("YYYY-MM-DD"));
   const [destinationDuty, setDestinationDuty] = useState(urlShift || "Morning");
   const [destinationEmployees, setDestinationEmployees] = useState([]);
@@ -154,6 +156,20 @@ export default function DutyReassignmentPanel({
   }, [exchangeRequests, initialRequestId]);
 
   useEffect(() => {
+    setSecondDate((prev) => prev || date);
+  }, [date]);
+
+  useEffect(() => {
+    if (mode !== "exchange" || !secondDate || secondDate === date) {
+      setSecondDateEmployees([]);
+      return;
+    }
+    api.get("/replacement/duty-switch/options", { params: { date: secondDate } })
+      .then((result) => setSecondDateEmployees(result.data || []))
+      .catch(() => setSecondDateEmployees([]));
+  }, [mode, secondDate, date]);
+
+  useEffect(() => {
     if (!canManage || mode !== "cross_date" || !destinationDate) {
       setDestinationEmployees([]);
       return;
@@ -187,7 +203,10 @@ export default function DutyReassignmentPanel({
   }, [vacancyCandidates, employees]);
 
   const first = allAvailableEmployees.find((item) => item.employeeId === firstId) || employees.find((item) => item.employeeId === firstId);
-  const second = allAvailableEmployees.find((item) => item.employeeId === secondId) || employees.find((item) => item.employeeId === secondId);
+  const exchangeSourceList = (mode === "exchange" && secondDate && secondDate !== date) ? secondDateEmployees : employees;
+  const second = (mode === "exchange" && secondDate && secondDate !== date)
+    ? secondDateEmployees.find((item) => item.employeeId === secondId)
+    : (allAvailableEmployees.find((item) => item.employeeId === secondId) || employees.find((item) => item.employeeId === secondId));
   const destinationAssignment = destinationEmployees.find((item) => item.employeeId === firstId);
   const selectedLeave = leaves.find((item) => item.id === leaveId);
   const vacantDuties = useMemo(
@@ -204,8 +223,8 @@ export default function DutyReassignmentPanel({
     }
   }, [mode, leaveId, leaves, destinationDate]);
   const exchangeEmployees = useMemo(
-    () => employees.filter((item) => item.employeeId !== firstId && !item.onLeave && isShiftPerson(item)),
-    [employees, firstId],
+    () => exchangeSourceList.filter((item) => item.employeeId !== firstId && !item.onLeave && isShiftPerson(item)),
+    [exchangeSourceList, firstId],
   );
   const vacancyEmployees = useMemo(
     () => vacancyCandidates.filter((item) => item.employeeId !== firstId && !item.onLeave),
@@ -283,8 +302,10 @@ export default function DutyReassignmentPanel({
         setNotice({ severity: "success", text: result.data?.message || "Vacant duty assigned successfully." });
       } else if (mode === "exchange") {
         if (!firstId || !secondId) throw new Error("Select both employees for the exchange.");
+        const targetDate = secondDate || date;
         const result = await api.put("/replacement/duty-switch/exchange", {
           date,
+          secondDate: targetDate,
           firstEmployeeId: firstId,
           secondEmployeeId: secondId,
           reason: reason.trim(),
@@ -523,13 +544,41 @@ export default function DutyReassignmentPanel({
                 </FormControl>
               </Field>
             </Grid>
-          ) : mode === "exchange" || mode === "vacancy" ? (
+          ) : mode === "exchange" ? (
+            <>
+              <Grid item xs={12} md={2.3}>
+                <Field label="2nd duty date" helper={secondDate && secondDate !== date ? "Cross-day exchange" : "Same-day exchange"}>
+                  <TextField
+                    fullWidth
+                    size="small"
+                    type="date"
+                    value={secondDate || date}
+                    onChange={(event) => {
+                      setSecondDate(event.target.value);
+                      setSecondId("");
+                    }}
+                    InputLabelProps={{ shrink: true }}
+                  />
+                </Field>
+              </Grid>
+              <Grid item xs={12} md={4.0}>
+                <Field label="Employee to exchange with">
+                  <FormControl fullWidth size="small">
+                    <Select value={secondId} displayEmpty onChange={(event) => setSecondId(event.target.value)}>
+                      <MenuItem value="" disabled>Select employee on {dayjs(secondDate || date).format("DD MMM")}</MenuItem>
+                      {exchangeEmployees.map((item) => <MenuItem key={item.employeeId} value={item.employeeId}>{employeeLabel(item)}</MenuItem>)}
+                    </Select>
+                  </FormControl>
+                </Field>
+              </Grid>
+            </>
+          ) : mode === "vacancy" ? (
             <Grid item xs={12} md={6.3}>
-              <Field label={mode === "vacancy" ? "Additional manpower / replacement employee" : "Employee to exchange with"}>
+              <Field label="Additional manpower / replacement employee">
                 <FormControl fullWidth size="small">
                   <Select value={secondId} displayEmpty onChange={(event) => setSecondId(event.target.value)}>
-                    <MenuItem value="" disabled>{mode === "vacancy" ? "Select employee to cover this vacant duty" : "Select employee; current duty and group are shown"}</MenuItem>
-                    {(mode === "vacancy" ? vacancyEmployees : exchangeEmployees).map((item) => <MenuItem key={item.employeeId} value={item.employeeId}>{employeeLabel(item)}</MenuItem>)}
+                    <MenuItem value="" disabled>Select employee to cover this vacant duty</MenuItem>
+                    {vacancyEmployees.map((item) => <MenuItem key={item.employeeId} value={item.employeeId}>{employeeLabel(item)}</MenuItem>)}
                   </Select>
                 </FormControl>
               </Field>
@@ -705,7 +754,7 @@ export default function DutyReassignmentPanel({
                 {selectedLeave ? ` · Linked to approved leave for ${selectedLeave.name}` : " · Direct additional manpower deployment"}
               </Typography>
             )}
-            {second && <Typography sx={{ fontSize: 12, fontWeight: 800 }}>Exchange with: {employeeLabel(second)}</Typography>}
+            {second && <Typography sx={{ fontSize: 12, fontWeight: 800 }}>Exchange with{mode === "exchange" && secondDate && secondDate !== date ? ` (${dayjs(secondDate).format("DD MMM YYYY")})` : ""}: {employeeLabel(second)}</Typography>}
             {selectedLeave && <Typography sx={{ fontSize: 12, fontWeight: 800 }}>Leave duty: {selectedLeave.name} · {selectedLeave.assignedDuty || "-"} · {selectedLeave.groupName}</Typography>}
             {mode === "balance" && first && (
               <>
